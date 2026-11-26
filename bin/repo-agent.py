@@ -10,10 +10,12 @@ import re
 import shutil
 import subprocess as sp
 import sys
+from repo_compose import compose_file
 from repo_process import run_foreground
 from repo_sessions import resolve as resolve_session, setup as setup_sessions
 
 AGENTS = ('codex', 'claude', 'cursor')
+
 
 def fail(message):
     raise RuntimeError(message)
@@ -138,6 +140,17 @@ Follow the file-review instructions for this session when asked to show the plan
         "the files you read. Surface any blocker or conflict. Then wait for the user's "
         "task. Do not begin implementation."
     )
+    if role == 'work' and not taking and not os.environ.get('COMPOSE_FILE') and compose_file(root) is None:
+        startup = (
+            "First prepare local development for this checkout. Read its instructions, README, "
+            "runtime manifests and existing container tooling. For a runnable service, reuse any "
+            "existing Dockerfile or nonstandard Compose definition and create a minimal root "
+            "compose.yaml using the actual install/start command and port. Keep credentials "
+            "out of images and files. Validate with docker compose -f compose.yaml config --quiet, "
+            f"then use work docker start {stream} to start the isolated stack and verify its "
+            "startup status. If Docker is inappropriate or a required detail is ambiguous, "
+            "explain or ask one focused question. Report the result before other implementation."
+        )
     p = packet(root, stream)
     implementation = p/'implementation.md'
     if not implementation.is_file():

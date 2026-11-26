@@ -32,8 +32,9 @@ CHECKPOINT_LABELS = dict(
     )
 )
 WORKFLOW_ACTIVE = ("queued", "preparing", "implementing", "fixing", "reviewing")
-CHECKPOINT_ACTIVE = ("queued", "saving", "verifying", "restarting")
-SUCCESS = ("ready", "verified", "started")
+CHECKPOINT_ACTIVE = ("queued", "saving", "verifying", "restarting", "closing")
+SUCCESS = ("ready", "verified", "started", "closed")
+CHECKPOINT_LABELS.update(closing="Cleaning up", closed="Workstream closed")
 
 
 def timestamp(value, default=0):
@@ -69,7 +70,8 @@ def transition(job, state, message, *, now=None):
 def retry_allowed(kind, job):
     """Display eligibility only. Controllers still revalidate locks and evidence."""
     return bool(
-        job.get("token")
+        not job.get("close_stream")
+        and job.get("token")
         and job.get("state") == "needs-you"
         and (kind == "checkpoint" or job.get("action") == "open")
     )
@@ -95,7 +97,7 @@ def describe(kind, job, *, now=None):
     active_states = CHECKPOINT_ACTIVE if kind == "checkpoint" else WORKFLOW_ACTIVE
     active = job.get("state") in active_states
     stalled = (
-        kind == "checkpoint" and active and now - timestamp(job.get("heartbeat")) > 90
+        kind == "checkpoint" and active and now - timestamp(job.get("heartbeat")) > (600 if job.get("state") == "closing" else 90)
     )
     if stalled:
         out.update(
@@ -114,6 +116,8 @@ def describe(kind, job, *, now=None):
         if kind == "checkpoint"
         else ("queued", "preparing", "ready") if job.get("action") == "open" else ()
     )
+    if job.get("close_stream"):
+        stages = (*CHECKPOINT_STAGES[:-2], "closing", "closed")
     index = stages.index(stage) if stage in stages else -1
     steps = []
     for i, name in enumerate(stages):

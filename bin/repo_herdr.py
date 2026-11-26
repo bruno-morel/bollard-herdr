@@ -231,7 +231,7 @@ def open_stream(args):
                         (packet/x).is_file() and (packet/x).read_text().strip()
                         for x in ('implementation.md', 'codex-prompt.md')):
                         fail('build the implementation handoff first: studio handoff')
-                    call([BIN/'work', '_herdr-start', stream], cwd=target)
+                    call([BIN/'work', '_herdr-start', stream, '--if-configured'], cwd=target)
                 profiles.select(target, pref, role, profile_id)
                 pref.write_text(name+'\n')
             # Reuse the space of the other role or a finished terminal, when one exists.

@@ -1,8 +1,18 @@
 #!/usr/bin/env python3
 """Resolve native Compose config without changing it; isolate runtime resources."""
 import json, os, pathlib, subprocess, sys
-source, checkout, state, repo_id, slug, slot = sys.argv[1:]
+from repo_compose import compose_file
+
+source, checkout, state, repo_id, slug, slot = sys.argv[1:7]
 source, checkout, state = map(pathlib.Path, (source, checkout, state))
+base = compose_file(checkout)
+if base is None:
+    if sys.argv[7:] == ['--if-configured'] and not any(
+        os.path.lexists(state / name) for name in ('compose.work.json', 'compose.refresh')
+    ):
+        print('Opening Work without Docker. No Compose file is configured.')
+        sys.exit(0)
+    sys.exit('work: repository has no Compose file')
 slot = int(slot)
 project = f'work-{repo_id}-{slug}'
 env = dict(os.environ)
@@ -17,9 +27,6 @@ lines += [f'VITE_API_BASE_URL=http://localhost:{5173 + slot * 100}/api']
 env['VITE_API_BASE_URL'] = f'http://localhost:{5173 + slot * 100}/api'
 envfile = state/'compose.env'
 envfile.write_text('\n'.join(lines)+'\n'); envfile.chmod(0o600)
-base = next((checkout/n for n in ('compose.yaml','compose.yml','docker-compose.yml','docker-compose.yaml') if (checkout/n).is_file()), None)
-if base is None:
-    sys.exit('work: repository has no Compose file')
 args = ['docker','compose','--project-directory',str(checkout),'--env-file',str(envfile),'-p',project,'-f',str(base)]
 override = next((checkout/n for n in ('compose.override.yaml','compose.override.yml','docker-compose.override.yml','docker-compose.override.yaml') if (checkout/n).is_file()), None)
 if override: args += ['-f',str(override)]

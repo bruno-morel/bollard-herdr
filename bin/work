@@ -64,7 +64,7 @@ Herdr:
   work flow --help          Open, prepare, implement through review, helpers
 
   work herdr [stream] [--agent codex|claude|cursor]
-      Create/reopen a Herdr pane with the stream's Docker stack.
+      Create/reopen a Herdr pane with the stream's Docker stack when configured.
       --resume [ID] opens a saved chat; --new-chat starts fresh context.
       --take prepares the latest handoff; --attach attaches from an outer shell.
 
@@ -330,11 +330,6 @@ require_clean_worktree() {
     fi
 }
 
-create_compose_override() {
-    local slug="$1" slot="$2" dir="$(state_dir "$1")"
-    python3 "$BIN_DIR/work-compose.py" "${ENV_SOURCE_ROOT:-$ROOT}" "$WORKTREE_PATH" "$dir" "$REPO_ID" "$slug" "$slot"
-}
-
 activate_compose() {
     local dir="$(state_dir "$SLUG")"
     if (( LEGACY_COMPOSE )); then
@@ -360,11 +355,7 @@ prepare_workspace() {
 }
 
 start_workspace_stack() {
-    if (( ! LEGACY_COMPOSE )) && { [[ ! -f "$COMPOSE_FILE" ]] || [[ -f "$(state_dir "$SLUG")/compose.refresh" ]]; }; then
-        create_compose_override "$SLUG" "$SLOT"
-        rm -f "$(state_dir "$SLUG")/compose.refresh"
-    fi
-    activate_compose
+    local mode="${1:-required}" dir="$(state_dir "$SLUG")"
     cd "$WORKTREE_PATH"
     python3 "$BIN_DIR/repo-transfer.py" init "$WORKTREE_PATH"
     python3 "$BIN_DIR/repo-agent.py" context work "$SLUG"
@@ -373,6 +364,15 @@ start_workspace_stack() {
     elif [[ -f "docs/handoffs/$SLUG/codex-prompt.md" ]]; then
         print -r -- "Legacy handoff: $WORKTREE_PATH/docs/handoffs/$SLUG/codex-prompt.md"
     fi
+    if (( ! LEGACY_COMPOSE )) && { [[ ! -f "$COMPOSE_FILE" ]] || [[ -f "$dir/compose.refresh" ]]; }; then
+        python3 "$BIN_DIR/work-compose.py" "${ENV_SOURCE_ROOT:-$ROOT}" "$WORKTREE_PATH" "$dir" "$REPO_ID" "$SLUG" "$SLOT" "$mode"
+        if [[ ! -f "$COMPOSE_FILE" ]]; then
+            unset COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
+            return 0
+        fi
+        rm -f "$dir/compose.refresh"
+    fi
+    activate_compose
     docker compose config >/dev/null
     echo "Starting Docker stack..."
     docker compose up -d --build
@@ -397,7 +397,7 @@ open_workspace() {
     fi
 
 
-    start_workspace_stack
+    start_workspace_stack --if-configured
 
     if session_exists "$SESSION"; then
         exec zellij attach "$SESSION"
@@ -418,14 +418,17 @@ case "${1:-}" in
         exec python3 -c 'import os,json; print(json.dumps({k:v for k,v in os.environ.items() if k.startswith("COMPOSE_") or k in ("PORT_TENHUMANS","PORT_TENGAYS","PORT_TENLEZ","PORT_POSTGRES","PORT_REDIS")}))'
         ;;
     _herdr-start)
-        (( $# == 2 )) || die "invalid Herdr stack invocation"
+        [[ $# == 2 || ( $# == 3 && "$3" == --if-configured ) ]] || die "invalid Herdr stack invocation"
         load_state "$2" herdr
-        start_workspace_stack
+        start_workspace_stack "${3:-required}"
         exit 0
         ;;
     _herdr-pane)
         (( $# >= 2 )) || die "missing Herdr stream"
         load_state "$2" herdr
+        if (( ! LEGACY_COMPOSE )) && [[ ! -f "$COMPOSE_FILE" ]]; then
+            unset COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
+        fi
         shift 2
         cd "$WORKTREE_PATH"
         [[ -z "$agent_choice" ]] || set -- "$@" --agent "$agent_choice"

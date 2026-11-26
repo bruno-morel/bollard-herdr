@@ -63,7 +63,7 @@ the right. Changing one view's tool does not change the other stream.
 | Split a stream → top/bottom or left/right | Choose which view to split, then choose the conversation for the new slot. |
 | In a separate Herdr window | Pick a stream for a separate desktop window, useful on another display. |
 | Move stream | Move an existing view within this window, into another open window, or into a new window. Choose above, below, left or right of the destination stream. |
-| Remove stream view | Choose a layout slot to remove. This removes the view, not the Git branch or agent. |
+| Close down workstream | Save and shut down a stream, or select **Only close the view** to hide it. |
 | Repository / stream name | Reopen the picker to change what this slot displays. |
 | Information icon | Show/hide this stream's information rail. |
 
@@ -141,6 +141,8 @@ about the “host clipboard” may refer to the remote machine. Panel buttons su
 as **Copy logs** use the desktop app’s clipboard directly.
 
 ## Docker
+
+A new Work conversation opens even when the project has no Compose file. For a runnable service, the Work agent uses the project's own startup instructions to create a minimal Compose setup, validate it and start the isolated stack. Studio and ordinary chat resumes do not trigger setup.
 
 Docker shows the selected stream's Compose logs. Opening it does not start a stack.
 Container health and memory summaries live in the Information rail.
@@ -385,17 +387,15 @@ when its terminal has focus.
 For transfer, safe removal and finishing merged work, see [Daily workflow](workflow.md).
 For installation, SSH and platform limits, see [Setup](setup.md).
 
-### Closing a stream view after removing its worktree
+### Closing a workstream
 
-Use the minus button at the top of the layout, then choose the stream view.
-Closing a view does not require its worktree or terminal to still exist. The
-last view offers to quit this Herdr instance or keep an empty reusable slot.
-Closing the window leaves its agents and other Herdr windows running. Unsaved editor text prompts you to
-save it or explicitly discard it before closing.
+In the window bar, click **− → Close down workstream**, pick the stream, and check the cleanup preview, and confirm. If there are pending changes, an idle lead agent updates the handoff, commits intentional changes, and pushes its own branch. If the agent needs approval, return to the conversation. With no running agent, shutdown can push an already clean checkout. Uncommitted work then requires reopening the lead or saving the changes yourself.
 
-This clears the view's selection and pending display requests. Running agents,
-Docker resources, Git branches and files are preserved; deleting a worktree or
-stopping an agent is a separate action. To change from planning to coding on
+Bollard verifies the exact stream commit on the remote before cleanup. A verified merge on the remote default branch can supply that proof after its feature branch has been deleted. It exits the saved conversation, takes down the stream’s managed Docker containers and networks, and deletes ignored files under `scratch/`. Move anything you need out of scratch before confirming. A clean stream whose tip was merged into the remote default branch has **Delete stream Docker volumes and their data** selected by default. The confirmation lists each volume. Uncheck it to retain the database. Unmerged or uncertain merges keep their volumes. Only individually confirmed, stream-owned named volumes are eligible. The worktree, Git history and saved conversations stay available. Shutdown pauses if another agent or test uses the checkout, the push fails, or Docker ownership is unclear. Resolve the reported blocker and retry from the same menu.
+
+The shutdown runs on the stream’s machine. You can return to the conversation while it runs. The open shutdown dialog closes the view on success. If you dismissed it, return to the close menu to close the saved view. Select **Only close the view** to hide a slot immediately, including an offline or missing worktree. Unsaved editor text gets a separate confirmation. For the last slot, choose whether to quit this Herdr instance or keep an empty window.
+
+To change from planning to coding on
 an existing stream, use **Hand off to… → Work** rather than deleting it.
 New conversations show prominent **Studio · Plan** and **Work · Implement**
 choices; configured custom roles appear in the same switch, without a second

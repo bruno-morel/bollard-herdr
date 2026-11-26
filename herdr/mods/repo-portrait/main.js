@@ -350,6 +350,19 @@ export default class Portrait extends View {
       cx.timer.every(3000, cx => this.refresh(cx));
       this.refresh(cx);
     }
+    if (this.kind === 'layout-menu' && props().operation === 'remove') {
+      cx.timer.every(1000, cx => {
+        const pending = this.shutdown;
+        if (!pending?.token || pending.finished) return;
+        const key = JSON.stringify([pending.context.on, pending.context.cwd]);
+        const result = (shared('repo.checkpoint-status') || {})[key];
+        if (result?.token === pending.token && result.state === 'closed') {
+          pending.finished = true;
+          this.finishShutdown(cx);
+        }
+        cx.notify();
+      });
+    }
     if (this.kind === 'choose') {
       const id = props().overlay;
       picker(props().lane);
@@ -586,7 +599,7 @@ export default class Portrait extends View {
           dropdown: true
         }))
         .child(control('portrait-move', 'Move stream', () => openOverlay({mod:'repo-portrait',kind:'popup',width:400,props:{kind:'move'}}), {icon:'columns',dropdown:true}))
-        .child(control('portrait-remove', 'Remove stream view', () => openOverlay({
+        .child(control('portrait-remove', 'Close down workstream', () => openOverlay({
           mod: 'repo-portrait',
           kind: 'popup',
           width: 340,
@@ -608,10 +621,10 @@ export default class Portrait extends View {
       const ids = laneIds(layout()),
         configs = shared(KEY) || {};
       let el = v_flex().p(12).gap(5).bg(t.surface).text_color(t.foreground)
-        .child(div().px(8).py(4).font_semibold().child(p.operation === 'remove' ? 'Remove a stream view' : this.separateWindow ? 'Open which stream in a new window?' : this.splitAxis ? 'Which stream should split?' : 'Add a stream'));
+        .child(div().px(8).py(4).font_semibold().child(p.operation === 'remove' ? 'Close down workstream' : this.separateWindow ? 'Open which stream in a new window?' : this.splitAxis ? 'Which stream should split?' : 'Add a stream'));
       if (this.error) el = el.child(div().text_size(12).text_color(t.muted).child(this.error));
       if (this.confirmLast) return el
-        .child(div().text_size(12).child('This is the last stream view. Close this Herdr instance too? Agents and Docker keep running; other windows stay open.'))
+        .child(div().text_size(12).child('This is the last stream view. Close this Herdr instance too?'))
         .child(control('close-last-window', 'Close this Herdr instance', (_e, cx) => this.removeSlot(this.confirmLast.id, cx, this.confirmLast.discard, 'close'), {icon:'external'}))
         .child(control('keep-empty-window', 'Keep an empty window', (_e, cx) => this.removeSlot(this.confirmLast.id, cx, this.confirmLast.discard, 'keep'), {icon:'minus'}))
         .child(control('cancel-last-window', 'Cancel', (_e, cx) => { this.confirmLast=null; this.confirmRemove=null; cx.notify(); }));
@@ -619,11 +632,59 @@ export default class Portrait extends View {
         .child(div().text_size(12).child('This view has unsaved editor text. Close it and discard that text? Files on disk and running agents will be preserved.'))
         .child(control('confirm-remove-view', 'Discard editor text and close view', (_e, cx) => this.removeSlot(this.confirmRemove, cx, true), {icon:'minus'}))
         .child(control('cancel-remove-view', 'Keep view', (_e, cx) => { this.confirmRemove=null; cx.notify(); }));
-      if (p.operation === 'remove' || this.splitAxis || this.separateWindow) {
-        el = el.children(ids.map(id => control('target-' + id, (configs[id]?.repo || 'Empty') + ' / ' + (configs[id]?.stream || id), (_e, cx) => p.operation === 'remove' ? this.removeSlot(id, cx) : this.separateWindow ? this.openWindow(id, cx) : this.addSlot(this.splitAxis, id, cx), {
-          icon: p.operation === 'remove' ? 'minus' : this.separateWindow ? 'external' : 'columns'
+      if (p.operation === 'remove' && this.shutdown) {
+        const {id, context, token} = this.shutdown;
+        const job = (shared('repo.checkpoint-status') || {})[JSON.stringify([context.on, context.cwd])];
+        const result = token && job?.token === token ? job : null;
+        el = el.child(div().font_semibold().child(context.repo + ' / ' + context.stream));
+        if (result?.state === 'closed') return el
+          .child(div().text_size(12).child(result.message))
+          .child(control('finish-close', 'Close saved view', (_e, cx) => this.finishShutdown(cx), {strong:true}));
+        if (this.busy || token && !result?.operation?.failed) return el
+          .child(div().text_size(12).child(result?.message || 'Requesting shutdown…'))
+          .child(control('continue-background', 'Return to conversation', () => closeOverlay(p.overlay)));
+        const back = control('back-shutdown', 'Back', (_e, cx) => { this.shutdown=null; this.error=''; cx.notify(); });
+        if (result || !this.shutdown.plan) return el
+          .child(div().text_size(12).child(result?.operation?.failed ? 'Previous shutdown attempt: ' + result.message : (this.shutdown.loading ? 'Checking the remote merge and Docker volumes…' : 'Could not verify this stream.')))
+          .when(!this.shutdown.loading, e => e.child(control('retry-preview', 'Check again', (_e, cx) => this.previewShutdown(id, context, cx))))
+          .child(back);
+        const {plan, wipe} = this.shutdown;
+        if (plan.other_terminals?.length) return el
+          .child(div().text_size(12).child('Other terminals still use this checkout. Finish them before cleanup.'))
+          .children(plan.other_terminals.map(name => div().text_size(12).child(name)))
+          .child(control('refresh-owners', 'Check again', (_e, cx) => this.previewShutdown(id, context, cx)))
+          .child(control('view-only', 'Only close the view', (_e, cx) => this.removeSlot(id, cx)))
+          .child(back);
+        el = el.child(div().text_size(12).child('Save pending changes, verify the remote commit, exit the agent, stop the Docker project and delete ignored scratch files.'))
+          .child(div().text_size(12).child(plan.base ? 'Merge verified in ' + plan.base + '.' : 'Docker volumes will be kept.'));
+        if (plan.volumes.length) el = el
+          .child(control('wipe-volumes', (wipe ? '☑' : '☐') + ' Delete stream Docker volumes and their data', (_e, cx) => { this.shutdown.wipe=!wipe; cx.notify(); }))
+          .children(plan.volumes.map(name => div().text_size(11).child(name)));
+        return el.child(control('confirm-shutdown', wipe ? 'Shut down and delete ' + plan.volumes.length + (plan.volumes.length === 1 ? ' volume' : ' volumes') : 'Save and shut down', (_e, cx) => this.startShutdown(id, context, cx), {strong:true}))
+          .child(back);
+      }
+      if (p.operation === 'remove') {
+        el = el.child(control('only-close-view', (this.onlyView ? '☑' : '☐') + ' Only close the view', (_e, cx) => { this.onlyView=!this.onlyView; this.error=''; cx.notify(); }));
+        return el.children(ids.map(id => control('target-' + id, (configs[id]?.repo || 'Empty') + ' / ' + (configs[id]?.stream || id), (_e, cx) => {
+          const context = configs[id];
+          if (this.onlyView || !context) return this.removeSlot(id, cx);
+          const saved = (shared('repo.portrait.shutdown') || {})[id];
+          const job = (shared('repo.checkpoint-status') || {})[JSON.stringify([context.on, context.cwd])];
+          const same = saved && saved.context.cwd === context.cwd && saved.context.on === context.on && saved.context.stream === context.stream && saved.context.role === context.role && job?.token === saved.token;
+          // An owner from a failed preflight may already have exited. Recheck before offering shutdown.
+          const failedPreflight = job?.close_stream && job.operation?.failed && job.failed_stage === 'queued';
+          if (!same || failedPreflight || (job.state === 'closed' && leadFor(terminals(), context))) {
+            return this.previewShutdown(id, context, cx);
+          }
+          this.shutdown = saved;
+          this.error = '';
+          cx.notify();
+        }, {icon:'minus'}).w_full()));
+      }
+      if (this.splitAxis || this.separateWindow) {
+        el = el.children(ids.map(id => control('target-' + id, (configs[id]?.repo || 'Empty') + ' / ' + (configs[id]?.stream || id), (_e, cx) => this.separateWindow ? this.openWindow(id, cx) : this.addSlot(this.splitAxis, id, cx), {
+          icon: this.separateWindow ? 'external' : 'columns'
         }).w_full()));
-        if (p.operation === 'remove') el = el.child(div().px(8).py(5).text_size(11).text_color(t.muted).child('Removes this view only. Agents, Docker and Git worktrees keep running.'));
       } else {
         el = el.child(control('add-below', 'Below · stack vertically', (_e, cx) => this.addSlot('column', null, cx), {
             icon: 'rows'
@@ -924,6 +985,77 @@ export default class Portrait extends View {
     });
     cx.notify();
   }
+  previewShutdown(id, context, cx) {
+    const selection = {id, context, loading:true};
+    this.shutdown = selection;
+    this.error = '';
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const args = [context.stream, '--close-preview'];
+        const lead = leadFor(terminals(), context);
+        if (lead) args.push('--target', lead.address.split('/').pop());
+        const result = await exec('repo-new-conversation.py', args, {on:context.on, cwd:context.cwd});
+        if (result.code) throw Error(result.stderr || 'Could not check the stream.');
+        selection.plan = JSON.parse(result.stdout);
+        selection.wipe = selection.plan.volumes.length > 0;
+      } catch (e) {
+        if (this.shutdown === selection) this.error = String(e);
+      } finally {
+        selection.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  startShutdown(id, context, cx) {
+    if (this.busy) return;
+    if (Object.entries(shared('repo.portrait.unsaved') || {}).some(([key, dirty]) => key.startsWith(id + ':') && dirty)) {
+      this.error = 'Save your open editor changes before shutting down.';
+      cx.notify();
+      return;
+    }
+    const current = (shared(KEY) || {})[id];
+    if (!current || current.on !== context.on || current.cwd !== context.cwd || current.stream !== context.stream || current.role !== context.role) {
+      this.error = 'The selected stream changed. Reopen the close menu.';
+      cx.notify();
+      return;
+    }
+    this.busy = true;
+    this.error = '';
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const lead = leadFor(terminals(), current);
+        const args = [current.stream, '--close-stream', '--confirm'];
+        if (this.shutdown.wipe) {
+          args.push('--volume-head', this.shutdown.plan.head);
+          for (const name of this.shutdown.plan.volumes) args.push('--volume', name);
+        }
+        if (lead) args.push('--target', lead.address.split('/').pop());
+        const result = await exec('repo-new-conversation.py', args, {on:current.on, cwd:current.cwd});
+        if (result.code) throw Error(result.stderr || result.stdout || 'Could not start shutdown.');
+        this.shutdown.token = JSON.parse(result.stdout).token;
+        const pending = {...(shared('repo.portrait.shutdown') || {})};
+        pending[id] = {id, context, token:this.shutdown.token};
+        setShared('repo.portrait.shutdown', pending);
+      } catch (e) {
+        this.error = String(e);
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  finishShutdown(cx) {
+    const {id, context} = this.shutdown;
+    const current = (shared(KEY) || {})[id];
+    if (current && current.cwd === context.cwd && current.on === context.on && current.role === context.role && current.stream === context.stream)
+      this.removeSlot(id, cx);
+    else closeOverlay(props().overlay);
+  }
+
   removeSlot(id, cx, discard=false, lastChoice=null) {
     try {
       if (!discard && Object.entries(shared('repo.portrait.unsaved') || {}).some(([key, value]) => key.startsWith(id + ':') && value)) {
@@ -943,7 +1075,7 @@ export default class Portrait extends View {
       run('layout.set', {
         layout: tree
       });
-      for (const key of [KEY, VIEWS, INFO, 'repo.portrait.browser', 'repo.portrait.questions']) {
+      for (const key of [KEY, VIEWS, INFO, 'repo.portrait.shutdown', 'repo.portrait.browser', 'repo.portrait.questions']) {
         setShared(key, withoutLaneState(shared(key), id));
       }
       setShared('repo.portrait.unsaved', withoutLaneState(shared('repo.portrait.unsaved'), id, true));

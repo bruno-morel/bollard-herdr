@@ -51,6 +51,96 @@ class Checkpoint(unittest.TestCase):
             .strip()
         )
 
+    def test_shutdown_recognizes_checkout_by_directory_identity(self):
+        alias = self.base / "other-spelling"
+        alias.symlink_to(self.root, target_is_directory=True)
+        ctx = (alias, *self.ctx[1:])
+        with patch.object(N, "paths", return_value=(ctx, self.flow)), patch.object(
+            N.Path, "cwd", return_value=self.root
+        ), patch.object(sys, "argv", ["checkpoint", "sample", "--close-preview", "--target", "t1"]), patch.object(
+            N.shutdown, "compose_env", return_value=None
+        ), patch.object(N, "hc", return_value={"terminals": [
+            {"address": "t1", "cwd": str(self.root)},
+            {"address": "t2", "name": "studio", "cwd": str(self.packet)},
+            {"address": "t3", "name": "helper", "cwd": str(self.root)},
+            {"address": "t4", "cwd": str(self.base)},
+        ]}), contextlib.redirect_stdout(io.StringIO()) as out:
+            N.main()
+            self.assertEqual(json.loads(out.getvalue())["other_terminals"], ["studio (t2)", "helper (t3)"])
+        for args in (["--close-preview"], ["--close-stream", "--confirm"]):
+            with patch.object(N, "paths", return_value=(ctx, self.flow)), patch.object(
+                N.Path, "cwd", return_value=self.base
+            ), patch.object(sys, "argv", ["checkpoint", "sample", *args]), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    N.main()
+
+    def test_worker_identifies_itself_when_list_omits_labels(self):
+        row = {"address": "t9", "cwd": str(self.root)}
+        with patch.dict(os.environ, HC_TERMINAL_ID="t9"):
+            for kind, expected in (("checkpoint", []), ("helper", ["t9"])):
+                def hc(*args):
+                    return {"terminals": [row]} if args == ("ls",) else {"labels": {"repo-tools.kind": kind}}
+                self.assertEqual(N.shutdown.terminal_owners(self.root, "sample", "key", None, hc), expected)
+
+    def test_volume_merge_requires_integrated_stream_work(self):
+        self.run_git("branch", "main")
+        self.run_git("push", "origin", "main")
+        sp.run(["git", "--git-dir", str(self.remote), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+        self.run_git("checkout", "-qb", "codex/closing", "main")
+        def merge():
+            return N.shutdown.merged_base(self.root, self.run_git("rev-parse", "HEAD"), "origin", "closing")
+        self.assertIsNone(merge())  # Brand-new worktree at main, possibly already holding a database.
+        self.run_git("commit", "--allow-empty", "-qm", "feature")
+        self.assertIsNone(merge())
+        self.run_git("push", "origin", "HEAD:main")
+        self.assertEqual(merge(), "main")
+
+    def test_confirmed_cleanup_only_removes_matching_resources(self):
+        docker = []
+        def command(root, *args, **kwargs):
+            if args[0] != "docker":
+                return original(root, *args, **kwargs)
+            docker.append(args)
+            if args[1:3] == ("compose", "config"):
+                return json.dumps({"volumes": {"external": {"name":"project-external", "external":True}}})
+            if args[1:3] == ("volume", "ls"):
+                return "project-db\nproject-cache\nproject-external\nforeign-db"
+            if args[1:3] == ("volume", "inspect"):
+                return json.dumps([{"Name":name, "Labels":{"com.docker.compose.project":owner,
+                    "com.docker.compose.volume":logical}} for name, owner, logical in (
+                    ("project-db", "project", "db"), ("project-cache", "project", "cache"),
+                    ("project-external", "project", "external"), ("foreign-db", "foreign", "db"))])
+            return ""
+        (self.root / ".git/info/exclude").write_text("scratch/\n")
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        (scratch / "temp").write_text("temporary")
+        original = N.shutdown.run
+        with patch.object(N.shutdown, "run", side_effect=command), patch.object(
+                N.shutdown, "compose_env", return_value={"COMPOSE_PROJECT_NAME":"project"}):
+            N.shutdown.cleanup(self.root, "sample", "key")
+            self.assertFalse(scratch.exists())
+            self.assertEqual(docker, [("docker", "compose", "down", "--remove-orphans")])
+            approved = ["project-db", "foreign-db", "project-external"]
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                N.shutdown.cleanup(self.root, "sample", "key", approved, lambda: N.R.fail("changed"))
+            self.assertFalse(any(c[1:3] == ("volume","rm") for c in docker))
+            removed = N.shutdown.cleanup(self.root, "sample", "key", approved, lambda: None)
+            self.assertEqual(removed, ["project-db"])
+            self.assertEqual([c for c in docker if c[1:3] == ("volume", "rm")],
+                             [("docker", "volume", "rm", "project-db")])
+        self.assertTrue((self.root / "code.txt").is_file())
+
+    def test_close_clean_agentless_stream_and_refuse_dirty_retry(self):
+        self.job.update(target=None, close_stream=True)
+        with patch.object(N.shutdown,"compose_env",return_value=None), patch.object(N,"hc",return_value={"terminals":[]}), patch.object(N.shutdown.repo_sessions,"listing",return_value={}):
+            self.assertTrue(N.prepare_close(self.ctx,self.flow,self.job))
+            self.assertEqual(self.job["state"], "closed")
+            (self.root / "unsaved").write_text("keep")
+            with self.assertRaisesRegex(RuntimeError, "Uncommitted"):
+                N.prepare_close(self.ctx,self.flow,self.job)
+            self.assertTrue((self.root / "unsaved").exists())
+
     def test_remote_proof(self):
         self.assertEqual(
             N.verify_saved(self.root, "sample", self.job)["head"],
@@ -255,6 +345,23 @@ if __name__ == "__main__":
 
 
 class RoleCheckpointTests(unittest.TestCase):
+    def test_shutdown_accepts_exit_that_did_not_start_a_model_turn(self):
+        with patch.object(N, "hc", side_effect=[{"started": False}, {"state": "live"}]) as hc, patch.object(
+            N, "agent_running", return_value=False
+        ), patch.object(N.time, "sleep"), patch.object(N.sp, "run", return_value=sp.CompletedProcess(
+            [], 0, "n / new: START NEW conversation\nChoice: "
+        )):
+            N.restart("t1", start=False)
+            self.assertEqual([c.args for c in hc.call_args_list], [("send", "t1", "/exit", "--if", "idle"), ("get", "t1")])
+
+    def test_shutdown_leaves_newly_busy_agent_alone(self):
+        with patch.object(N, "hc", side_effect=[{"started": False}, {"state": "live", "status": {"state": "working"}}]) as hc, patch.object(
+            N, "agent_running", return_value=True
+        ), patch.object(N.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                N.restart("t1", start=False)
+            self.assertEqual(hc.call_count, 2)
+
     def test_restart_menu_accepts_explicit_and_legacy_wording(self):
         self.assertTrue(N.menu_ready("n / new: START NEW conversation\nChoice: "))
         self.assertTrue(N.menu_ready("n: new chat\nChoice: "))

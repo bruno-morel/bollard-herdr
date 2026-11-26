@@ -53,6 +53,27 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.recover(existing=True).returncode, 0)
         self.assertEqual(self.record.read_bytes(), before)
 
+    def test_work_launch_prepares_missing_compose_but_explicit_start_requires_it(self):
+        env = dict(os.environ, XDG_STATE_HOME=str(self.base / 'state'))
+        env.pop('COMPOSE_FILE', None)
+        def work(*args):
+            return sp.run(['zsh', str(RECOVER.with_name('work')), *args],
+                          cwd=self.root, env=env, capture_output=True, text=True)
+        prepared = work('prepare', 'demo')
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        opened = work('_herdr-start', 'demo', '--if-configured')
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertTrue((self.target / 'docs/handoffs/demo/context.md').is_file())
+        self.assertEqual(list(self.runtime.rglob('compose.env')), [])
+        prompt = work('agent-prompt', 'demo')
+        self.assertEqual(prompt.returncode, 0, prompt.stderr)
+        self.assertIn('create a minimal root compose.yaml', prompt.stdout)
+        required = work('_herdr-start', 'demo')
+        self.assertNotEqual(required.returncode, 0)
+        self.assertIn('no Compose file', required.stderr)
+        (self.target / 'compose.yaml').touch()
+        self.assertNotIn('create a minimal root compose.yaml', work('agent-prompt', 'demo').stdout)
+
     def test_existing_only_does_not_invent_branch(self):
         result = self.recover(existing=True)
         self.assertNotEqual(result.returncode, 0)

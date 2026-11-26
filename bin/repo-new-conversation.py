@@ -6,6 +6,8 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
 from repo_process import agent_running
+from contextlib import ExitStack
+import repo_shutdown as shutdown
 import repo_operations as O
 import repo_role_handoff as handoffs
 import repo_roles as profiles
@@ -46,11 +48,19 @@ def validate(row, root, stream, key):
         )
     # Only the managed supervisor provides the verified New chat menu.
     command = row.get("argv", [])
-    if "repo_herdr.py" not in str(command):
+    if not managed(command, labels["repo-tools.role"], stream):
         raise RuntimeError(
             "Use this terminal’s own New chat menu; it is not a managed Herdr supervisor"
         )
     return labels
+
+
+def managed(argv, role, stream):
+    words = [Path(word).name for word in argv]
+    return any(words[i:i+4] == ["repo_herdr.py", "_pane", role, stream]
+               for i in range(len(words))) or (
+        role == "work" and words[:3] == ["work", "_herdr-pane", stream]
+    )
 
 
 ACTIVE = O.CHECKPOINT_ACTIVE
@@ -102,13 +112,32 @@ def push_destination(root, stream):
     )
 
 
-def verify_saved(root, stream, job):
+def clean_head(root, stream):
     if R.git(root, "symbolic-ref", "--quiet", "--short", "HEAD") != "codex/" + stream:
         raise RuntimeError("Branch changed; restart refused")
-    if R.git(root, "status", "--porcelain", "--untracked-files=all"):
+    if R.git(root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
         raise RuntimeError(
             "Uncommitted or untracked files remain; save intentional changes or explain the blocker"
         )
+    return R.git(root, "rev-parse", "HEAD")
+
+
+def verify_saved(root, stream, job):
+    head = clean_head(root, stream)
+    if job.get("merged_backup") == head:
+        dest = push_destination(root, stream)
+        if dest != job["destination"] or not shutdown.merged_base(root, head, dest["remote"], stream):
+            raise RuntimeError("The saved commit can no longer be verified on the remote default branch.")
+        url = R.git(root, "remote", "get-url", "--push", dest["remote"])
+        remote_ref = shutdown.run(root, "git", "ls-remote", "--", url, dest["ref"],
+                                  env=dict(os.environ, GIT_TERMINAL_PROMPT="0")).strip()
+        if remote_ref and remote_ref.split()[0] != head:
+            raise RuntimeError("The remote stream branch has a different tip. Reconcile it before shutdown.")
+        proof = dict(head=head)
+    else:
+        proof = verify_remote(root, stream, job, head)
+    if job.get("close_stream") and not job.get("agent_checkpoint"):
+        return proof
     rel = "docs/handoffs/" + stream + "/context.md"
     path = R.safe(root, rel)
     if not path.is_file() or job["token"] not in path.read_text():
@@ -122,10 +151,14 @@ def verify_saved(root, stream, job):
                 "Save the outgoing role progress note with this checkpoint token first"
             )
         R.git(root, "ls-files", "--error-unmatch", "--", note)
+    proof["context_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return proof
+
+
+def verify_remote(root, stream, job, head):
     destination = push_destination(root, stream)
     if destination != job["destination"]:
         raise RuntimeError("Push destination changed; restart refused")
-    head = R.git(root, "rev-parse", "HEAD")
     # Query the push destination directly; a stale tracking ref is not proof of backup.
     url = R.git(root, "remote", "get-url", "--push", destination["remote"])
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
@@ -144,10 +177,10 @@ def verify_saved(root, stream, job):
             "Remote checkpoint could not be verified. Resolve push/network/authentication first; conversation stays open"
         )
     if R.git(root, "rev-parse", "HEAD") != head or R.git(
-        root, "status", "--porcelain", "--untracked-files=all"
+        root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"
     ):
         raise RuntimeError("Files changed during verification; restart refused")
-    return dict(head=head, context_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    return dict(head=head)
 
 
 def checkpoint_prompt(stream, job):
@@ -177,8 +210,13 @@ def checkpoint_prompt(stream, job):
     extra = ""
     if job.get("handoff"):
         extra = f"Before committing, save your role progress in {handoffs.notes(stream, job['handoff'])}, including Checkpoint: {job['token']}. Keep shared context current and preserve all other role notes. The destination role is {job['handoff']['id']}; record next steps for it. The controller will open that role after verification, not continue this role."
+    purpose = "save a checkpoint and start a new conversation"
+    after = "start a fresh one with the selected role and shared handoff"
+    if job.get("close_stream"):
+        purpose = "close down this workstream"
+        after = "shut down the stream and remove ignored scratch files. Report a blocker if scratch contains anything still needed"
     return f"""{extra}
-The user selected Save checkpoint and start a new conversation in this SAME stream.
+The user selected {purpose} in this SAME stream.
 Resume from {resume}. This is attempt {job.get('attempt',1)} of the SAME checkpoint token. Inspect actual files first. Preserve the saved context if it still accurately captures progress. Do NOT repeat a successful commit or push: if the checkout/context is already committed, skip committing; if the exact current commit is already on the designated remote, skip pushing. If new changes invalidate that saved work, save only what is missing. Report only the stages you actually enter.
 Do this bounded handoff now; do not continue implementation or start tests/review/helpers.
 Before step 1 run: {report} saving
@@ -188,7 +226,7 @@ If any step fails, run: {report} failed --detail "brief blocker (no secrets)" an
 1. Update docs/handoffs/{stream}/context.md with the actual current request, completed progress, decisions, unfinished work, next concrete steps, known failures, exact existing validation results/limitations, useful paths and how to resume. Preserve prior important context. Include the line Checkpoint: {job['token']}. Update implementation-plan.md if needed; do not overwrite handoff source documents or invent history.
 2. Inspect Git status, staged changes and diffs. Commit all intentional source/docs/test changes for this stream, including unfinished work as an honest WIP checkpoint. Preserve existing staged work. Do not discard, stash, amend, reset, force-add ignored assets, add secrets, or commit unrelated/uncertain files. If ownership or sensitive content is unclear, explain the blocker and stop with the conversation open. Durable artifacts belong in tracked docs/assets; scratch and local runtime are NOT backed up by this checkpoint. Record any needed ignored artifacts as a limitation and ask if they must be preserved elsewhere.
 3. Push ONLY the stream branch to remote {dest['remote']}, ref {dest['ref']}. You are explicitly authorized to commit and push this checkpoint. Never push to main, force-push, bypass hooks, merge/rebase, change remotes, deploy, reset Claude budgets or claim completion/review approval. If the push or hooks fail, report the error and stop; do not broaden the task to fix everything.
-4. Run {command} as your LAST operation. It independently verifies clean tracked/untracked state, the saved context and the actual remote commit. If it fails, explain why and stop; no automatic test reruns. On success, end your turn and wait. The controller will exit this chat normally and start a fresh one with the selected role and shared handoff. Do not exit or start the new conversation yourself.
+4. Run {command} as your LAST operation. It independently verifies clean tracked/untracked state, the saved context and the actual remote commit. If it fails, explain why and stop; no automatic test reruns. On success, end your turn and wait. The controller will exit this chat normally and {after}. Do not exit or start the new conversation yourself.
 """
 
 
@@ -240,8 +278,8 @@ def menu_ready(text):
 
 def restart(target, start=True):
     sent = hc("send", target, "/exit", "--if", "idle")
-    if sent.get("started") is False:
-        raise RuntimeError("Agent was no longer idle; restart stopped")
+    # /exit can succeed without starting a model turn. Verify the foreground
+    # program and its current prompt before acting on the terminal again.
     for _ in range(24):
         time.sleep(0.5)
         current = hc("get", target)
@@ -253,10 +291,14 @@ def restart(target, start=True):
             r = sp.run(
                 ["hc", "read", target], capture_output=True, text=True, timeout=10
             )
-            if r.returncode == 0 and menu_ready(r.stdout[-2000:]):
+            if r.returncode == 0 and menu_ready(r.stdout[-2000:]) and r.stdout.rstrip().endswith("Choice:"):
                 if start:
                     hc("send", target, "n")
                 return
+        elif sent.get("started") is False and (current.get("status") or {}).get("state") in ("working", "blocked"):
+            raise RuntimeError("Agent is busy or waiting for input. The exit request will not be repeated.")
+    if not start:
+        raise RuntimeError("Could not verify the agent’s exit to its resume menu. Check the terminal before continuing.")
     raise RuntimeError(
         "Checkpoint saved, but New chat menu was not confirmed. Exit normally and choose n; no automatic retry"
     )
@@ -338,7 +380,7 @@ def receipt(a, ctx, flow):
     print(
         json.dumps(
             dict(
-                message="Context, clean checkout and remote commit verified. End your turn; the controller will restart this conversation."
+                message="Context, clean checkout and remote commit verified. End your turn so the controller can finish the requested operation."
             )
         )
     )
@@ -352,7 +394,7 @@ def retry_stage(root, stream, job):
     path = R.safe(root, "docs/handoffs/" + stream + "/context.md")
     if not path.is_file() or job["token"] not in path.read_text():
         return "saving"
-    if R.git(root, "status", "--porcelain", "--untracked-files=all"):
+    if R.git(root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
         return "committing"
     try:
         verify_saved(root, stream, job)
@@ -367,6 +409,8 @@ def retry_job(a, ctx, flow):
         flow / "launch.lock"
     ), R.lock(review / "launch.lock"):
         job = R.read(flow / "new-chat.json", {})
+        if job.get("close_stream"):
+            raise RuntimeError("Use Close down workstream to recheck the current checkout and retry cleanup.")
         O.require_retry("checkpoint", job, a.retry, target=a.target)
         guard(flow, review)
         row = hc("get", a.target)
@@ -450,6 +494,99 @@ def launch_worker(root, stream, job):
         )
 
 
+def close_workstream(ctx, flow, job):
+    root, stream, review, _, key = ctx
+    target = job.get("target")
+    shutdown.check_owners(root, stream, key, target, hc)
+    R.ensure_tests_idle(review)
+    shutdown.scratch_ready(root)
+    shutdown.compose_env(root, stream, key)
+    verify_saved(root, stream, job)
+    state(flow, job, "closing", "Closing the saved conversation and cleaning up Docker and scratch…")
+    # Launchers for both roles share this lock. Keep their agent locks through cleanup.
+    with ExitStack() as locks:
+        locks.enter_context(R.lock(flow.parent / "herdr-launch.lock"))
+        if target:
+            row = hc("get", target)
+            if agent_running(row):
+                validate(row, root, stream, key)
+                restart(target, start=False)
+            require_close_menu(hc("get", target), root, stream, key)
+        for role in ("studio", "work"):
+            locks.enter_context(R.lock(flow.parent / (role + ".lock")))
+        shutdown.check_owners(root, stream, key, target, hc)
+        verify_saved(root, stream, job)
+        if target:
+            require_close_menu(hc("get", target), root, stream, key)
+            hc("keep", target, "--off")
+            hc("keys", target, "ctrl+d")
+            for _ in range(20):
+                if hc("get", target).get("state") == "finished":
+                    break
+                time.sleep(0.25)
+            else:
+                raise RuntimeError("The terminal did not confirm exit. Inspect it before retrying cleanup.")
+        def verify_volumes():
+            proof = verify_saved(root, stream, job)
+            if (proof["head"] != job["volume_head"]
+                    or not shutdown.merged_base(root, proof["head"], job["destination"]["remote"], stream)
+                    or clean_head(root, stream) != proof["head"]):
+                raise RuntimeError("Merge or checkout changed since confirmation. Volumes kept. Check again.")
+
+        volumes = job.get("volumes", [])
+        if volumes:
+            verify_volumes()
+        removed = shutdown.cleanup(root, stream, key, volumes, verify_volumes)
+        verify_saved(root, stream, job)
+    message = "Workstream shut down. Clean checkout and remote commit verified."
+    if removed:
+        message += " Deleted volumes: " + ", ".join(removed) + "."
+    if set(volumes) - set(removed):
+        message += " Some selected volumes were absent or no longer stream-owned."
+    state(flow, job, "closed", message)
+
+
+def require_close_menu(row, root, stream, key):
+    labels = row.get("labels") or {}
+    role = labels.get("repo-tools.role")
+    if (row.get("state") != "live" or role not in ("studio", "work")
+        or not managed(row.get("argv", []), role, stream)
+        or (labels.get("repo-tools.repo"), labels.get("repo-tools.stream")) != (key, stream)
+        or not os.path.samefile(labels.get("repo-tools.checkout", ""), root)
+        or agent_running(row)):
+        raise RuntimeError("The selected terminal is no longer at its managed resume menu.")
+    screen = shutdown.run(root, "hc", "read", row["address"])
+    if not menu_ready(screen[-2000:]) or not screen.rstrip().endswith("Choice:"):
+        raise RuntimeError("Return the terminal to its managed resume menu before shutdown.")
+
+
+def prepare_close(ctx, flow, job):
+    root, stream, review, _, key = ctx
+    shutdown.check_owners(root, stream, key, job.get("target"), hc)
+    R.ensure_tests_idle(review)
+    if job.get("target"):
+        row = hc("get", job["target"])
+        if agent_running(row):
+            validate(row, root, stream, key)
+            if R.git(root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
+                job["agent_checkpoint"] = True
+                return False
+        else:
+            require_close_menu(row, root, stream, key)
+    head = clean_head(root, stream)
+    dest = push_destination(root, stream)
+    if dest != job["destination"]:
+        raise RuntimeError("Push destination changed. Inspect the stream before retrying.")
+    state(flow, job, "verifying", "Saving the committed stream branch to its remote…")
+    if shutdown.merged_base(root, head, dest["remote"], stream):
+        job["merged_backup"] = head  # Merged PRs often already had their remote branch deleted.
+    else:
+        shutdown.run(root, "git", "-c", "push.followTags=false", "push", "--no-force", "--", dest["remote"],
+                     head + ":" + dest["ref"], env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    close_workstream(ctx, flow, job)
+    return True
+
+
 def worker(a, ctx, flow):
     root, stream, review, packet, key = ctx
     with R.lock(flow / "new-chat-worker.lock"), R.lock(flow / "launch.lock"), R.lock(
@@ -460,6 +597,8 @@ def worker(a, ctx, flow):
             raise RuntimeError("Checkpoint request changed; nothing sent")
         try:
             guard(flow, review)
+            if job.get("close_stream") and prepare_close(ctx, flow, job):
+                return
             initial = hc("get", job["target"])
             validate(initial, root, stream, key)
             state(
@@ -538,6 +677,9 @@ def worker(a, ctx, flow):
                         raise RuntimeError(
                             "Checkpoint changed after acknowledgement; restart refused"
                         )
+                    if job.get("close_stream"):
+                        close_workstream(ctx, flow, job)
+                        return
                     state(
                         flow,
                         job,
@@ -582,6 +724,10 @@ def main():
     p.add_argument("stream")
     p.add_argument("--target")
     p.add_argument("--confirm", action="store_true")
+    p.add_argument("--close-preview", action="store_true")
+    p.add_argument("--volume-head")
+    p.add_argument("--volume", action="append", default=[])
+    p.add_argument("--close-stream", action="store_true")
     p.add_argument("--status", action="store_true")
     p.add_argument(
         "--handoff-profile", help="Checkpoint then hand off to a configured role"
@@ -595,13 +741,29 @@ def main():
     a = p.parse_args()
     ctx, flow = paths(a.stream)
     root, stream, review, packet, key = ctx
+    if (a.close_preview or a.close_stream) and not root.samefile(Path.cwd()):
+        p.error("Open shutdown from the selected checkout")
+    if a.close_preview:
+        dest = push_destination(root, stream)
+        head = R.git(root, "rev-parse", "HEAD")
+        if R.git(root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
+            plan = dict(head=head, base=None, volumes=[])
+        else:
+            plan = shutdown.volume_plan(root, stream, key, dest["remote"], head)
+        plan["other_terminals"] = shutdown.terminal_owners(root, stream, key, a.target, hc)
+        print(json.dumps(plan))
+        return
+    if a.volume and (not a.close_stream or not re.fullmatch("[0-9a-f]{40,64}", a.volume_head or "")):
+        p.error("Volume deletion requires a confirmed shutdown and the previewed commit")
     if a.status:
         job = R.read(flow / "new-chat.json", {})
         print(json.dumps(O.describe("checkpoint", job)))
         return
+    if a.close_stream and (a.handoff_profile or not a.confirm or a.retry):
+        p.error("--close-stream requires --confirm and a separate shutdown request")
     if a.worker:
         return worker(a, ctx, flow)
-    if not a.target or not re.fullmatch("t[0-9a-z]+", a.target):
+    if not (a.close_stream and a.target is None) and not re.fullmatch("t[0-9a-z]+", a.target or ""):
         p.error("Select an exact local terminal ID")
     if a.retry:
         return retry_job(a, ctx, flow)
@@ -614,7 +776,11 @@ def main():
     with R.lock(flow / "new-chat.lock"):
         with R.lock(flow / "launch.lock"), R.lock(review / "launch.lock"):
             guard(flow, review)
-            labels = validate(hc("get", a.target), root, stream, key)
+            if a.target and not a.close_stream:
+                validate(hc("get", a.target), root, stream, key)
+            if a.close_stream:
+                shutdown.check_owners(root, stream, key, a.target, hc)
+                R.ensure_tests_idle(review)
             handoff = None
             if a.handoff_profile:
                 import repo_herdr as H
@@ -648,13 +814,16 @@ def main():
                 target=a.target,
                 destination=destination,
                 handoff=handoff,
+                close_stream=a.close_stream,
+                volume_head=a.volume_head,
+                volumes=a.volume,
                 stream=stream,
             )
             state(
                 flow,
                 job,
                 "queued",
-                "Checkpoint requested; current conversation will save context and push before restart.",
+                "Workstream shutdown queued." if a.close_stream else "Checkpoint requested; current conversation will save context and push before restart.",
             )
         launch_worker(root, stream, job)
         print(
@@ -662,6 +831,7 @@ def main():
                 dict(
                     ready=True,
                     state="queued",
+                    token=job["token"],
                     terminal=a.target,
                     message=job["message"],
                 )

@@ -4,6 +4,16 @@ import os
 from pathlib import Path
 
 
+def compose_file(root):
+    for name in ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"):
+        path = root / name
+        if path.is_file():
+            return path
+        if os.path.lexists(path):
+            raise ValueError(f"Expected a readable Compose file at {path}")
+    return None
+
+
 def prepared_environment(values, root):
     """Studio allocates state.env before it ever generates a Compose environment.
 
