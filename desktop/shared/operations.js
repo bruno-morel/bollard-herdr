@@ -28,18 +28,6 @@ export function progressText(job) {
   return mark + ' ' + label + ' · ' + Math.floor(seconds / 60) + 'm';
 }
 
-export function currentOperation(checkpoint, opening, workflow) {
-  const candidates = [checkpoint, opening, workflow].filter(job => job?.state || job?.message);
-  const active = candidates.find(job => operation(job).active || job.active);
-  if (active) return active;
-  // Keep recent failures/results visible, not an old checkpoint forever.
-  return candidates.sort((a, b) => numericTime(b.updated) - numericTime(a.updated))[0] || {};
-}
-
-function numericTime(value) {
-  return typeof value === 'number' ? value : Date.parse(value || '') / 1000 || 0;
-}
-
 // These are the only desktop calls needed to observe or request checkpoints.
 // The backend owns validation, retries and operation state.
 export async function requestCheckpoint(target, retry = false) {
@@ -62,7 +50,7 @@ export async function refreshStatuses(lanes) {
     const key = JSON.stringify([context.on, context.cwd]);
     const results = await Promise.allSettled([
       command('work', ['flow', 'status', context.stream], context),
-      command('repo-new-conversation.py', [context.stream, '--status'], context),
+      command('repo-new-conversation.py', [context.stream, '--status', '--activity'], context),
     ]);
     const errors = [];
     for (let i = 0; i < results.length; i++) {

@@ -141,6 +141,21 @@ class Checkpoint(unittest.TestCase):
                 N.prepare_close(self.ctx,self.flow,self.job)
             self.assertTrue((self.root / "unsaved").exists())
 
+    def test_status_includes_only_requested_read_only_activity(self):
+        tests = self.review.parents[2] / "tests" / "key" / "sample" / "state.json"
+        N.R.write(tests, dict(state="running", current="browser", heartbeat=N.time.time(),
+                              config={"checks": [{}, {}]}, results=[dict(id="unit", exit_code=0)]))
+        def query(*args):
+            with patch.object(N, "paths", return_value=(self.ctx, self.flow)), patch.object(
+                sys, "argv", ["checkpoint", "sample", "--status", *args]
+            ), patch.object(N, "hc", side_effect=AssertionError("Unexpected agent call")), contextlib.redirect_stdout(io.StringIO()) as out:
+                N.main()
+                return json.loads(out.getvalue())
+        self.assertEqual(query(), {})
+        summary = query("--activity")["activity"]
+        self.assertEqual(summary["current"], "Running browser")
+        self.assertIn("Check unit passed", summary["last"])
+
     def test_remote_proof(self):
         self.assertEqual(
             N.verify_saved(self.root, "sample", self.job)["head"],

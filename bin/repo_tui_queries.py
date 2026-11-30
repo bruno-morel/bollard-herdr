@@ -5,6 +5,29 @@ from functools import partial
 from repo_stream_picker import label
 
 
+def waiting_relatives(rows, lead):
+    """Scope the compact terminal listing to this host and stream, including native children."""
+    address = lead["address"]
+    host, _, terminal = address.rpartition("/")
+    checkout = label(lead, "checkout") or lead.get("cwd")
+    stream = label(lead, "stream")
+    live = {r["address"].rpartition("/")[2]: r for r in rows if r.get("state") == "live"
+            and r.get("address") and r["address"].rpartition("/")[0] == host}
+    members = {terminal}
+    for key, row in live.items():
+        tags = row.get("labels") or {}
+        if stream and tags.get("repo-tools.stream") == stream and checkout and checkout in (
+            tags.get("repo-tools.checkout"), tags.get("repo-tools.parent-checkout"), row.get("cwd")
+        ):
+            members.add(key)
+    previous = set()
+    while previous != members:
+        previous = members.copy()
+        members.update(key for key, r in live.items() if (r.get("parent") or "").rpartition("/")[2] in previous)
+    return [r for key, r in live.items() if key in members and key != terminal
+            and (r["status"].get("state") if isinstance(r.get("status"), dict) else r.get("status")) == "blocked"]
+
+
 def queries(backend, row, tab, *, panel=False, attached=False, frozen=False):
     """Return lazy (cache key, callable, interval) requests for one stream."""
     row = dict(row)
@@ -20,8 +43,12 @@ def queries(backend, row, tab, *, panel=False, attached=False, frozen=False):
     def work(key, *args, period=5):
         result.append((key, partial(backend.work, row, *args), period))
 
+    if panel and attached:
+        def waiting():
+            return waiting_relatives(backend.hc("ls").get("terminals", []), row)
+        result.append(("waiting", waiting, 5))
     if panel:
-        call("checkpoint", "repo-new-conversation.py", [stream, "--status"], 3)
+        call("checkpoint", "repo-new-conversation.py", [stream, "--status", "--activity"], 3)
     if tab in ("docs", "files", "git"):
         result.append((tab, partial(backend.data, row, tab), 10))
     elif tab == "docker" and not frozen:

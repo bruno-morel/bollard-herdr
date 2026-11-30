@@ -22,7 +22,7 @@ class QueryTests(unittest.TestCase):
             fn()
         self.backend.work.assert_any_call(self.row, 'review', 'demo', '--status', '--json')
         self.backend.work.assert_any_call(self.row, 'complete', 'demo', '--status', '--json')
-        self.backend.call.assert_called_once_with(self.row, 'repo-new-conversation.py', ['demo', '--status'])
+        self.backend.call.assert_called_once_with(self.row, 'repo-new-conversation.py', ['demo', '--status', '--activity'])
         self.assertEqual(requests['completion'][1], 15)
 
     def test_tests_only_reads_status(self):
@@ -72,3 +72,17 @@ class QueryTests(unittest.TestCase):
                 requests[key][0]()
                 self.assertEqual(len(self.backend.mock_calls), 1)
                 self.backend.reset_mock()
+
+    def test_waiting_children_are_scoped_and_finished_replies_are_passive(self):
+        from repo_tui_queries import waiting_relatives
+        lead = dict(self.row, cwd="/checkout")
+        def row(address, state, **values):
+            return dict(address=address, state="live", status={"state": state}, **values)
+        rows = [row("host/t2", "working"), row("host/t3", "done", parent="t2"),
+                row("host/t4", "blocked", parent="host/t3", labels=None),
+                row("other/t4", "blocked", parent="other/t3"), row("host/t8", "blocked", cwd="/unrelated")]
+        self.assertEqual([r["address"] for r in waiting_relatives(rows, lead)], ["host/t4"])
+        self.assertNotIn("waiting", self.requests("home", panel=True))
+        self.backend.hc.return_value = {"terminals": rows}
+        self.requests("home", panel=True, attached=True)["waiting"][0]()
+        self.backend.hc.assert_called_once_with("ls")

@@ -15,3 +15,23 @@ test('stale reports do not claim a loop or disconnect; errors remain explicit',(
  assert.equal(activity({...r,state:'finished'}).health,'Conversation ended');
  assert.equal(activity(null).health,'No conversation');
 });
+
+import {streamStatus} from '../../desktop/shared/activity.js';
+test('finished replies stay passive even with a stale permission kind',()=>{
+ const lead={state:'live',status:{state:'done',kind:'permission'}};
+ const summary=streamStatus(lead,[]);
+ assert.equal(summary.label,'Turn finished');
+ assert.equal(summary.action,'No input requested');
+ assert.equal(summary.attention,false);
+ assert.equal(streamStatus(lead,[{state:'finished',status:'blocked'}]).attention,false);
+});
+test('a live permission request and concurrent test evidence remain distinct',()=>{
+ const lead={state:'live',status:'working'};
+ const child={state:'live',status:{state:'blocked',kind:'permission',msg:'Allow command?'}};
+ const summary=streamStatus(lead,[child],{current:'Running browser',last:'Check unit passed'});
+ assert.equal(summary.label,'Permission needed');
+ assert.equal(summary.current,'Running browser');
+ assert.equal(summary.last,'Check unit passed');
+ assert.match(summary.action,/Allow command/);
+ assert.equal(streamStatus(null,[],{},'Offline').label,'Status unavailable');
+});

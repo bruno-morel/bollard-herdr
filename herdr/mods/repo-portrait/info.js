@@ -149,7 +149,7 @@ export default class Info extends View {
 export class Questions extends View {
  render(){
   const c=scopedLocation(),t=theme(),lane=props()?.lane,selected=(shared('repo.portrait.questions')||{})[lane];
-  const all=relatives(c),waiting=all.filter(r=>state(r)==='blocked'||(r.parent&&state(r)==='done'&&Number(r.labels?.['herdr.seen']??-1)<Number(r.turn??0)));
+  const all=relatives(c),waiting=all.filter(r=>r.state==='live'&&state(r)==='blocked');
   const rows=all.filter(r=>waiting.includes(r)||r.address===selected),embedded=props()?.embedded;
   let el=v_flex().size_full().min_h(0).bg(toolColors().background).text_color(t.foreground).p(10).gap(6)
    .child(h_flex().gap(6).items_center().child(div().flex_1().text_size(12).font_semibold().child('Questions · '+waiting.length+' pending'))

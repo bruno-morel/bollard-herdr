@@ -164,3 +164,66 @@ def describe(kind, job, *, now=None):
         "steps": steps,
     }
     return out
+
+
+def tests_activity(run, now):
+    state = run.get("state")
+    if not state or state == "not-run":
+        return {}
+    results = run.get("results") or []
+    checks = (run.get("config") or {}).get("checks") or []
+    finished = [r for r in results if r.get("exit_code") not in (None, -1)]
+    failed = sum(r["exit_code"] != 0 for r in finished)
+    last = ""
+    if finished:
+        result = finished[-1]
+        outcome = "passed" if result["exit_code"] == 0 else "failed"
+        last = f"Check {result['id']} {outcome}"
+        if checks:
+            last += f" · {len(finished)}/{len(checks)} checks finished"
+        if failed:
+            last += f" · {failed} failed"
+    active = state in ("queued", "preparing", "running")
+    stamp = timestamp(run.get("heartbeat") or run.get("finished"))
+    current = {"preparing": "Choosing checks", "queued": "Tests queued", "running": "Running checks"}.get(state, "")
+    if state == "running" and run.get("current"):
+        current = "Running " + run["current"]
+    action = ""
+    if active and now - stamp > 90:
+        current, action = "Test status unavailable", "Inspect the test runner in Tests."
+    if not active:
+        # A saved result is historical. Only the Tests pane checks source freshness.
+        last = "Last test run · " + state + (" · " + last if last else "")
+    return dict(current=current, last=last, action=action, stamp=stamp)
+
+
+def stream_activity(checkpoint, receipt, tests, workflow, now):
+    candidates = []
+    if tests:
+        candidates.append(tests_activity(tests, now))
+    op = checkpoint.get("operation") or {}
+    if op:
+        title = "Shutdown" if checkpoint.get("close_stream") else "Checkpoint"
+        current = title + " · " + op["label"] if op["active"] or op["failed"] else ""
+        last = ""
+        if receipt.get("head") and receipt.get("token") == checkpoint.get("token"):
+            last = "Checkpoint verified · " + receipt["head"][:8]
+        if op["success"]:
+            last = checkpoint.get("message") or op["label"]
+        action = ""
+        if op["failed"]:
+            action = checkpoint.get("message") or "Inspect the checkpoint."
+            if op.get("can_retry"):
+                action += " Retry the unfinished step in Checkpoint."
+        candidates.append(dict(current=current, last=last, action=action,
+                               stamp=timestamp(checkpoint.get("updated"))))
+    state = workflow.get("state")
+    if state in ("queued", "preparing", "implementing", "fixing", "reviewing", "needs-you"):
+        candidates.append(dict(current="Workflow · " + state, last="",
+                               action=(workflow.get("message") or "Open workflow details.") if state == "needs-you" else "",
+                               stamp=timestamp(workflow.get("updated"))))
+    candidates = sorted(filter(None, candidates), key=lambda item: item["stamp"], reverse=True)
+    # Report the current job and any outstanding action independently. A new test
+    # can be running while a checkpoint still needs a decision.
+    return {key: next((item[key] for item in candidates if item[key]), "")
+            for key in ("current", "last", "action")}

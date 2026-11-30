@@ -727,6 +727,7 @@ def main():
     p.add_argument("--volume", action="append", default=[])
     p.add_argument("--close-stream", action="store_true")
     p.add_argument("--status", action="store_true")
+    p.add_argument("--activity", action="store_true", help="Include saved stream activity in status")
     p.add_argument(
         "--handoff-profile", help="Checkpoint then hand off to a configured role"
     )
@@ -755,7 +756,17 @@ def main():
         p.error("Volume deletion requires a confirmed shutdown and the previewed commit")
     if a.status:
         job = R.read(flow / "new-chat.json", {})
-        print(json.dumps(O.describe("checkpoint", job)))
+        report = O.describe("checkpoint", job)
+        if a.activity:
+            tests = review.parents[2] / "tests" / key / stream / "state.json"
+            try:
+                token = job.get("token", "")
+                receipt = R.read(flow / ("checkpoint-" + token + ".json"), {}) if re.fullmatch(r"[a-zA-Z0-9-]+", token) else {}
+                report["activity"] = O.stream_activity(report, receipt, R.read(tests, {}),
+                                                     R.read(flow / "state.json", {}), time.time())
+            except (OSError, ValueError) as exc:
+                report["activity"] = {"error": "Could not read saved stream activity: " + str(exc)}
+        print(json.dumps(report))
         return
     if a.close_stream and (a.handoff_profile or not a.confirm or a.retry):
         p.error("--close-stream requires --confirm and a separate shutdown request")

@@ -4,20 +4,19 @@ export function attentionRows(rows){
  return rows.filter(r=>{
   if(r.state!=='live'||!r.address||seen.has(r.address))return false;
   const status=typeof r.status==='string'?r.status:r.status?.state;
-  const done=status==='done' && !(r.turn!=null && Number(r.labels?.['herdr.seen']??-1)>=r.turn);
-  if(status!=='blocked'&&!done)return false;
+  if(status!=='blocked')return false;
   seen.add(r.address);return true;
  }).map(r=>{
   const host=r.address.includes('/')?r.address.slice(0,r.address.lastIndexOf('/')):null;
   const parentId=r.parent && host && !r.parent.includes('/') ? host+'/'+r.parent : r.parent;
   const parent=rows.find(t=>t.address===parentId);
-  const l={...(parent?.labels||{}),...(r.labels||{})},status=typeof r.status==='string'?r.status:r.status?.state;
+  const l={...(parent?.labels||{}),...(r.labels||{})};
   const cwd=l['repo-tools.checkout']||r.cwd||'';
-  return {...r,reason:status==='blocked'?'Waiting for input':'Unread response',
+  return {...r,reason:'Waiting for input',
    display:(r.parent ? (r.title||r.name||r.address) : (l['repo-tools.stream']||r.title||r.name||r.address)),
    context:{terminal:r.address,parent:parentId,on:r.address.includes('/')?r.address.slice(0,r.address.lastIndexOf('/')):null,
     cwd,stream:l['repo-tools.stream'],role:parent?.labels?.['repo-tools.role']||l['repo-tools.role']}};
- }).sort((a,b)=>(a.reason==='Waiting for input'?0:1)-(b.reason==='Waiting for input'?0:1)||a.display.localeCompare(b.display));
+ }).sort((a,b)=>a.display.localeCompare(b.display));
 }
 export async function focusAttention(row){
  try{

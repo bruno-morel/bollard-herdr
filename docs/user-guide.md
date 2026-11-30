@@ -56,7 +56,7 @@ the right. Changing one view's tool does not change the other stream.
 
 | Window control | What it does |
 | --- | --- |
-| Agents need you | Count waiting agents and unread finished responses across connected machines/windows. Click to focus the existing window; choose an agent when several need attention. |
+| Agents need you | Count live agents waiting for input across connected machines and windows. Finished replies stay in Conversation. Click to focus the existing window; choose an agent when several need attention. |
 | Spaces & agents | Show/hide the sidebar for browsing spaces and agent activity. |
 | Add stream → Below | Add a stream view in a vertical stack. |
 | Add stream → Beside | Add a view alongside the others. |
@@ -462,9 +462,14 @@ No extra reviewer calls or Claude allowance changes are involved.
 
 ### Status, questions and phone Live Activity
 
-Each desktop stream has a small status indicator beside its controls. Hover it
-for the reported connection/agent state and age of the last status report.
-The TUI shows the same status summary in its header. Errors fetching status
+Click the status beside the desktop stream name, or tap the TUI header badge
+or press **u**. The badge fits on one line on a phone. Its detail shows the
+current activity, the last confirmed step, and any action requested. Running
+tests show the current check and saved check results. A completed run is
+labelled as historical. A checkpoint can report that it is pushing before
+Bollard has verified the remote commit. **Turn finished** means the reply is
+ready to read. The window’s **needs you** count and pending Questions include
+only live agents reporting that they are blocked. Errors fetching status
 remain visible; this indicator is not a probe of Docker, the VPN or every
 installed dependency. An ended conversation is different from a working agent.
 

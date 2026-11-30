@@ -14,7 +14,7 @@ import re
 import repo_stream_picker as W
 from repo_terminal_ui import UI, clean, clipped
 from repo_helper_context import PRESETS
-from repo_tui_present import tree_rows, lines_for, test_line, info_lines, activity
+from repo_tui_present import tree_rows, lines_for, test_line, info_lines, activity, stream_status
 from repo_tui_common import (
     Backend,
     control,
@@ -451,6 +451,11 @@ class Panel:
         return self.dialog(lambda: self.ui.busy(title, fn))
 
     def action(self, name):
+        if name == "stream-status":
+            summary = self.status_details()
+            detail = "\n\n".join([summary["current"], "Last confirmed · " + summary["last"],
+                                   summary["action"], summary["timing"]])
+            return self.dialog(lambda: self.ui.message("Stream status", detail))
         if name == "tests-run":
             return self.run_tests()
         if name == "home":
@@ -1005,6 +1010,12 @@ class Panel:
         self.buttons.append((y, x, x + width, action))
         return x + width + 1
 
+    def status_details(self):
+        rows = self.cache.get("waiting", []) if "waiting" not in self.errors else []
+        return stream_status(self.cache.get("lead", self.row), rows,
+                             self.cache.get("checkpoint", {}).get("activity", {}), time.time(),
+                             self.errors.get("lead") or self.errors.get("checkpoint") or self.errors.get("waiting"))
+
     def header(self):
         h, w = self.s.getmaxyx()
         lead = self.cache.get("lead", self.row)
@@ -1012,17 +1023,19 @@ class Panel:
         color = (
             4
             if s in ("error", "failed")
-            else 3 if s in ("blocked", "done") else 2 if s == "working" else 1
+            else 3 if s == "blocked" else 2 if s == "working" else 1
         )
         title = (
             self.row.get("project_name", "") + " / " + W.label(self.row, "stream")
         ).strip(" /") or "Choose stream"
-        self.ui.put(
-            0,
-            1,
-            title + " · " + W.label(self.row, "role") + " · " + s + " · " + activity(lead, time.time(), self.errors.get("lead"))["health"],
-            curses.A_BOLD | self.ui.color(color),
-        )
+        if self.view == "panel":
+            summary = self.status_details()
+            badge = "u " + clipped(summary["label"], max(4, min(26, w // 2 - 4)))
+            x = w - display_width(badge) - 3
+            self.ui.put(0, 1, clipped(title + " · " + W.label(self.row, "role"), max(0, x - 2)), curses.A_BOLD)
+            self.button(0, max(1, x), badge, "stream-status", 3 if summary["attention"] else color)
+        else:
+            self.ui.put(0, 1, title + " · " + s, curses.A_BOLD | self.ui.color(color))
         browser = self.tab.title() if self.tab in ("docs", "files", "git") else "Docs"
         checks = "Review" if self.tab == "review" else "Tests"
         items = (
@@ -1480,10 +1493,14 @@ class Panel:
         elif self.tab in ("agents", "questions"):
             rows = self.cache.get("agents", {}).get("agents", [])
             self.rows = (
-                [r for r in rows if status(r) == "blocked"]
+                [r for r in rows if r.get("state") == "live" and status(r) == "blocked"]
                 if self.tab == "questions"
                 else rows
             )
+            if self.tab == "questions" and "waiting" in self.cache and "waiting" not in self.errors:
+                lead = self.cache.get("lead") or {}
+                self.rows = [lead] if lead.get("state") == "live" and status(lead) == "blocked" else []
+                self.rows.extend(self.cache["waiting"])
             self.index = max(0, min(self.index, len(self.rows) - 1))
             for i, r in enumerate(self.rows[: height // 2]):
                 st = status(r)
@@ -1514,7 +1531,7 @@ class Panel:
                     line,
                     (curses.A_REVERSE if i == self.index else 0)
                     | self.ui.color(
-                        3 if st in ("blocked", "done") else 2 if st == "working" else 1
+                        3 if st == "blocked" else 2 if st == "working" else 1
                     ),
                 )
                 self.ui.put(y + i * 2 + 1, 2, report["timing"] + " · " + (report["message"] or r.get("title") or "Open conversation for the exact prompt"), curses.A_DIM)
@@ -1591,6 +1608,8 @@ class Panel:
             self.dialog(lambda: self.ui.outside(lambda: self.b.attach(address)))
 
     def key(self, k):
+        if k == "u" and self.view == "panel":
+            return self.action("stream-status")
         if k == curses.KEY_MOUSE:
             try:
                 _, x, y, _, flags = curses.getmouse()

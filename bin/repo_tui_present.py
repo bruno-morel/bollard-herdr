@@ -201,3 +201,25 @@ def activity(row, now, error=""):
     kind = {"permission": "Permission needed", "question": "Question"}.get(s.get("kind"), "Input needed" if state == "blocked" else state)
     health = "Status unavailable" if error else "No conversation" if not row else "Conversation ended" if row.get("state") != "live" else "Status not reported" if state == "unknown" else "Agent reported an error" if state in ("error", "failed") else "Status available"
     return dict(kind=kind, health=health, timing="Last status " + elapsed + " ago" if elapsed else "Status time unavailable", message=s.get("msg") if isinstance(s.get("msg"), str) else "")
+
+
+def stream_status(lead, rows, saved, now, error=""):
+    report = activity(lead, now)
+    lead = lead or {}
+    state = lead.get("status")
+    state = state.get("state") if isinstance(state, dict) else state
+    live = lead.get("state") == "live"
+    agent = {"working": "Working", "idle": "Idle", "blocked": "Waiting for input",
+             "done": "Turn finished"}.get(state, report["health"]) if live else report["health"]
+    waiting = next((r for r in [lead, *rows] if r.get("state") == "live" and
+                    (r["status"].get("state") if isinstance(r.get("status"), dict) else r.get("status")) == "blocked"), None)
+    request = activity(waiting, now) if waiting else {}
+    error = error or saved.get("error")
+    action = saved.get("action")
+    details = [request["kind"] + " · " + (request["message"] or "Open Questions")] if request else []
+    details.extend(x for x in (action, error) if x)
+    label = request.get("kind") or ("Status unavailable" if error else "Action needed" if action else saved.get("current") or agent)
+    last = saved.get("last") or ("Agent finished its turn" if live and state == "done" else "No confirmed step reported")
+    return dict(label=label, current=saved.get("current") or agent, last=last, timing=report["timing"],
+                action="\n".join(details) or ("No input requested" if live and state and state != "unknown" else "Input status unknown"),
+                attention=bool(request or action))

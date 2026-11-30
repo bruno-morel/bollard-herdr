@@ -1,11 +1,10 @@
 import Move, {receiveMove} from './move.js';
-import {activity} from './activity.js';
+import {streamStatus} from './activity.js';
 import {attentionRows,focusAttention,requestAttention} from './attention.js';
 import {
   operation,
   stepText,
   progressText,
-  currentOperation,
   requestCheckpoint,
   refreshStatuses
 } from './operations.js';
@@ -82,6 +81,12 @@ import {
   INFO,
   info
 } from './ui.js';
+
+function laneStatus(context, lead) {
+  const key = JSON.stringify([context?.on, context?.cwd]);
+  return streamStatus(lead, relatives(context), (shared('repo.checkpoint-status') || {})[key]?.activity,
+    (shared('repo.operation-errors') || {})[key]);
+}
 
 function find(n, id) {
   if (n?.id === id) return n;
@@ -217,7 +222,9 @@ export default class Portrait extends View {
           }
           if (cmd.startsWith('attention-open:')) {
             const row=JSON.parse(decodeURIComponent(cmd.slice(15)));
-            cx.spawn(async cx => { await focusAttention(row); cx.notify(); });
+            const waiting = attentionRows(terminals()).find(r => r.address === row.address);
+            if (waiting) cx.spawn(async cx => { await focusAttention(waiting); cx.notify(); });
+            else notify({title:'Input is no longer needed', body:'The agent has moved on.', level:'info'});
             continue;
           }
           if(cmd.startsWith('question-open:')){
@@ -542,6 +549,20 @@ export default class Portrait extends View {
       lead = leadFor(terminals(), c),
       buttons = (items) => h_flex().gap(4).flex_wrap().items_center().children(items);
     if (this.panel) return this.panel.render(cx);
+    if (this.kind === 'stream-status') {
+      const summary = laneStatus(c, lead);
+      const key = JSON.stringify([c?.on, c?.cwd]);
+      const job = (shared('repo.checkpoint-status') || {})[key];
+      return v_flex().p(12).gap(6).bg(t.background).text_color(t.foreground)
+        .child(div().font_semibold().child(summary.current))
+        .child(div().text_size(12).child('Last confirmed · ' + summary.last))
+        .child(div().text_size(12).text_color(summary.attention ? t.blocked : t.muted).child(summary.action))
+        .child(div().text_size(10).text_color(t.muted).child(summary.timing))
+        .when(!!job?.state, e => e.child(control('checkpoint-details', 'Checkpoint details', () => {
+          closeOverlay(p.overlay);
+          openOverlay({mod:'repo-portrait', kind:'dialog', width:430, props:{kind:'progress', key}});
+        })));
+    }
     if (this.kind === 'progress') {
       const job = (shared('repo.checkpoint-status') || {})[p.key] || {},
         op = operation(job),
@@ -565,10 +586,10 @@ export default class Portrait extends View {
     if (this.kind === 'attention') {
       const waiting=attentionRows(terminals());
       return v_flex().p(10).gap(5).bg(t.background).text_color(t.foreground)
-        .child(div().px(8).py(4).font_semibold().child(waiting.length+' agents need you'))
+        .child(div().px(8).py(4).font_semibold().child('Waiting for input · '+waiting.length))
         .children(waiting.map(row=>control('attention-'+row.address,row.display+' · '+row.reason,()=>{
           requestAttention(row,p.overlay);
-        },{icon:'message',tone:row.reason==='Waiting for input'?'attention':'ready'})))
+        },{icon:'message',tone:'attention'})))
         .when(!waiting.length,e=>e.child(div().px(8).py(6).text_color(t.muted).child('All caught up')));
     }
     if (this.kind === 'manager') {
@@ -841,7 +862,7 @@ export default class Portrait extends View {
     }));
     const tone = interactionTone(relatives(c), lead, shared(COMPLETE)) || (status?.state === 'needs-you' ? 'attention' : null),
       failed = panels => panelFailed(lane, c, panels);
-    const health = activity(lead,Date.now(),(shared('repo.operation-errors')||{})[key]);
+    const health = laneStatus(c, lead);
     const compact = (this.width || 1500) < 1250;
     return h_flex().id('stream-controls').size_full().px(8).gap(4).items_center().bg(t.chrome).text_color(t.foreground)
       .on_size_change((size, cx) => {
@@ -852,36 +873,21 @@ export default class Portrait extends View {
       })
       .child(div().id('choose-stream').min_w(120).max_w(300).flex_none().truncate().font_semibold().text_size(12).cursor_pointer().tooltip('Change stream or agent · ' + (c?.repo || '') + ' / ' + (c?.stream || ''))
         .on_click(() => picker(lane)).child((c?.repo || 'Choose') + ' / ' + (c?.stream || 'stream') + ' ▾'))
-      .child(div().text_size(10).flex_none().text_color(state === 'working' ? t.working : state === 'blocked' ? t.blocked : t.muted).child((c?.role || '') + ' · ' + state))
-      .when(!!((shared('repo.checkpoint-status') || {})[key]?.state || (shared('repo.operation-status') || {})[lane]?.message || ['queued', 'preparing', 'implementing', 'fixing', 'reviewing', 'needs-you'].includes(status?.state)), e => {
-        const job = (shared('repo.checkpoint-status') || {})[key] || {},
-          op = (shared('repo.operation-status') || {})[lane];
-        const j = currentOperation(job, op, status),
-          bad = operation(j).failed || j?.error;
-        const text = progressText(j);
-        return e.child(div().max_w(190).truncate().text_size(11).text_color(bad ? t.blocked : t.accent).cursor_pointer().on_click(() => {
-          if (j === job) openOverlay({
-            mod: 'repo-portrait',
-            kind: 'dialog',
-            width: 430,
-            props: {
-              kind: 'progress',
-              key
-            }
-          });
-          else notify({
-            title: 'Stream progress',
-            body: j?.message || j?.state,
-            level: bad ? 'warning' : 'info'
-          });
-        }).tooltip((j?.message || '') + '\n' + (j?.history || []).map(h => h.stage).join(' → ')).child(text));
+      .child(div().text_size(10).flex_none().text_color(state === 'working' ? t.working : state === 'blocked' ? t.blocked : t.muted).child(c?.role || ''))
+      .when(!!(shared('repo.operation-status') || {})[lane]?.active, e => {
+        const opening = shared('repo.operation-status')[lane];
+        return e.child(div().max_w(150).truncate().text_size(11).text_color(t.accent)
+          .tooltip(opening.message || '').child(progressText(opening)));
       })
       .when(!!(shared('repo.operation-status') || {})[lane]?.retry, e => e.child(control('retry-opening', 'Retry', () => run('repo-portrait.retry-open:' + encodeURIComponent(JSON.stringify((shared('repo.operation-status') || {})[lane].retry))), {
         icon: 'refresh',
         compact: true
       })))
-      .when(!!(shared('repo.operation-errors') || {})[key], e => e.child(div().text_size(11).text_color(t.blocked).tooltip((shared('repo.operation-errors') || {})[key]).child('⚠ Status unavailable')))
-      .child(div().text_size(10).text_color(health.bad?t.blocked:t.muted).cursor_pointer().on_click(()=>notify({title:health.health,body:health.timing+' · '+health.detail,level:health.bad?'warning':'info'})).tooltip(health.health+' · '+health.timing+'\n'+health.detail).child(health.bad?'⚠':'○'))
+      .child(div().id('stream-status').max_w(compact ? 100 : 190).truncate().text_size(11)
+        .text_color(health.bad || health.attention ? t.blocked : t.muted).cursor_pointer()
+        .on_click(() => openOverlay({mod:'repo-portrait', kind:'popup', width:335, props:{kind:'stream-status', lane}}))
+        .tooltip([health.current, 'Last confirmed · ' + health.last, health.action, health.timing].join('\n'))
+        .child(health.label))
       .child(div().flex_1().min_w(8))
       .child(control('view-agent', picked === 'questions' ? 'Questions' : 'Conversation', () => openOverlay({
         mod: 'repo-portrait',

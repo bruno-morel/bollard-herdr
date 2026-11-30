@@ -8,3 +8,26 @@ export function activity(row,now=Date.now(),error='') {
  const health=error?'Status unavailable':!row?'No conversation':row.state!=='live'?'Conversation ended':state==='unknown'?'Status not reported':['error','failed'].includes(state)?'Agent reported an error':'Status available';
  return {kind,health,bad:!!error||['error','failed'].includes(state),timing:elapsed?'Last status '+elapsed+' ago':'Status time unavailable',message:typeof s.msg==='string'?s.msg:'',detail:error||'Reported state only; quiet output does not mean stuck. Timing is the last status report, not total task duration.'};
 }
+
+export function streamStatus(lead, rows, saved = {}, error = '') {
+  const report = activity(lead);
+  const waiting = [lead, ...rows].find(row => row?.state === 'live' &&
+    (typeof row.status === 'string' ? row.status : row.status?.state) === 'blocked');
+  const state = typeof lead?.status === 'string' ? lead.status : lead?.status?.state;
+  const unavailable = error || saved.error;
+  const live = lead?.state === 'live';
+  const agent = !live ? report.health : ({
+    working: 'Working', done: 'Turn finished', blocked: 'Waiting for input', idle: 'Idle'
+  })[state] || report.health;
+  const request = waiting ? activity(waiting) : null;
+  const action = request ? request.kind + ' · ' + (request.message || 'Open Questions') : saved.action;
+  return {
+    label: request?.kind || (unavailable ? 'Status unavailable' : saved.action ? 'Action needed' : saved.current || agent),
+    current: saved.current || agent,
+    last: saved.last || (live && state === 'done' ? 'Agent finished its turn' : 'No confirmed step reported'),
+    action: [action, request && saved.action, unavailable].filter(Boolean).join('\n') ||
+      (live && state && state !== 'unknown' ? 'No input requested' : 'Input status unknown'),
+    timing: report.timing,
+    attention: !!action, bad: !!unavailable || report.bad
+  };
+}
