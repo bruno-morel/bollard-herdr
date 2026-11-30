@@ -51,7 +51,8 @@ class ActivityTests(unittest.TestCase):
         from repo_tui_panel import Panel
         panel = Panel.__new__(Panel)
         panel.s, panel.ui, panel.dialog = Mock(), Mock(), lambda fn: fn()
-        panel.s.getmaxyx.return_value = (16, 32)
+        panel.s.getmaxyx.return_value = (4, 32)
+        panel.s.get_wch.side_effect = ["j", "\x1b", "\x1b"]
         panel.ui.color.return_value = 0
         panel.row = dict(project_name="very-long-project", address="t1", labels={"repo-tools.stream":"long-stream"})
         panel.address = "t1"
@@ -62,6 +63,8 @@ class ActivityTests(unittest.TestCase):
         y, left, right, _ = next(x for x in panel.buttons if x[3] == "stream-status")
         self.assertTrue(y == 0 and 0 < left < right <= 32)
         panel.key("u")
-        self.assertIn("No input requested", panel.ui.message.call_args.args[1])
+        displayed = [call.args[2] for call in panel.ui.put.call_args_list]
+        self.assertIn("No input requested", displayed)
+        self.assertTrue(any("Last confirmed" in line for line in displayed))
         panel.key_action("stream-status")
-        self.assertEqual(panel.ui.message.call_count, 2)
+        self.assertEqual(panel.s.get_wch.call_count, 3)

@@ -452,10 +452,7 @@ class Panel:
 
     def action(self, name):
         if name == "stream-status":
-            summary = self.status_details()
-            detail = "\n\n".join([summary["current"], "Last confirmed · " + summary["last"],
-                                   summary["action"], summary["timing"]])
-            return self.dialog(lambda: self.ui.message("Stream status", detail))
+            return self.dialog(self.show_status)
         if name == "tests-run":
             return self.run_tests()
         if name == "home":
@@ -1012,9 +1009,49 @@ class Panel:
 
     def status_details(self):
         rows = self.cache.get("waiting", []) if "waiting" not in self.errors else []
-        return stream_status(self.cache.get("lead", self.row), rows,
-                             self.cache.get("checkpoint", {}).get("activity", {}), time.time(),
-                             self.errors.get("lead") or self.errors.get("checkpoint") or self.errors.get("waiting"))
+        lead_error = self.errors.get("lead", "")
+        lead = None if lead_error else self.cache.get("lead", self.row)
+        if "not_found" in lead_error:
+            lead_error = "The saved terminal is unavailable. Use Change stream to select its live conversation."
+        return stream_status(lead, rows, self.cache.get("checkpoint", {}).get("activity", {}), time.time(),
+                             lead_error or self.errors.get("checkpoint") or self.errors.get("waiting"))
+
+    def show_status(self):
+        summary = self.status_details()
+        text = "\n".join((summary["current"], "Last confirmed · " + summary["last"],
+                          summary["action"], summary["timing"]))
+        offset = 0
+        while True:
+            h, w = self.s.getmaxyx()
+            lines = lines_for(text, max(8, w - 2))
+            height = max(1, h - 1)
+            end = max(0, len(lines) - height)
+            offset = min(end, max(0, offset))
+            self.s.erase()
+            self.ui.put(0, 1, "Stream status · ↑↓ · ×", curses.A_BOLD)
+            for index, line in enumerate(lines[offset:offset + height], 1):
+                self.ui.put(index, 1, line)
+            self.s.refresh()
+            key = self.s.get_wch()
+            if key in ("q", "u", "\x1b", "\n", "\r", curses.KEY_ENTER):
+                return
+            if key == curses.KEY_MOUSE:
+                try:
+                    _, _, y, _, flags = curses.getmouse()
+                except curses.error:
+                    continue
+                if flags & getattr(curses, "BUTTON4_PRESSED", 0):
+                    offset -= 1
+                elif flags & getattr(curses, "BUTTON5_PRESSED", 0):
+                    offset += 1
+                elif y == 0 or offset == end:
+                    return
+                else:
+                    offset += height
+            elif key in ("j", curses.KEY_DOWN, curses.KEY_NPAGE):
+                offset += height if key == curses.KEY_NPAGE else 1
+            elif key in ("k", curses.KEY_UP, curses.KEY_PPAGE):
+                offset -= height if key == curses.KEY_PPAGE else 1
 
     def header(self):
         h, w = self.s.getmaxyx()
