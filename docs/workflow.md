@@ -159,8 +159,10 @@ Detach to leave an agent running. Closing a session is different from deleting
 its worktree. Read `work --help` before removal: force removal can discard changes
 and Docker volumes. The button is not a time machine.
 
-`work finish my-feature --delete-remote` proves the feature merged, then deletes
-the matching remote branch before local cleanup. A rejected push keeps the
+`work finish my-feature --delete-remote` checks that the feature reached `main` at the
+push destination, then deletes the matching remote branch before local cleanup.
+For a squash or rebase merge, it verifies the exact pull request head and that
+its merge commit is still on `main`. A rejected push keeps the
 workspace intact; fix the cause and rerun the same command. A remote branch with
 newer work is refused. Without `--delete-remote`, the remote stays put.
 

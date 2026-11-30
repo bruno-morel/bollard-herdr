@@ -136,6 +136,8 @@ def verify_saved(root, stream, job):
         proof = dict(head=head)
     else:
         proof = verify_remote(root, stream, job, head)
+    if clean_head(root, stream) != head:
+        raise RuntimeError("Commit changed during verification; restart refused")
     if job.get("close_stream") and not job.get("agent_checkpoint"):
         return proof
     rel = "docs/handoffs/" + stream + "/context.md"
@@ -176,10 +178,6 @@ def verify_remote(root, stream, job, head):
         raise RuntimeError(
             "Remote checkpoint could not be verified. Resolve push/network/authentication first; conversation stays open"
         )
-    if R.git(root, "rev-parse", "HEAD") != head or R.git(
-        root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"
-    ):
-        raise RuntimeError("Files changed during verification; restart refused")
     return dict(head=head)
 
 

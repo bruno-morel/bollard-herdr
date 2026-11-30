@@ -1,6 +1,7 @@
 """Exercise shell cleanup with real worktrees and inert Docker/session boundaries."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import shlex
@@ -25,6 +26,7 @@ class CleanupTests(unittest.TestCase):
         self.log = self.base / "calls"
         for name in ("work", "repo-context.zsh"):
             shutil.copy2(BIN / name, self.bin / name)
+        (self.bin / "repo_shutdown.py").symlink_to(BIN / "repo_shutdown.py")
         self.env = dict(
             os.environ,
             HOME=str(self.base),
@@ -39,7 +41,7 @@ class CleanupTests(unittest.TestCase):
         scripts = {
             "python3": """#!/bin/sh
 case "$1" in
-  -) exec "$REAL_PYTHON" "$@" ;;
+  -|*/repo_shutdown.py) exec "$REAL_PYTHON" "$@" ;;
   */repo-zellij-socket.py) echo "$HOME/socket" ;;
   */repo_sessions.py) echo work-test ;;
   */studio-session.py) exit 0 ;;
@@ -164,6 +166,42 @@ exec "$REAL_GIT" "$@"
         self.git("remote", "add", "origin", str(self.origin))
         self.git("push", "origin", "HEAD:refs/heads/main", "codex/demo")
 
+    def test_finish_checks_squash_commit_against_current_main(self):
+        self.remote()
+        self.git("-C", str(self.tree), "commit", "--allow-empty", "-qm", "stream work")
+        head = self.git("-C", str(self.tree), "rev-parse", "HEAD").strip()
+        self.git("commit", "--allow-empty", "-qm", "squash receipt")
+        squash = self.git("rev-parse", "HEAD").strip()
+        gh = self.bin / "gh"
+        gh.write_text("""#!/bin/sh
+case "$1 $2" in
+  "pr view") printf 'MERGED|today|example|%s\n' "$PR_HEAD" ;;
+  "pr list")
+    case " $* " in
+      *" --repo test-owner/test-repo "*" --base main "*) echo "$PR_ROWS" ;;
+      *) exit 1 ;;
+    esac ;;
+esac
+""")
+        gh.chmod(0o755)
+        # Use local transport even though the PR receipt names a GitHub repository.
+        github = "https://github.com/test-owner/test-repo.git"
+        self.git("config", f"url.{self.origin}.insteadOf", github)
+        wrapper = self.bin / "git"
+        wrapper.write_text(wrapper.read_text().replace(
+            'case "$*" in', 'case "$*" in\n  *"remote get-url --push --all origin") echo "$TEST_GITHUB"; exit 0 ;;'
+        ))
+        env = dict(TEST_GITHUB=github, PR_HEAD=head,
+                   PR_ROWS=json.dumps([dict(headRefOid=head, mergeCommit=dict(oid=squash), isCrossRepository=False)]))
+        result = self.run_work("finish", "demo", **env)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.preserved()
+        self.assertEqual(self.calls(), "")
+        self.git("push", str(self.origin), "HEAD:refs/heads/main")
+        result = self.run_work("finish", "demo", **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.tree.exists())
+
     def test_rejected_remote_delete_preserves_workspace_and_retry_succeeds(self):
         self.remote()
         hook = self.origin / "hooks/pre-receive"
@@ -182,6 +220,17 @@ exec "$REAL_GIT" "$@"
         self.assertEqual(
             self.git("ls-remote", "--heads", "origin", "refs/heads/codex/demo"), ""
         )
+
+    def test_new_local_commit_during_docker_shutdown_preserves_checkout(self):
+        self.remote()
+        (self.bin / "docker").write_text(
+            '#!/bin/sh\nexec "$REAL_GIT" commit --allow-empty -qm "Concurrent work"\n'
+        )
+        result = self.run_work("finish", "demo")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("commit changed", result.stderr)
+        self.preserved()
+        self.assertEqual(self.git("log", "-1", "--format=%s", "codex/demo").strip(), "Concurrent work")
 
     def test_absent_remote_is_successful_retry_after_local_failure(self):
         self.remote()

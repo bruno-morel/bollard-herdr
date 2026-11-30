@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 import shutil
 import subprocess as sp
+import sys
 
 from repo_compose import environment, prepared_environment
 from repo_herdr import same_path
@@ -79,43 +80,61 @@ def compose_env(root, stream, key):
     return environment(values)
 
 
+def remote_branch_tip(root, url, ref):
+    """Resolve one advertised branch and make that specific commit available locally."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    advertisement = run(root, "git", "ls-remote", "--symref", "--", url, ref, env=env)
+    oid = re.search(r"^([a-f0-9]{40,64})\t" + re.escape(ref) + "$", advertisement, re.M)
+    if not oid:
+        return None, None
+    tip = oid[1]
+    if ref == "HEAD":
+        symbolic = re.search(r"^ref: (refs/heads/[^\s]+)\tHEAD$", advertisement, re.M)
+        if not symbolic:
+            return None, None
+        ref = symbolic[1]
+    if sp.run(["git", "cat-file", "-e", tip + "^{commit}"], cwd=root, stderr=sp.DEVNULL).returncode:
+        run(root, "git", "fetch", "--no-tags", "--no-write-fetch-head", "--", url, ref, env=env)
+    return ref.removeprefix("refs/heads/"), tip
+
+
 def merged_base(root, head, remote, stream):
     """Prove the exact tip reached the push repository's current default branch."""
     url = run(root, "git", "remote", "get-url", "--push", remote).strip()
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    advertisement = run(root, "git", "ls-remote", "--symref", "--", url, "HEAD", env=env)
-    ref = re.search(r"^ref: (refs/heads/[^\s]+)\s+HEAD$", advertisement, re.M)
-    tip = re.search(r"^([a-f0-9]{40,64})\s+HEAD$", advertisement, re.M)
-    if not ref or not tip or ref[1] == "refs/heads/codex/" + stream:
+    base, tip = remote_branch_tip(root, url, "HEAD")
+    if not base or base == "codex/" + stream:
         return None
-    base = ref[1].removeprefix("refs/heads/")
-    if sp.run(["git", "cat-file", "-e", tip[1] + "^{commit}"], cwd=root, stderr=sp.DEVNULL).returncode:
-        run(root, "git", "fetch", "--no-tags", "--no-write-fetch-head", "--", url, ref[1], env=env)
-    def contained(commit):
-        return sp.run(["git", "merge-base", "--is-ancestor", commit, tip[1]], cwd=root).returncode == 0
-    if contained(head):
+    if contains_commit(root, tip, head):
         # A freshly cut branch already points into main. Its database may still be in use.
         log = run(root, "git", "reflog", "show", "--format=%H%x09%gs", "refs/heads/codex/" + stream).splitlines()
         if log:
             initial, _, reason = log[-1].partition("\t")
-            if initial != head and reason.startswith("branch: Created from ") and sp.run(
-                ["git", "merge-base", "--is-ancestor", initial, head], cwd=root
-            ).returncode == 0:
+            if initial != head and reason.startswith("branch: Created from ") and contains_commit(root, head, initial):
                 return base
+    if merged_pull_request(root, url, "codex/" + stream, base, head, tip):
+        return base
+    return None
+
+
+def contains_commit(root, tip, commit):
+    return sp.run(["git", "merge-base", "--is-ancestor", commit, tip], cwd=root).returncode == 0
+
+
+def merged_pull_request(root, url, branch, base, head, tip):
     github = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?", url)
     if github and shutil.which("gh"):
         try:
             rows = json.loads(run(root, "gh", "pr", "list", "--repo", github[1], "--state", "merged",
-                                  "--head", "codex/" + stream, "--base", base,
+                                  "--head", branch, "--base", base,
                                   "--json", "headRefOid,mergeCommit,isCrossRepository", timeout=15))
             for row in rows:
                 commit = (row.get("mergeCommit") or {}).get("oid", "")
                 if (row.get("isCrossRepository") is False and row["headRefOid"] == head
-                        and re.fullmatch(r"[a-f0-9]{40,64}", commit) and contained(commit)):
-                    return base
+                        and re.fullmatch(r"[a-f0-9]{40,64}", commit) and contains_commit(root, tip, commit)):
+                    return True
         except (RuntimeError, OSError, ValueError, sp.SubprocessError):
-            pass  # An unverified squash merge keeps its volumes.
-    return None
+            pass  # Without a receipt, preserve the workspace.
+    return False
 
 
 def owned_volumes(root, env):
@@ -164,3 +183,18 @@ def cleanup(root, stream, key, approved_volumes=(), verify_volumes=None):
         if (root / "scratch").is_dir() and any((root / "scratch").iterdir()):
             raise RuntimeError("Git preserved content in scratch. Inspect it before retrying.")
     return removed
+
+
+if __name__ == "__main__":
+    url, branch, head = sys.argv[1:]
+    root = Path.cwd()
+    try:
+        base, tip = remote_branch_tip(root, url, "refs/heads/main")
+    except (RuntimeError, OSError, sp.SubprocessError) as exc:
+        sys.exit(f"Could not verify origin/main: {exc}")
+    if tip and contains_commit(root, tip, head):
+        print("feature commit is contained in origin/main")
+    elif tip and merged_pull_request(root, url, branch, base, head, tip):
+        print("merged pull request is included in origin/main")
+    else:
+        sys.exit(1)

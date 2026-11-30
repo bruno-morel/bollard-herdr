@@ -89,9 +89,9 @@ Review:
 
   work review [stream]               Checks, then a bounded independent Claude review
   work review [stream] --prepare     Prepare acceptance/check inputs (no Claude)
-  work review [stream] --status      Verdict, freshness and remaining allowance
-  work review [stream] --follow-up   One focused recheck after fixes
-  work review [stream] --new-cycle   Explicitly authorize another review pair
+  work review [stream] --status      Verdict and freshness of the latest review
+  work review [stream] --follow-up   Focused recheck after fixes
+  work review [stream] --new-cycle   Start a new review history, keeping earlier reports
 
 Lifecycle:
 
@@ -328,6 +328,14 @@ require_clean_worktree() {
         echo
         die "worktree has uncommitted changes; commit or stash them first"
     fi
+}
+
+require_finish_tip() {
+    local actual_branch actual_oid
+    actual_branch="$(git -C "$WORKTREE_PATH" symbolic-ref --quiet --short HEAD)" &&
+        actual_oid="$(git -C "$WORKTREE_PATH" rev-parse HEAD)" &&
+        [[ "$actual_branch" == "$BRANCH" && "$actual_oid" == "$1" ]] ||
+        die "stream branch or commit changed during finish; local workspace preserved"
 }
 
 activate_compose() {
@@ -595,44 +603,10 @@ case "${1:-}" in
         require_clean_worktree "$WORKTREE_PATH"
 
         echo "Refreshing origin/main..."
-        git -C "$ROOT" fetch origin main
-
+        push_url="$(git -C "$WORKTREE_PATH" remote get-url --push --all origin)"
+        [[ -n "$push_url" && "$push_url" != *$'\n'* ]] || die "expected one origin push destination"
         current_oid="$(git -C "$WORKTREE_PATH" rev-parse HEAD)"
-        safe_to_finish=0
-        merge_reason=""
-
-        # Best case: the exact current feature tip is already contained in main.
-        if git -C "$ROOT" merge-base --is-ancestor \
-             "$current_oid" origin/main 2>/dev/null; then
-            safe_to_finish=1
-            merge_reason="feature commit is contained in origin/main"
-        fi
-
-        # Squash/rebase merges do not preserve ancestry. Ask GitHub whether
-        # the PR was merged, and ensure this worktree still points at the
-        # exact head commit that PR contained.
-        if (( ! safe_to_finish )) && command -v gh >/dev/null 2>&1; then
-            pr_info="$(
-                cd "$ROOT"
-                gh pr view "$BRANCH" \
-                    --json state,mergedAt,url,headRefOid \
-                    --jq '"\(.state)|\(.mergedAt // "")|\(.url)|\(.headRefOid)"' \
-                    2>/dev/null || true
-            )"
-
-            if [[ -n "$pr_info" ]]; then
-                IFS='|' read -r pr_state pr_merged_at pr_url pr_head_oid \
-                    <<< "$pr_info"
-
-                if [[ "$pr_state" == "MERGED" &&
-                      "$current_oid" == "$pr_head_oid" ]]; then
-                    safe_to_finish=1
-                    merge_reason="GitHub PR is merged ($pr_url)"
-                fi
-            fi
-        fi
-
-        if (( ! safe_to_finish )); then
+        if ! merge_reason="$(cd "$WORKTREE_PATH" && python3 "$BIN_DIR/repo_shutdown.py" "$push_url" "$BRANCH" "$current_oid")"; then
             echo
             echo "NOT finishing $slug."
             echo
@@ -655,10 +629,11 @@ case "${1:-}" in
         echo "  $merge_reason"
         echo
 
+        require_finish_tip "$current_oid"
         # Resolve and delete the remote first. A rejected/uncertain push leaves
         # the checkout and state intact so this command can be retried safely.
         if (( delete_remote )); then
-            remote_ref="$(git --git-dir="$COMMON" ls-remote --heads origin "refs/heads/$BRANCH")" ||
+            remote_ref="$(git --git-dir="$COMMON" ls-remote --heads -- "$push_url" "refs/heads/$BRANCH")" ||
                 die "cannot inspect remote branch; local workspace preserved"
             if [[ -n "$remote_ref" ]]; then
                 remote_oid="${remote_ref%%[[:space:]]*}"
@@ -677,6 +652,7 @@ case "${1:-}" in
             [[ ! -f "$COMPOSE_FILE" && "$LEGACY_COMPOSE" == 0 ]] || docker compose down -v --remove-orphans
         )
 
+        require_finish_tip "$current_oid"
         # Remove the worktree before deleting its checked-out branch.
         git --git-dir="$COMMON" worktree remove "$WORKTREE_PATH"
         cd "$COMMON"

@@ -147,6 +147,27 @@ class Checkpoint(unittest.TestCase):
             self.run_git("rev-parse", "HEAD"),
         )
 
+    def test_branch_switch_during_remote_verification_blocks_restart(self):
+        lookup = N.verify_remote
+        def switch_after_lookup(*args):
+            proof = lookup(*args)
+            self.run_git("checkout", "-qb", "other")
+            return proof
+
+        with patch.object(N, "verify_remote", side_effect=switch_after_lookup):
+            with self.assertRaisesRegex(RuntimeError, "Branch changed"):
+                N.verify_saved(self.root, "sample", self.job)
+
+    def test_edit_during_merged_backup_check_blocks_agentless_shutdown(self):
+        self.job.update(merged_backup=self.run_git("rev-parse", "HEAD"), close_stream=True)
+        def edit_during_lookup(*args):
+            (self.root / "draft.txt").write_text("still working")
+            return "main"
+
+        with patch.object(N.shutdown, "merged_base", side_effect=edit_during_lookup):
+            with self.assertRaisesRegex(RuntimeError, "Uncommitted"):
+                N.verify_saved(self.root, "sample", self.job)
+
     def test_untracked_blocks(self):
         (self.root / "unsaved.txt").write_text("preserve")
         self.assertRaisesRegex(
