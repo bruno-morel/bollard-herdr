@@ -7,10 +7,9 @@ from pathlib import Path
 import subprocess as sp
 import sys
 import time
-import repo_stream_backend as W
 from repo_tui_common import (
     BASE, Backend, SESSION, control, lane_state, layout, managed, native,
-    pane_id, read, runtime, save, state, update, tui_binary,
+    pane_id, read, recover_pin, runtime, save, stale_pin, state, terminal_missing, update, tui_binary,
 )
 
 def seed():
@@ -23,11 +22,13 @@ def seed():
         old=read(p,{})
         if old.get('address'):
             try:
-                current=b.hc('get',old['address'])
-                if current.get('state')=='live':continue
-                matches=[r for r in b.inventory() if W.machine(r['address'])==W.machine(old['address'])
-                         and all(W.label(r,k)==W.label(old,k) for k in ('repo','role','stream'))]
-                if len(matches)==1:save(p,matches[0])
+                try:
+                    current=b.hc('get',old['address'])
+                except RuntimeError as exc:
+                    if not terminal_missing(exc): raise
+                else:
+                    if not stale_pin(old,current): continue
+                recover_pin(b,lane,old)
             except (RuntimeError,OSError,ValueError,sp.SubprocessError):pass
 
 def bootstrap():
@@ -74,9 +75,10 @@ def conversation(lane):
             if address and child is None and failed!=address:
                 try:
                     live=Backend().verify(row)
+                    if stale_pin(row,live): raise RuntimeError('Waiting for the pinned stream.')
                     child=sp.Popen([Backend().binary,'attach',live['address']])
                 except (RuntimeError,OSError,ValueError,sp.SubprocessError) as e:
-                    print('\nConversation unavailable: '+str(e)+'\nUse Change stream to choose its existing conversation.',flush=True)
+                    print('\nConversation unavailable: '+str(e)+'\nThe dashboard looks for the existing conversation automatically.',flush=True)
                     failed=address
             if child and child.poll() is not None:
                 child=None;failed=address

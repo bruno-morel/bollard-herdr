@@ -23,8 +23,9 @@ from repo_tui_common import (
     layout,
     native,
     pane_id,
-    runtime,
-    save,
+    recover_pin,
+    stale_pin,
+    terminal_missing,
     state,
     status,
     update,
@@ -122,6 +123,9 @@ class Panel:
             try:
                 self.cache[key] = f.result()
                 self.errors.pop(key, None)
+                if key == "lead" and stale_pin(self.row, self.cache[key]):
+                    self.reconnect()
+                    continue
                 if key == "checkpoint":
                     job = self.cache[key]
                     op = job.get("operation", {})
@@ -144,7 +148,7 @@ class Panel:
                             )
                             row["labels"]["repo-tools.role"] = job["handoff"]["base"]
                             row["labels"]["repo-tools.profile"] = job["handoff"]["id"]
-                            save(runtime() / (self.lane + ".json"), row)
+                            update(self.lane, lambda current: row if current == self.row else current)
                             control(self.lane, reattach=True)
                         self.message = job.get("message", "")
                         try:
@@ -158,6 +162,15 @@ class Panel:
                     self.route_ready = self.cache[key]
             except (RuntimeError, OSError, ValueError, sp.SubprocessError) as e:
                 self.errors[key] = str(e)
+                if key == "lead" and terminal_missing(e):
+                    self.reconnect()
+
+    def reconnect(self):
+        self.cache.pop("lead", None)
+        self.errors["lead"] = "Looking for the pinned conversation. Use Change stream to select it manually."
+        if self.view == "panel":
+            pin = self.row
+            self.fetch("reconnect", lambda: recover_pin(self.b, self.lane, pin), 15)
 
     def select_stream(self, row):
         """Forget work from the previous selection, even on an A → B → A switch."""
@@ -578,7 +591,7 @@ class Panel:
             picker = W.Picker(self.b, self.ui, args)
             self.dialog(picker.run)
             if picker.result:
-                save(runtime() / (self.lane + ".json"), picker.result)
+                update(self.lane, lambda _: picker.result)
                 self.sync()
                 self.action("home")
             return
@@ -1011,8 +1024,6 @@ class Panel:
         rows = self.cache.get("waiting", []) if "waiting" not in self.errors else []
         lead_error = self.errors.get("lead", "")
         lead = None if lead_error else self.cache.get("lead", self.row)
-        if "not_found" in lead_error:
-            lead_error = "The saved terminal is unavailable. Use Change stream to select its live conversation."
         return stream_status(lead, rows, self.cache.get("checkpoint", {}).get("activity", {}), time.time(),
                              lead_error or self.errors.get("checkpoint") or self.errors.get("waiting"))
 

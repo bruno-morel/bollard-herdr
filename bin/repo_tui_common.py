@@ -37,6 +37,60 @@ def lane_state(lane): return read(runtime()/(lane+'.json'), {})
 def control(lane, **fields): return update(lane+'-control', lambda d: dict(d, **fields))
 def state(lane): return read(runtime()/(lane+'-control.json'), {})
 
+def terminal_missing(error):
+    """Only a terminal-level not_found permits looking for a replacement."""
+    try:
+        value = json.loads(str(error))
+    except ValueError:
+        return False
+    detail = value.get('error') if isinstance(value, dict) else None
+    return isinstance(detail, dict) and detail.get('kind') == 'not_found'
+
+
+def same_stream(pin, live):
+    def identity(row):
+        tags = row.get('labels') or {}
+        role = tags.get('repo-tools.role')
+        return (Streams.machine(row['address']), tags.get('repo-tools.repo'),
+                tags.get('repo-tools.stream'), role, tags.get('repo-tools.profile') or role,
+                tags.get('repo-tools.checkout') or row.get('cwd'))
+    old = identity(pin)
+    tags = live.get('labels') or {}
+    agent = Streams.label(pin, 'agent')
+    return (all(old[1:]) and old == identity(live) and not live.get('parent')
+            and not tags.get('repo-tools.kind') and not tags.get('repo-tools.parent-checkout')
+            and (not agent or agent == tags.get('repo-tools.agent')))
+
+
+def stale_pin(pin, live):
+    # Older pins can lack identity labels. Keep their current live address;
+    # replacement always requires the full stream identity.
+    return live.get('state') == 'finished' or (
+        live.get('state') == 'live' and bool(Streams.label(pin, 'repo'))
+        and not same_stream(pin, live))
+
+
+def recover_pin(backend, lane, pin):
+    """Rebind only to one verified, already-live stream on the same machine."""
+    keys = ('repo', 'stream', 'role')
+    if not all(Streams.label(pin, key) for key in keys):
+        return
+    filters = [arg for key in keys for arg in ('--label', 'repo-tools.' + key + '=' + Streams.label(pin, key))]
+    rows = backend.hc('ls', *filters).get('terminals', [])
+    matches = []
+    for row in rows:
+        address = row['address']
+        if row.get('state') != 'live' or Streams.machine(address) != Streams.machine(pin['address']):
+            continue
+        live = backend.hc('get', address)
+        if live.get('state') == 'live' and same_stream(pin, live):
+            matches.append(live)
+    if len(matches) == 1:
+        live = backend.verify(matches[0])
+        if same_stream(pin, live) and live['address'] != pin['address']:
+            update(lane, lambda current: live if current == pin else current)
+
+
 def viewer_started():
     """Only acknowledge a visible TUI, not its detached background server."""
     now=time.time();starts=[]

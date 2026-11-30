@@ -352,6 +352,11 @@ Run `repo-tui` for Bollard's terminal interface. On installations with the optio
 Herdr launcher wrapper, plain `herdr` opens it. Desktop and terminal attach to the
 same remote terminals; they do not copy conversations onto the phone or laptop.
 
+If a pinned terminal disappears, the dashboard reconnects when it finds one live
+conversation on the same machine matching the repository, checkout, stream, role
+profile and saved agent. If multiple conversations match, use **Change stream**
+to select one. Reconnecting only attaches the viewer.
+
 The terminal interface offers the stream picker, chat, Docs/Files/Git, Docker,
 Tests/Review, information and workflow actions. It adapts to narrow displays;
 follow its visible key hints rather than expecting desktop pixel-for-pixel parity.
