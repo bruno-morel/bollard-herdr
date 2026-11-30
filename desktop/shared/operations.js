@@ -36,6 +36,25 @@ export async function requestCheckpoint(target, retry = false) {
   return command('repo-new-conversation.py', args, target);
 }
 
+export function cleanupArguments(stream, {plan, keep, keptVolumes}) {
+  const args = [stream, '--close-stream', '--confirm'];
+  if (keep.scratch) args.push('--keep-scratch');
+  if (keep.docker) args.push('--keep-docker');
+  const volumes = keep.docker ? [] : plan.volumes.filter(name => !keptVolumes.includes(name));
+  if (volumes.length) args.push('--volume-head', plan.head);
+  for (const name of volumes) args.push('--volume', name);
+  for (const helper of plan.helpers || []) args.push('--helper', helper.ticket);
+  if (plan.base) {
+    args.push('--cleanup-head', plan.head);
+    if (plan.linked && !keep.checkout && !keep.scratch && !keep.docker) {
+      args.push('--remove-checkout');
+      if (!keep.branch) args.push('--remove-branch');
+    }
+    if (plan.remote_branch && !keep.remote) args.push('--remove-remote');
+  }
+  return args;
+}
+
 async function command(binary, args, context) {
   const result = await exec(binary, args, {
     cwd: context.cwd,
@@ -46,17 +65,23 @@ async function command(binary, args, context) {
 }
 
 export async function refreshStatuses(lanes) {
-  for (const context of Object.values(lanes).filter(Boolean)) {
+  for (const [lane, context] of Object.entries(lanes)) {
+    if (!context) continue;
     const key = JSON.stringify([context.on, context.cwd]);
+    const close = (shared('repo.portrait.shutdown') || {})[lane];
+    const closing = close?.primary && close.context?.cwd === context.cwd && close.context?.on === context.on && close.context?.stream === context.stream;
     const results = await Promise.allSettled([
       command('work', ['flow', 'status', context.stream], context),
-      command('repo-new-conversation.py', [context.stream, '--status', '--activity'], context),
+      command('repo-new-conversation.py', [context.stream, '--status', '--activity'], context).catch(error => {
+        if (!closing) throw error;
+        return command('repo-new-conversation.py', [context.stream, '--shutdown-status', close.token], {...context, cwd:close.primary});
+      }),
     ]);
     const errors = [];
     for (let i = 0; i < results.length; i++) {
       const result = results[i];
       if (result.status !== 'fulfilled') {
-        errors.push(String(result.reason));
+        if (!(i === 0 && closing && results[1].value?.state === 'closed')) errors.push(String(result.reason));
         continue;
       }
       const job = result.value;

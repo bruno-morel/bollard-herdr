@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess as sp
 import sys
+import time
 
 from repo_compose import environment, prepared_environment
 from repo_herdr import same_path
@@ -22,7 +23,7 @@ def run(root, *args, env=None, timeout=60):
     return p.stdout
 
 
-def terminal_owners(root, stream, key, target, hc):
+def terminal_owners(root, stream, key, target, hc, *, finished=None):
     """Exclude our worker only. Other roles, helpers and shells may still use scratch."""
     owners = []
     for row in hc("ls")["terminals"]:
@@ -38,12 +39,53 @@ def terminal_owners(root, stream, key, target, hc):
         if (any(same_path(root, parent) for parent in (cwd, *cwd.parents)) or same_path(labels.get("repo-tools.checkout") or "/", root)
                 or (labels.get("repo-tools.repo"), labels.get("repo-tools.stream")) == (key, stream)):
             name = row.get("name")
+            if target and finished is not None:
+                helper = hc("get", address)
+                ticket = finished_helper(helper, root, target)
+                if ticket:
+                    finished.append(dict(ticket=ticket, name=name or address))
+                    continue
             owners.append(f"{name} ({address})" if name else address)
     return owners
 
 
-def check_owners(root, stream, key, target, hc):
-    owners = terminal_owners(root, stream, key, target, hc)
+def finished_helper(row, root, target):
+    """Only direct standalone agents whose latest turn finished in this checkout."""
+    status = row.get("status") or {}
+    fg = row.get("foreground") or {}
+    argv = row.get("argv") or []
+    if (target and row.get("parent") == target and row.get("state") == "live"
+            and isinstance(status, dict) and status.get("state") == "done"
+            and status.get("app") in ("codex", "claude") and argv
+            and Path(argv[0]).name == fg.get("name") == status["app"]
+            and fg.get("pid") == row.get("pid") and row.get("pid")
+            and isinstance(row.get("turn"), int) and not row.get("keep")
+            and same_path(row.get("cwd") or "/", root)):
+        return f"{row['address']}:{row['pid']}:{row['turn']}"
+
+
+def exit_helpers(root, target, tickets, hc):
+    for ticket in tickets:
+        address = ticket.split(":")[0]
+        row = hc("get", address)
+        if finished_helper(row, root, target) != ticket:
+            raise RuntimeError("A helper changed after the preview. Check again.")
+        # Normal CLI exit preserves its chat. Never force input into an approval dialog.
+        hc("send", address, "/exit")
+        for _ in range(24):
+            if address not in {r["address"] for r in hc("ls")["terminals"]}:
+                if not row.get("rm"):
+                    hc("rm", address)  # Core only accepts finished terminal records.
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError(f"{address} is still open. Inspect the helper and check again.")
+
+
+def check_owners(root, stream, key, target, hc, approved=()):
+    finished = [] if approved else None
+    owners = terminal_owners(root, stream, key, target, hc, finished=finished)
+    owners.extend(item["name"] for item in finished or [] if item["ticket"] not in approved)
     if owners:
         raise RuntimeError("Other terminals still use this checkout: " + ", ".join(owners)
                            + ". Finish them or choose Only close the view.")
@@ -159,17 +201,15 @@ def owned_volumes(root, env):
 
 def volume_plan(root, stream, key, remote, head):
     env = compose_env(root, stream, key)
-    if env is None:
-        return dict(head=head, base=None, volumes=[])
     base = merged_base(root, head, remote, stream)
-    return dict(head=head, base=base, volumes=owned_volumes(root, env) if base else [])
+    return dict(head=head, base=base, volumes=owned_volumes(root, env) if base and env else [], docker=env is not None)
 
 
-def cleanup(root, stream, key, approved_volumes=(), verify_volumes=None):
+def cleanup(root, stream, key, approved_volumes=(), verify_volumes=None, *, keep_scratch=False, keep_docker=False):
     removed = []
-    clean_scratch = scratch_ready(root)
+    clean_scratch = not keep_scratch and scratch_ready(root)
     env = compose_env(root, stream, key)
-    if env is not None:
+    if env is not None and not keep_docker:
         run(root, "docker", "compose", "down", "--remove-orphans", env=env, timeout=180)
         if approved_volumes:
             verify_volumes()
@@ -183,6 +223,39 @@ def cleanup(root, stream, key, approved_volumes=(), verify_volumes=None):
         if (root / "scratch").is_dir() and any((root / "scratch").iterdir()):
             raise RuntimeError("Git preserved content in scratch. Inspect it before retrying.")
     return removed
+
+
+def primary_checkout(root):
+    first = run(root, "git", "worktree", "list", "--porcelain", "-z").split("\0", 1)[0]
+    if not first.startswith("worktree "):
+        raise RuntimeError("Could not identify the primary checkout.")
+    return Path(first[len("worktree "):]).resolve()
+
+
+def retire_checkout(root, stream, job, verify):
+    """Delete only the confirmed merged tip, preserving a retry path on refusal."""
+    primary = primary_checkout(root)
+    if same_path(root, primary) or not (root / ".git").is_file():
+        raise RuntimeError("Only a linked worktree can be retired.")
+    dest = job["destination"]
+    head = job["cleanup_head"]
+    ref = "refs/heads/codex/" + stream
+    verify()
+    if job.get("remove_remote"):
+        url = run(root, "git", "remote", "get-url", "--push", dest["remote"]).strip()
+        tip = run(root, "git", "ls-remote", "--", url, ref).split()
+        if tip:
+            if tip != [head, ref]:
+                raise RuntimeError("Remote branch changed. Refresh the cleanup preview.")
+            run(root, "git", "push", "--force-with-lease=" + ref + ":" + head, "--", url, ":" + ref)
+    if job.get("remove_checkout"):
+        verify()
+        run(primary, "git", "worktree", "remove", str(root))
+        if job.get("remove_branch"):
+            registrations = run(primary, "git", "worktree", "list", "--porcelain", "-z").split("\0")
+            if "branch " + ref in registrations:
+                raise RuntimeError("Another worktree now uses the local branch. It was kept.")
+            run(primary, "git", "update-ref", "-d", ref, head)
 
 
 if __name__ == "__main__":

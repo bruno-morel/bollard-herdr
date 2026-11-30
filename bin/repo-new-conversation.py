@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Explicit fresh chat in the exact managed stream; never create or switch a checkout."""
-import argparse, hashlib, importlib.util, json, os, re, shlex, subprocess as sp, sys, time, uuid
+import argparse, errno, hashlib, importlib.util, json, os, re, shlex, subprocess as sp, sys, time, uuid
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent
@@ -467,6 +467,7 @@ def launch_worker(root, stream, job):
     args = [
         "run",
         "--bg",
+        *(["--rm"] if job.get("close_stream") else []),
         "--no-parent",
         "--no-notify",
         "--name",
@@ -497,7 +498,8 @@ def close_workstream(ctx, flow, job):
     target = job.get("target")
     shutdown.check_owners(root, stream, key, target, hc)
     R.ensure_tests_idle(review)
-    shutdown.scratch_ready(root)
+    if not job.get("keep_scratch"):
+        shutdown.scratch_ready(root)
     shutdown.compose_env(root, stream, key)
     verify_saved(root, stream, job)
     state(flow, job, "closing", "Closing the saved conversation and cleaning up Docker and scratch…")
@@ -520,6 +522,7 @@ def close_workstream(ctx, flow, job):
             hc("keys", target, "ctrl+d")
             for _ in range(20):
                 if hc("get", target).get("state") == "finished":
+                    hc("rm", target)
                     break
                 time.sleep(0.25)
             else:
@@ -534,9 +537,37 @@ def close_workstream(ctx, flow, job):
         volumes = job.get("volumes", [])
         if volumes:
             verify_volumes()
-        removed = shutdown.cleanup(root, stream, key, volumes, verify_volumes)
+        def verify_cleanup():
+            shutdown.check_owners(root, stream, key, None, hc)
+            R.ensure_tests_idle(review)
+            if (verify_saved(root, stream, job)["head"] != job["cleanup_head"]
+                    or not shutdown.merged_base(root, job["cleanup_head"], job["destination"]["remote"], stream)
+                    or clean_head(root, stream) != job["cleanup_head"]):
+                raise RuntimeError("Checkout changed since the cleanup preview. Check again.")
+        retire = job.get("remove_checkout") or job.get("remove_remote")
+        if retire:
+            verify_cleanup()
+        removed = shutdown.cleanup(root, stream, key, volumes, verify_volumes,
+                                   keep_scratch=job.get("keep_scratch"), keep_docker=job.get("keep_docker"))
         verify_saved(root, stream, job)
+        if retire:
+            locks.enter_context(R.lock(review.parents[2] / "recovery.lock"))
+            folder = review.parents[2].resolve() / "work" / key / stream
+            if job.get("remove_checkout") and folder.resolve() != folder:
+                raise RuntimeError("Workspace configuration points outside its expected directory.")
+            shutdown.retire_checkout(root, stream, job, verify_cleanup)
+            if job.get("remove_checkout"):
+                for name in ("state.env", "compose.work.json", "compose.env"):
+                    (folder / name).unlink(missing_ok=True)
+                try:
+                    folder.rmdir()
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                        raise
+
     message = "Workstream shut down. Clean checkout and remote commit verified."
+    if job.get("remove_checkout"):
+        message += " Linked worktree removed."
     if removed:
         message += " Deleted volumes: " + ", ".join(removed) + "."
     if set(volumes) - set(removed):
@@ -560,13 +591,15 @@ def require_close_menu(row, root, stream, key):
 
 def prepare_close(ctx, flow, job):
     root, stream, review, _, key = ctx
-    shutdown.check_owners(root, stream, key, job.get("target"), hc)
+    tickets = job.get("helpers", [])
+    shutdown.check_owners(root, stream, key, job.get("target"), hc, tickets)
     R.ensure_tests_idle(review)
     if job.get("target"):
         row = hc("get", job["target"])
         if agent_running(row):
             validate(row, root, stream, key)
             if R.git(root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
+                shutdown.exit_helpers(root, job["target"], tickets, hc)
                 job["agent_checkpoint"] = True
                 return False
         else:
@@ -581,6 +614,8 @@ def prepare_close(ctx, flow, job):
     else:
         shutdown.run(root, "git", "-c", "push.followTags=false", "push", "--no-force", "--", dest["remote"],
                      head + ":" + dest["ref"], env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    verify_saved(root, stream, job)
+    shutdown.exit_helpers(root, job.get("target"), tickets, hc)
     close_workstream(ctx, flow, job)
     return True
 
@@ -723,6 +758,11 @@ def main():
     p.add_argument("--target")
     p.add_argument("--confirm", action="store_true")
     p.add_argument("--close-preview", action="store_true")
+    p.add_argument("--shutdown-status", metavar="TOKEN")
+    p.add_argument("--helper", action="append", default=[])
+    p.add_argument("--cleanup-head")
+    for flag in ("keep-scratch", "keep-docker", "remove-checkout", "remove-branch", "remove-remote"):
+        p.add_argument("--" + flag, action="store_true")
     p.add_argument("--volume-head")
     p.add_argument("--volume", action="append", default=[])
     p.add_argument("--close-stream", action="store_true")
@@ -738,6 +778,26 @@ def main():
     p.add_argument("--detail")
     p.add_argument("--retry", metavar="CHECKPOINT_TOKEN")
     a = p.parse_args()
+    if a.shutdown_status:
+        if not re.fullmatch("[a-z0-9]+(?:-[a-z0-9]+)*", a.stream) or not re.fullmatch("[0-9a-f]{16}", a.shutdown_status):
+            p.error("Invalid shutdown receipt")
+        common = Path(R.git(".", "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+        key = hashlib.sha256(os.fsencode(common)).hexdigest()[:16]
+        base = Path(os.getenv("XDG_STATE_HOME", Path.home()/".local/state"))
+        job = R.read(base / "repo-tools/agents" / key / a.stream / "workflow/new-chat.json", {})
+        if not job.get("close_stream") or job.get("token") != a.shutdown_status:
+            p.error("Shutdown receipt no longer matches this request")
+        print(json.dumps(O.describe("checkpoint", job)))
+        return
+    if (a.remove_checkout and (a.keep_scratch or a.keep_docker) or a.remove_branch and not a.remove_checkout
+            or a.keep_docker and a.volume):
+        p.error("Keeping a dependent resource requires keeping its checkout or Docker project.")
+    if (a.remove_checkout or a.remove_remote) and not (a.close_stream and a.confirm
+            and re.fullmatch("[0-9a-f]{40,64}", a.cleanup_head or "")):
+        p.error("Retiring a stream requires the confirmed preview commit.")
+    if a.helper and not (a.close_stream and a.confirm and a.target
+            and all(re.fullmatch(r"t[0-9a-z]+:[0-9]+:[0-9]+", t) for t in a.helper)):
+        p.error("Closing helpers requires their confirmed identities.")
     ctx, flow = paths(a.stream)
     root, stream, review, packet, key = ctx
     if (a.close_preview or a.close_stream) and not root.samefile(Path.cwd()):
@@ -746,10 +806,16 @@ def main():
         dest = push_destination(root, stream)
         head = R.git(root, "rev-parse", "HEAD")
         if R.git(root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
-            plan = dict(head=head, base=None, volumes=[])
+            plan = dict(head=head, base=None, volumes=[], docker=shutdown.compose_env(root, stream, key) is not None)
         else:
             plan = shutdown.volume_plan(root, stream, key, dest["remote"], head)
-        plan["other_terminals"] = shutdown.terminal_owners(root, stream, key, a.target, hc)
+        primary = shutdown.primary_checkout(root)
+        plan.update(primary=str(primary), linked=not root.samefile(primary) and (root/".git").is_file(),
+                    scratch=os.path.lexists(root/"scratch"), helpers=[])
+        plan["other_terminals"] = shutdown.terminal_owners(root, stream, key, a.target, hc, finished=plan["helpers"])
+        if plan["base"] and plan["linked"]:
+            url = R.git(root, "remote", "get-url", "--push", dest["remote"])
+            plan["remote_branch"] = shutdown.run(root, "git", "ls-remote", "--", url, dest["ref"]).split() == [head, dest["ref"]]
         print(json.dumps(plan))
         return
     if a.volume and (not a.close_stream or not re.fullmatch("[0-9a-f]{40,64}", a.volume_head or "")):
@@ -788,7 +854,7 @@ def main():
             if a.target and not a.close_stream:
                 validate(hc("get", a.target), root, stream, key)
             if a.close_stream:
-                shutdown.check_owners(root, stream, key, a.target, hc)
+                shutdown.check_owners(root, stream, key, a.target, hc, a.helper)
                 R.ensure_tests_idle(review)
             handoff = None
             if a.handoff_profile:
@@ -824,6 +890,9 @@ def main():
                 destination=destination,
                 handoff=handoff,
                 close_stream=a.close_stream,
+                helpers=a.helper, keep_scratch=a.keep_scratch, keep_docker=a.keep_docker,
+                remove_checkout=a.remove_checkout, remove_branch=a.remove_branch,
+                remove_remote=a.remove_remote, cleanup_head=a.cleanup_head,
                 volume_head=a.volume_head,
                 volumes=a.volume,
                 stream=stream,

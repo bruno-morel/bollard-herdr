@@ -6,6 +6,7 @@ import {
   stepText,
   progressText,
   requestCheckpoint,
+  cleanupArguments,
   refreshStatuses
 } from './operations.js';
 import {
@@ -669,19 +670,36 @@ export default class Portrait extends View {
           .child(div().text_size(12).child(result?.operation?.failed ? 'Previous shutdown attempt: ' + result.message : (this.shutdown.loading ? 'Checking the remote merge and Docker volumes…' : 'Could not verify this stream.')))
           .when(!this.shutdown.loading, e => e.child(control('retry-preview', 'Check again', (_e, cx) => this.previewShutdown(id, context, cx))))
           .child(back);
-        const {plan, wipe} = this.shutdown;
+        const {plan, keep, keptVolumes} = this.shutdown;
         if (plan.other_terminals?.length) return el
           .child(div().text_size(12).child('Other terminals still use this checkout. Finish them before cleanup.'))
           .children(plan.other_terminals.map(name => div().text_size(12).child(name)))
           .child(control('refresh-owners', 'Check again', (_e, cx) => this.previewShutdown(id, context, cx)))
           .child(control('view-only', 'Only close the view', (_e, cx) => this.removeSlot(id, cx)))
           .child(back);
-        el = el.child(div().text_size(12).child('Save pending changes, verify the remote commit, exit the agent, stop the Docker project and delete ignored scratch files.'))
-          .child(div().text_size(12).child(plan.base ? 'Merge verified in ' + plan.base + '.' : 'Docker volumes will be kept.'));
-        if (plan.volumes.length) el = el
-          .child(control('wipe-volumes', (wipe ? '☑' : '☐') + ' Delete stream Docker volumes and their data', (_e, cx) => { this.shutdown.wipe=!wipe; cx.notify(); }))
-          .children(plan.volumes.map(name => div().text_size(11).child(name)));
-        return el.child(control('confirm-shutdown', wipe ? 'Shut down and delete ' + plan.volumes.length + (plan.volumes.length === 1 ? ' volume' : ' volumes') : 'Save and shut down', (_e, cx) => this.startShutdown(id, context, cx), {strong:true}))
+        const option = (id, label) => control('keep-' + id, (keep[id] ? '☑ ' : '☐ ') + label, (_e, cx) => {
+          keep[id] = !keep[id];
+          cx.notify();
+        });
+        const retiring = plan.linked && plan.base && !keep.checkout && !keep.scratch && !keep.docker;
+        el = el.child(div().text_size(12).child('Save pending changes, verify the remote commit and close the lead conversation.'));
+        if (plan.helpers?.length) el = el.child(div().text_size(12).child('Finished helpers will exit: ' + plan.helpers.map(h => h.name).join(', ')));
+        if (plan.scratch) el = el.child(option('scratch', 'Keep scratch files and worktree'));
+        if (plan.docker) el = el.child(option('docker', 'Keep running Docker project, volumes and worktree'));
+        if (!keep.docker) for (const name of plan.volumes) {
+          el = el.child(control('keep-volume-' + name, (keptVolumes.includes(name) ? '☑ ' : '☐ ') + 'Keep ' + name,
+            (_e, cx) => {
+              this.shutdown.keptVolumes = keptVolumes.includes(name) ? keptVolumes.filter(v => v !== name) : [...keptVolumes, name];
+              cx.notify();
+            }));
+        }
+        if (plan.linked && plan.base && !keep.scratch && !keep.docker)
+          el = el.child(option('checkout', 'Keep worktree and local branch'));
+        if (retiring) el = el.child(div().text_size(12).child('Removing this worktree also deletes its ignored local files, including any .env files.'))
+          .child(option('branch', 'Keep local branch after removing worktree'));
+        if (plan.remote_branch) el = el.child(option('remote', 'Keep merged remote branch'));
+        if (!plan.base) el = el.child(div().text_size(12).child('Worktree, Git branches and volumes are kept until a clean merge can be verified.'));
+        return el.child(control('confirm-shutdown', 'Save and clean up', (_e, cx) => this.startShutdown(id, context, cx), {strong:true}))
           .child(back);
       }
       if (p.operation === 'remove') {
@@ -1004,7 +1022,9 @@ export default class Portrait extends View {
         const result = await exec('repo-new-conversation.py', args, {on:context.on, cwd:context.cwd});
         if (result.code) throw Error(result.stderr || 'Could not check the stream.');
         selection.plan = JSON.parse(result.stdout);
-        selection.wipe = selection.plan.volumes.length > 0;
+        selection.keep = {};
+        selection.keptVolumes = [];
+        selection.target = lead?.address;
       } catch (e) {
         if (this.shutdown === selection) this.error = String(e);
       } finally {
@@ -1033,17 +1053,15 @@ export default class Portrait extends View {
     cx.spawn(async cx => {
       try {
         const lead = leadFor(terminals(), current);
-        const args = [current.stream, '--close-stream', '--confirm'];
-        if (this.shutdown.wipe) {
-          args.push('--volume-head', this.shutdown.plan.head);
-          for (const name of this.shutdown.plan.volumes) args.push('--volume', name);
-        }
+        if (lead?.address !== this.shutdown.target) throw Error('Lead conversation changed. Check again.');
+        const {plan} = this.shutdown;
+        const args = cleanupArguments(current.stream, this.shutdown);
         if (lead) args.push('--target', lead.address.split('/').pop());
         const result = await exec('repo-new-conversation.py', args, {on:current.on, cwd:current.cwd});
         if (result.code) throw Error(result.stderr || result.stdout || 'Could not start shutdown.');
         this.shutdown.token = JSON.parse(result.stdout).token;
         const pending = {...(shared('repo.portrait.shutdown') || {})};
-        pending[id] = {id, context, token:this.shutdown.token};
+        pending[id] = {id, context, primary:plan.primary, token:this.shutdown.token};
         setShared('repo.portrait.shutdown', pending);
       } catch (e) {
         this.error = String(e);

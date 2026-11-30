@@ -41,3 +41,20 @@ test('unsaved edits require discard before last-window confirmation',()=>{
   f.view.removeSlot(f.id,f.cx,true);
   assert.equal(f.view.confirmLast.discard,true);assert.deepEqual(f.calls,[]);
 });
+
+test('shutdown defaults to all previewed cleanup and honours individual keep choices', () => {
+  const source=readFileSync(new URL('../../desktop/shared/operations.js',import.meta.url),'utf8');
+  const start=source.indexOf('export function cleanupArguments');
+  const fn=new Function('return ('+source.slice(start+7,source.indexOf('async function command',start)).trim()+')')();
+  const plan={head:'head', base:'main', linked:true, remote_branch:true, helpers:[{ticket:'t1:1:2'}], volumes:['db','cache']};
+  const args=(keep={}, keptVolumes=[], options=plan)=>fn('stream',{plan:options,keep,keptVolumes});
+  const full=args();
+  for (const arg of ['--remove-checkout','--remove-branch','--remove-remote','db','cache','t1:1:2']) assert.ok(full.includes(arg));
+  for (const keep of [{scratch:true},{docker:true},{checkout:true}]) assert.ok(!args(keep).includes('--remove-checkout'));
+  assert.ok(!args({docker:true}).includes('--volume'));
+  assert.ok(!args({},['db']).includes('db'));
+  assert.ok(args({branch:true,remote:true}).includes('--remove-checkout'));
+  assert.ok(!args({branch:true,remote:true}).includes('--remove-branch'));
+  assert.ok(!args({remote:true}).includes('--remove-remote'));
+  assert.ok(!args({},[],{...plan,base:null,volumes:[]}).includes('--remove-checkout'));
+});

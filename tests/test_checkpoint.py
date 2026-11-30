@@ -82,6 +82,73 @@ class Checkpoint(unittest.TestCase):
                     return {"terminals": [row]} if args == ("ls",) else {"labels": {"repo-tools.kind": kind}}
                 self.assertEqual(N.shutdown.terminal_owners(self.root, "sample", "key", None, hc), expected)
 
+    def test_finished_helpers_are_previewed_and_rechecked_before_exit(self):
+        row = dict(address="t2", pid=12, turn=4, cwd=str(self.root), parent="t1", name="docs",
+                   state="live", status={"app":"codex", "state":"done"}, argv=["codex"],
+                   foreground={"pid":12, "name":"codex"})
+        active = dict(row, address="t3", name="active", status={"app":"codex", "state":"working"})
+        rows = {"t2":row, "t3":active}
+        calls = []
+        def backend(command, *args):
+            calls.append((command, *args))
+            if command == "ls": return {"terminals": list(rows.values())}
+            if command == "get": return rows[args[0]]
+            if command == "send": del rows[args[0]]
+        candidates = []
+        self.assertEqual(N.shutdown.terminal_owners(self.root, "sample", "key", "t1", backend, finished=candidates), ["active (t3)"])
+        self.assertEqual(candidates, [dict(name="docs", ticket="t2:12:4")])
+        for changes in [dict(parent="t9"), dict(turn=5), dict(status={"state":"working"}), dict(cwd="/"), dict(keep=True)]:
+            rows["t2"] = dict(row, **changes)
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                N.shutdown.exit_helpers(self.root, "t1", ["t2:12:4"], backend)
+        self.assertFalse(any(op[0] == "send" for op in calls))
+        rows["t2"] = row
+        N.shutdown.exit_helpers(self.root, "t1", ["t2:12:4"], backend)
+        self.assertIn(("send", "t2", "/exit"), calls)
+        self.assertIn(("rm", "t2"), calls)
+        self.assertIn("t3", rows)
+
+    def test_confirmed_linked_worktree_cleanup_and_kept_resources(self):
+        self.run_git("branch", "main")
+        self.run_git("checkout", "-q", "main")
+        self.run_git("push", "origin", "main")
+        sp.run(["git","--git-dir",str(self.remote),"symbolic-ref","HEAD","refs/heads/main"],check=True)
+        for keep in (True, False):
+            stream = "keep" if keep else "remove"
+            tree = self.base / stream
+            self.run_git("worktree", "add", "-qb", "codex/"+stream, str(tree))
+            N.R.git(tree, "commit", "--allow-empty", "-qm", "finished stream")
+            head = N.R.git(tree, "rev-parse", "HEAD")
+            N.R.git(tree, "push", "origin", "HEAD:main", "HEAD:refs/heads/codex/"+stream)
+            (tree / "scratch").mkdir()
+            (tree / "scratch/file").write_text("evidence")
+            (self.root / ".git/info/exclude").write_text("scratch/\n")
+            key = hashlib.sha256(os.fsencode((self.root/".git").resolve())).hexdigest()[:16]
+            review = self.base / "state/repo-tools/review" / key / stream
+            flow = self.base / "state/repo-tools/agents" / key / stream / "workflow"
+            job = dict(token="a"*16, close_stream=True, target=None, keep_scratch=keep, keep_docker=keep,
+                       remove_checkout=not keep, remove_branch=not keep, remove_remote=not keep,
+                       cleanup_head=head, destination=N.push_destination(tree,stream))
+            with patch.object(N.shutdown, "compose_env", return_value=None), patch.object(N,"hc",return_value={"terminals":[]}), patch.object(N.shutdown.repo_sessions,"listing",return_value={}):
+                self.assertTrue(N.prepare_close((tree,stream,review,tree/"docs", key),flow,job))
+            self.assertEqual(tree.exists(),keep)
+            self.assertEqual((tree/"scratch/file").exists(),keep)
+            self.assertEqual(bool(self.run_git("branch","--list","codex/"+stream)),keep)
+            self.assertEqual(bool(self.run_git("ls-remote","origin","refs/heads/codex/"+stream)), keep)
+            self.assertEqual(self.run_git("ls-remote","origin","refs/heads/main").split()[0],head)
+            self.assertEqual(N.R.read(flow/"new-chat.json")["state"], "closed")
+            previous = Path.cwd()
+            try:
+                os.chdir(self.root)
+                with patch.dict(os.environ, XDG_STATE_HOME=str(self.base/"state")), patch.object(
+                    sys, "argv", ["checkpoint",stream,"--shutdown-status",job["token"]]
+                ), contextlib.redirect_stdout(io.StringIO()) as out:
+                    N.main()
+                    self.assertEqual(json.loads(out.getvalue())["state"], "closed")
+            finally:
+                os.chdir(previous)
+            self.run_git("merge","--ff-only",head)
+
     def test_volume_merge_requires_integrated_stream_work(self):
         self.run_git("branch", "main")
         self.run_git("push", "origin", "main")
