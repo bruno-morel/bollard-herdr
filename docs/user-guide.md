@@ -400,7 +400,7 @@ In the window bar, click **− → Close down workstream**, pick the stream, and
 
 For a clean, verified merge, the default also removes the linked worktree (including ignored files such as `.env`), its local branch, its matching remote feature branch if present, and the listed private Docker volumes. Select **Keep** for anything you need. Keeping scratch or a running Docker project also keeps its worktree. Individual volumes and branches can be kept independently where Git permits. An unverified merge preserves the checkout, branches and volumes. Saved agent chats, shared Docker resources, the primary checkout and backups outside this worktree remain available. The controller checks the commit and ownership again before deletion.
 
-The shutdown runs on the stream’s machine. You can return to the conversation while it runs. The open shutdown dialog closes the view on success. If you dismissed it, return to the close menu to close the saved view. Select **Only close the view** to hide a slot immediately, including an offline or missing worktree. Unsaved editor text gets a separate confirmation. For the last slot, choose whether to quit this Herdr instance or keep an empty window.
+After you confirm, you can dismiss the menu. Once shutdown succeeds, the window removes that stream’s pane. Closing the final stream also closes its Herdr window unless you selected **Keep this window open after cleanup**. A failed shutdown or an unsaved editor keeps the pane available. **Only close the view** still lets you hide a slot immediately and choose what to do with its last window.
 
 To change from planning to coding on
 an existing stream, use **Hand off to… → Work** rather than deleting it.

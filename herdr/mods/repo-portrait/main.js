@@ -176,6 +176,25 @@ async function focusConversation(lane) {
     });
   }
 }
+function sameShutdownView(pin, context) {
+  return pin && context && ['on', 'cwd', 'stream', 'role', 'terminal', 'profile'].every(key => pin[key] === context[key])
+    && !!pin.exactTerminal === !!context.exactTerminal;
+}
+
+function lastStreamInWindow(tree, id) {
+  const ids = laneIds(tree);
+  const pins = shared(KEY) || {};
+  const dirty = Object.entries(shared('repo.portrait.unsaved') || {});
+  const opening = Object.values(shared('repo.open-requests') || {});
+  return ids.includes(id) && ids.every(lane => {
+    if (lane === id) return true;
+    const body = findNode(tree, lane + '-conversation')?.content;
+    return !pins[lane] && body?.mod === 'repo-portrait' && body.props?.kind === 'empty'
+      && !dirty.some(([key, value]) => value && key.startsWith(lane + ':'))
+      && !opening.some(request => request?.lane === lane);
+  });
+}
+
 export default class Portrait extends View {
   init(_p, cx) {
     this.kind = props()?.kind || 'header';
@@ -361,12 +380,11 @@ export default class Portrait extends View {
     if (this.kind === 'layout-menu' && props().operation === 'remove') {
       cx.timer.every(1000, cx => {
         const pending = this.shutdown;
-        if (!pending?.token || pending.finished) return;
-        const key = JSON.stringify([pending.context.on, pending.context.cwd]);
-        const result = (shared('repo.checkpoint-status') || {})[key];
-        if (result?.token === pending.token && result.state === 'closed') {
-          pending.finished = true;
-          this.finishShutdown(cx);
+        if (!pending?.token) return;
+        // The window manager owns removal. Dismiss only this request's popup.
+        if (!(shared('repo.portrait.shutdown') || {})[pending.id] && !sameShutdownView(laneConfig(pending.id), pending.context)) {
+          closeOverlay(props().overlay);
+          return;
         }
         cx.notify();
       });
@@ -410,7 +428,9 @@ export default class Portrait extends View {
     this.busy = true;
     cx.spawn(async cx => {
       try {
+        this.closeFinishedStreams(cx);
         await refreshStatuses(shared(KEY) || {});
+        this.closeFinishedStreams(cx);
       } finally {
         this.busy = false;
         cx.notify();
@@ -664,7 +684,7 @@ export default class Portrait extends View {
           .child(control('finish-close', 'Close saved view', (_e, cx) => this.finishShutdown(cx), {strong:true}));
         if (this.busy || token && !result?.operation?.failed) return el
           .child(div().text_size(12).child(result?.message || 'Requesting shutdown…'))
-          .child(control('continue-background', 'Return to conversation', () => closeOverlay(p.overlay)));
+          .when(!!token, e => e.child(control('continue-background', 'Return to conversation', () => closeOverlay(p.overlay))));
         const back = control('back-shutdown', 'Back', (_e, cx) => { this.shutdown=null; this.error=''; cx.notify(); });
         if (result || !this.shutdown.plan) return el
           .child(div().text_size(12).child(result?.operation?.failed ? 'Previous shutdown attempt: ' + result.message : (this.shutdown.loading ? 'Checking the remote merge and Docker volumes…' : 'Could not verify this stream.')))
@@ -698,6 +718,7 @@ export default class Portrait extends View {
         if (retiring) el = el.child(div().text_size(12).child('Removing this worktree also deletes its ignored local files, including any .env files.'))
           .child(option('branch', 'Keep local branch after removing worktree'));
         if (plan.remote_branch) el = el.child(option('remote', 'Keep merged remote branch'));
+        if (lastStreamInWindow(layout(), id)) el = el.child(option('window', 'Keep this window open after cleanup'));
         if (!plan.base) el = el.child(div().text_size(12).child('Worktree, Git branches and volumes are kept until a clean merge can be verified.'));
         return el.child(control('confirm-shutdown', 'Save and clean up', (_e, cx) => this.startShutdown(id, context, cx), {strong:true}))
           .child(back);
@@ -1061,7 +1082,8 @@ export default class Portrait extends View {
         if (result.code) throw Error(result.stderr || result.stdout || 'Could not start shutdown.');
         this.shutdown.token = JSON.parse(result.stdout).token;
         const pending = {...(shared('repo.portrait.shutdown') || {})};
-        pending[id] = {id, context, primary:plan.primary, token:this.shutdown.token};
+        this.shutdown.keepWindow = !!this.shutdown.keep.window;
+        pending[id] = {id, context, primary:plan.primary, token:this.shutdown.token, keepWindow:this.shutdown.keepWindow};
         setShared('repo.portrait.shutdown', pending);
       } catch (e) {
         this.error = String(e);
@@ -1072,11 +1094,33 @@ export default class Portrait extends View {
     });
   }
 
+  closeFinishedStreams(cx) {
+    const pending = shared('repo.portrait.shutdown') || {};
+    const jobs = shared('repo.checkpoint-status') || {};
+    for (const [id, request] of Object.entries(pending)) {
+      const context = request.context;
+      const result = jobs[JSON.stringify([context.on, context.cwd])];
+      if (!request.token || result?.token !== request.token || !result.close_stream || result.state !== 'closed') continue;
+      if (!sameShutdownView((shared(KEY) || {})[id], context)) {
+        setShared('repo.portrait.shutdown', withoutLaneState(shared('repo.portrait.shutdown'), id));
+        continue;
+      }
+      const lead = leadFor(terminals(), context);
+      if (lead && lead.address.split('/').pop() !== result.target) {
+        // A new conversation claimed the slot after the confirmed shutdown.
+        setShared('repo.portrait.shutdown', withoutLaneState(shared('repo.portrait.shutdown'), id));
+        continue;
+      }
+      if (lead || Object.values(shared('repo.open-requests') || {}).some(open => open?.lane === id)) continue;
+      if (Object.entries(shared('repo.portrait.unsaved') || {}).some(([key, dirty]) => dirty && key.startsWith(id + ':'))) continue;
+      this.removeSlot(id, cx, false, request.keepWindow ? 'keep' : 'close');
+    }
+  }
+
   finishShutdown(cx) {
-    const {id, context} = this.shutdown;
-    const current = (shared(KEY) || {})[id];
-    if (current && current.cwd === context.cwd && current.on === context.on && current.role === context.role && current.stream === context.stream)
-      this.removeSlot(id, cx);
+    const {id, context, keepWindow} = this.shutdown;
+    if (sameShutdownView((shared(KEY) || {})[id], context) && !leadFor(terminals(), context))
+      this.removeSlot(id, cx, false, keepWindow ? 'keep' : 'close');
     else closeOverlay(props().overlay);
   }
 
@@ -1095,6 +1139,7 @@ export default class Portrait extends View {
         cx.notify();
         return;
       }
+      const quitWindow = lastChoice === 'close' && lastStreamInWindow(current, id);
       const tree = removeLane(current, id);
       run('layout.set', {
         layout: tree
@@ -1105,9 +1150,9 @@ export default class Portrait extends View {
       setShared('repo.portrait.unsaved', withoutLaneState(shared('repo.portrait.unsaved'), id, true));
       // A pending open must not put a closed stream back in this view.
       setShared('repo.open-requests', Object.fromEntries(Object.entries(shared('repo.open-requests') || {}).filter(([, request]) => request?.lane !== id)));
-      closeOverlay(props()?.overlay);
+      if (props()?.overlay) closeOverlay(props().overlay);
       // Each managed window is its own Herdr app instance; never stop hc.
-      if (last && lastChoice === 'close') run('app.quit');
+      if (quitWindow) run('app.quit');
     } catch (e) {
       this.error = e?.message || (e ? String(e) : 'Could not close this view. Reopen the stream menu and try again.');
       cx.notify();
