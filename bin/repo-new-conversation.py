@@ -827,8 +827,8 @@ def main():
             tests = review.parents[2] / "tests" / key / stream / "state.json"
             try:
                 token = job.get("token", "")
-                receipt = R.read(flow / ("checkpoint-" + token + ".json"), {}) if re.fullmatch(r"[a-zA-Z0-9-]+", token) else {}
-                report["activity"] = O.stream_activity(report, receipt, R.read(tests, {}),
+                saved_proof = R.read(flow / ("checkpoint-" + token + ".json"), {}) if re.fullmatch(r"[a-zA-Z0-9-]+", token) else {}
+                report["activity"] = O.stream_activity(report, saved_proof, R.read(tests, {}),
                                                      R.read(flow / "state.json", {}), time.time())
             except (OSError, ValueError) as exc:
                 report["activity"] = {"error": "Could not read saved stream activity: " + str(exc)}

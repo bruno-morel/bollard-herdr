@@ -298,15 +298,12 @@ class Checkpoint(unittest.TestCase):
 
     def test_receipt_owner_and_remote_required(self):
         N.R.write(self.flow / "new-chat.json", self.job)
-        a = type("Args", (), dict(target="t1", checkpoint_ready="abc123"))()
-        with patch.dict(os.environ, HC_TERMINAL_ID="t2"):
-            self.assertRaisesRegex(
-                RuntimeError, "assigned", N.receipt, a, self.ctx, self.flow
-            )
-        with patch.dict(os.environ, HC_TERMINAL_ID="t1"), contextlib.redirect_stdout(
-            io.StringIO()
-        ):
-            N.receipt(a, self.ctx, self.flow)
+        argv = ["checkpoint", "sample", "--target", "t1", "--checkpoint-ready", "abc123"]
+        with patch.object(sys, "argv", argv), patch.object(N, "paths", return_value=(self.ctx, self.flow)):
+            with patch.dict(os.environ, HC_TERMINAL_ID="t2"):
+                self.assertRaisesRegex(RuntimeError, "assigned", N.main)
+            with patch.dict(os.environ, HC_TERMINAL_ID="t1"), contextlib.redirect_stdout(io.StringIO()):
+                N.main()
         self.assertTrue((self.flow / "checkpoint-abc123.json").exists())
 
     def test_active_workflow_refused(self):
