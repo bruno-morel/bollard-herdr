@@ -22,8 +22,9 @@ s=json.loads(p.read_text()) if p.exists() else {'terminals':[],'machines':[]}
 def out(x): print(json.dumps(x))
 def save(): p.write_text(json.dumps(s))
 if name=='codex':
-    assert args==['--help'], 'A real agent execution must never occur'
-    print('--no-daemon'); sys.exit()
+    if args==['--help']: print('--no-daemon'); sys.exit()
+    assert 'resume' in args and args[-1]=='fixture-chat', args
+    s['resumed_in']=os.environ['HC_TERMINAL_ID'];save();sys.exit()
 if name=='herdr-app':
     assert args[:2]==['do','layout.switch'], args
     app=Path(os.environ['HERDR_APP_HOME'])
@@ -45,9 +46,9 @@ elif args[0]=='get':
 elif args[0]=='run':
     assert '--keep' in args and '--bg' in args
     command=args[args.index('--')+1:]
-    assert '_pane' in command and command[command.index('--mode')+1]=='new', command
     labels=dict(args[i+1].split('=',1) for i,a in enumerate(args) if a=='--label')
-    s['terminals'].append(dict(address='t1',name=args[args.index('--name')+1],cwd=args[args.index('--cwd')+1],state='live',labels=labels,command=command))
+    address='t'+str(len(s['terminals'])+1)
+    s['terminals'].append(dict(address=address,name=args[args.index('--name')+1],cwd=args[args.index('--cwd')+1],state='live',labels=labels,command=command))
     save();out(s['terminals'][-1])
 elif args[0]=='keep': pass
 elif args[0]=='label':
@@ -186,6 +187,18 @@ def main():
         state = json.loads((home / "fixture.json").read_text())
         assert len(state["terminals"]) == 1, "Reopening duplicated the agent"
         assert state["terminals"][0]["labels"]["repo-tools.role"] == "studio"
+        studio_cmd = state["terminals"][0]["command"]
+        assert "_pane" in studio_cmd and studio_cmd[studio_cmd.index("--mode")+1] == "new"
+        (tree / "docs/handoffs/first-stream/acceptance.md").write_text("Expected outcome")
+        run("work", "herdr", "first-stream", "--new-chat", cwd=tree, code=1)
+        resume = ["work", "herdr", "first-stream", "--resume", "fixture-chat"]
+        run(*resume, cwd=tree)
+        work = json.loads((home / "fixture.json").read_text())["terminals"][1]
+        assert work["command"][-4:] == ["--mode", "resume", "--resume-id", "fixture-chat"]
+        run("env", "HC_TERMINAL_ID="+work["address"], *resume, cwd=tree)
+        run("env", "HC_TERMINAL_ID="+work["address"], "work", "herdr", "first-stream", "--new-chat", cwd=tree, code=1)
+        state = json.loads((home / "fixture.json").read_text())
+        assert state["resumed_in"] == work["address"] and len(state["terminals"]) == 2
         # A login shell with just the walkthrough snippet preserves normal arguments.
         snippet = "source " + str(source / "shell/herdr.zsh") + "; herdr --version"
         assert "fixture-terminal" in run("zsh", "-f", "-c", snippet)

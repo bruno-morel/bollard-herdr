@@ -349,6 +349,15 @@ def agent_environment(name):
     return env
 
 
+def require_work_handoff(packet_dir, *, take=False):
+    if take or any((packet_dir/name).is_file() for name in ('brief.md', 'acceptance.md')):
+        for name in ('implementation.md', 'codex-prompt.md'):
+            path = packet_dir/name
+            if path.is_file() and path.read_text().strip():
+                return
+        fail('build the implementation handoff first: studio handoff')
+
+
 def run_agent(root, stream, role, requested, resume=None, once=False, take=False, task_file=None):
     f = preferences(root, stream, role)
     f.parent.mkdir(parents=True, exist_ok=True)
@@ -359,28 +368,24 @@ def run_agent(root, stream, role, requested, resume=None, once=False, take=False
             fail('an agent launcher already owns this stream/role; return to its pane')
         name = requested or selected(f)
         if take:
-            p = packet(root, stream)
-            if role != 'work' or not any((p/x).is_file() and (p/x).read_text().strip()
-                                       for x in ('implementation.md', 'codex-prompt.md')):
-                fail('build the Work handoff first: studio handoff')
+            if role != 'work':
+                fail('only Work can take a handoff')
+            require_work_handoff(packet(root, stream), take=True)
             f.with_suffix('.take').write_text(str(root)+'\n')
         while True:
             if name not in AGENTS:
                 fail('agent must be codex, claude, or cursor')
             binary = executable(name)
-            packet(root, stream)
-            context(root, stream)
             p = packet(root, stream)
-            if (
-                role == 'work'
-                and any((p/x).is_file() for x in ('brief.md', 'acceptance.md'))
-                and not any((p/x).is_file() for x in ('implementation.md', 'codex-prompt.md'))
-            ):
-                fail('build the handoff first: studio handoff')
-            f.write_text(name + '\n')
+            context(root, stream)
             # Ordinary resumes restore history without submitting a model turn.
-            explicit_resume_task = bool(task_file or take or (role == 'work' and f.with_suffix('.take').is_file()))
-            text = prompt(root, stream, role) if resume is None or explicit_resume_task else None
+            taking = role == 'work' and f.with_suffix('.take').is_file()
+            explicit_resume_task = bool(task_file or taking)
+            needs_prompt = resume is None or explicit_resume_task
+            if role == 'work' and needs_prompt:
+                require_work_handoff(p, take=taking)
+            f.write_text(name + '\n')
+            text = prompt(root, stream, role) if needs_prompt else None
             if task_file:
                 task_path = Path(task_file)
                 if task_path.is_symlink(): fail('workflow task must not be a symlink')

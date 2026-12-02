@@ -167,3 +167,8 @@ selects the provider; it does not start anything until you choose New or Resume.
 `n cursor` selects Cursor and starts fresh in one step. Enter redisplays the menu.
 A new conversation keeps the current checkout and files. Use the checkpoint
 workflow first if the outgoing conversation has progress to save.
+
+To reopen a saved Work chat after a reboot, choose **Resume** in its terminal.
+From the stream’s shell, `work herdr --resume <chat-id>` reopens it in place.
+An ordinary resume restores history without sending a prompt. Starting a new
+Work chat with a brief or acceptance criteria still requires a built handoff.

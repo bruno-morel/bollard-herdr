@@ -13,14 +13,16 @@ class ResumePrompt(unittest.TestCase):
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
         for provider in ('codex', 'claude', 'cursor'):
-            for mode in ('new', 'resume', 'picker', 'task', 'take'):
+            for mode in ('new', 'resume', 'picker', 'task', 'take', 'new-missing-handoff'):
                 with self.subTest(provider=provider, mode=mode), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     pref = root/'state'/'work.agent'
                     pref.parent.mkdir()
                     packet = root/'handoff'
                     packet.mkdir()
-                    (packet/'implementation.md').write_text('Existing handoff')
+                    (packet/'acceptance.md').write_text('Planned work')
+                    if mode in ('new', 'task', 'take'):
+                        (packet/'implementation.md').write_text('Existing handoff')
                     task = None
                     if mode == 'task':
                         task = pref.parent/'workflow'/'task.txt'
@@ -28,12 +30,17 @@ class ResumePrompt(unittest.TestCase):
                         task.write_text('Explicit implementation request')
                     if mode == 'take':
                         pref.with_suffix('.take').write_text(str(root))
-                    resume = None if mode == 'new' else '' if mode == 'picker' else 'exact-chat-id'
+                    resume = None if mode.startswith('new') else '' if mode == 'picker' else 'exact-chat-id'
                     with ExitStack() as stack:
                         for name, value in [('preferences', pref), ('executable', provider), ('packet', packet), ('context', None), ('prompt', 'FULL STARTUP')]:
                             stack.enter_context(patch.object(m, name, return_value=value))
                         stack.enter_context(patch.dict(m.os.environ, {}, clear=True))
                         launch = stack.enter_context(patch.object(m, 'run_foreground', return_value=subprocess.CompletedProcess([], 0)))
+                        if mode == 'new-missing-handoff':
+                            with self.assertRaisesRegex(RuntimeError, 'build the implementation handoff'):
+                                m.run_agent(root, 'example', 'work', provider, once=True)
+                            launch.assert_not_called()
+                            continue
                         m.run_agent(root, 'example', 'work', provider, resume=resume, once=True, task_file=task)
                         args = launch.call_args.args[0]
                         self.assertFalse(any(x is None for x in args))

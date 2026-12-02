@@ -207,9 +207,11 @@ def open_stream(args):
             if current:
                 # Invoked from this pane's shell: run in place, preserving its parent supervisor.
                 mode = 'new' if args.new_chat or args.take else 'resume'
-                in_place = (api, target, role, stream, name, mode, args.resume or '', args.take)
+                in_place = (api, target, role, stream, name, mode, args.resume or '', args.take, args.task_file)
             address = row['address']
         else:
+            fresh_chat = args.new_chat or args.take or record.get('profile', role) != profile_id
+            mode = 'resume' if not fresh_chat and (args.resume is not None or record.get('started')) else 'new'
             api.executable(name)
             if name == 'codex':
                 help_result = sp.run([api.executable(name), '--help'], capture_output=True, text=True, timeout=15)
@@ -226,11 +228,8 @@ def open_stream(args):
                     call([BIN/'studio', 'handoff', 'new', stream], cwd=target)
                 api.context(target, stream)
                 if role == 'work':
-                    packet = api.packet(target, stream)
-                    if (args.take or any((packet/x).is_file() for x in ('brief.md', 'acceptance.md'))) and not any(
-                        (packet/x).is_file() and (packet/x).read_text().strip()
-                        for x in ('implementation.md', 'codex-prompt.md')):
-                        fail('build the implementation handoff first: studio handoff')
+                    if mode == 'new' or args.task_file:
+                        api.require_work_handoff(api.packet(target, stream), take=args.take)
                     call([BIN/'work', '_herdr-start', stream, '--if-configured'], cwd=target)
                 profiles.select(target, pref, role, profile_id)
                 pref.write_text(name+'\n')
@@ -250,7 +249,6 @@ def open_stream(args):
             if role == 'work':
                 # Load this stream's Compose environment inside the new terminal as well.
                 pane = [str(BIN/'work'), '_herdr-pane', stream, '--agent', name]
-            mode = 'new' if args.new_chat or args.take or record.get('profile', role) != profile_id else 'resume' if args.resume is not None or record.get('started') else 'new'
             pane += ['--mode', mode]
             if args.resume:
                 pane += ['--resume-id', args.resume]
