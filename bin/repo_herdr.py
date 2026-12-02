@@ -323,6 +323,7 @@ def pane_main(argv):
     name, mode, resume_id, take = a.agent, a.mode, a.resume_id, a.take
     while True:
         code = run_once(api, root, a.role, stream, name, mode, resume_id, take, a.task_file)
+        os.environ.pop('BOLLARD_REBOOT_RESUME', None)
         a.task_file = None
         print(f'\n{name} exited ({code}). {a.role.upper()} / {stream} remains open.', flush=True)
         if not sys.stdin.isatty():

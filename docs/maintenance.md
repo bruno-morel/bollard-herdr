@@ -74,3 +74,11 @@ Run it after `desktop_build.py`; the source check verifies both sets of generate
 files. Do not edit `packages/*/mods` or `packages/*/bin` directly.
 `install_mods.py` installs only the optional mod(s) and minimal host helpers;
 `install.py` remains the full layout installer. Neither installer launches agents.
+
+### Recover active streams after a JumpBox reboot
+
+On a Mac using Herdr’s kept zsh login terminals, run `~/.local/bin/repo_reboot.py enable` once on the agent host after installation. Use `~/.local/bin/repo_reboot.py status` to see the chats and running containers recorded for recovery. `disable` removes the login hook and background job. With FileVault enabled, someone may need to unlock the Mac before user services can start.
+
+Every 15 seconds the job records managed terminals with a positively identified live chat. Codex uses the open transcript belonging to the live process. Claude and Cursor require an identifiable transcript or an explicit resume ID on the running provider. Ambiguous sessions are skipped. A crash between samples can miss a recent change.
+
+After reboot, the original kept login shell can claim its chat once. The terminal identity, worktree, role and branch must still match. Recovery sends no task. Once the chat is back, the job starts only the existing container IDs it last saw running for that checkout or its managed Compose project. It retries while Docker Desktop starts, for up to 15 minutes after recovery begins. Enable Docker Desktop’s start-at-login setting on the host.

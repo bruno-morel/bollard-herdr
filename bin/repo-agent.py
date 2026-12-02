@@ -423,6 +423,8 @@ def run_agent(root, stream, role, requested, resume=None, once=False, take=False
                 # Keep approvals, errors, status reports and notifications intact.
                 args[1:1] = ['-c', 'tui.show_tooltips=false',
                              '-c', 'tui.show_server_version_notice=false']
+                if os.environ.get('BOLLARD_REBOOT_RESUME') == '1':
+                    args[1:1] = ['-c', 'check_for_update_on_startup=false']
             if once and os.environ.get('HC_TERMINAL_ID') and shutil.which('hc'):
                 sp.run(['hc', 'label', os.environ['HC_TERMINAL_ID'], 'repo-tools.agent='+name, 'repo-tools.profile='+selected_role(root, f, role)[0]],
                        stdout=sp.DEVNULL, stderr=sp.DEVNULL)
@@ -435,6 +437,12 @@ def run_agent(root, stream, role, requested, resume=None, once=False, take=False
                 raise
             except KeyboardInterrupt:
                 result = sp.CompletedProcess(args, 130)
+            if result.returncode == 0 and os.environ.get('HC_TERMINAL_ID'):
+                from repo_reboot import forget_closed_chat, ERRORS
+                try:
+                    forget_closed_chat(os.environ['HC_TERMINAL_ID'])
+                except ERRORS as exc:
+                    print('Could not clear reboot recovery: ' + str(exc), file=sys.stderr)
             if once:
                 return result.returncode
             resume = None
