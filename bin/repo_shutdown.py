@@ -11,6 +11,7 @@ import time
 
 from repo_compose import environment, prepared_environment
 from repo_herdr import same_path
+from repo_process import agent_running
 import repo_sessions
 
 BIN = Path(__file__).resolve().parent
@@ -23,8 +24,55 @@ def run(root, *args, env=None, timeout=60):
     return p.stdout
 
 
+def managed(argv, role, stream):
+    words = [Path(word).name for word in argv]
+    return any(words[i:i+4] == ["repo_herdr.py", "_pane", role, stream]
+               for i in range(len(words))) or (
+        role == "work" and words[:3] == ["work", "_herdr-pane", stream]
+    )
+
+
+def menu_ready(text):
+    return "Choice:" in text and ("n: new chat" in text or "n / new: START NEW" in text)
+
+
+def at_close_menu(row, root, stream, key):
+    labels = row.get("labels") or {}
+    role = labels.get("repo-tools.role")
+    if (row.get("state") != "live" or role not in ("studio", "work")
+            or not managed(row.get("argv", []), role, stream)
+            or (labels.get("repo-tools.repo"), labels.get("repo-tools.stream")) != (key, stream)
+            or not same_path(labels.get("repo-tools.checkout") or "/", root)
+            or agent_running(row)):
+        return False
+    screen = run(root, "hc", "read", row["address"])
+    return menu_ready(screen[-2000:]) and screen.rstrip().endswith("Choice:")
+
+
+def parked_menu(row, root, stream, key, target):
+    fg = row.get("foreground") or {}
+    if (row.get("address") != target and not row.get("parent") and row.get("pid")
+            and fg.get("pid") == row["pid"] and isinstance(row.get("turn"), int)
+            and managed(fg.get("argv") or [], (row.get("labels") or {}).get("repo-tools.role"), stream)
+            and same_path(row.get("cwd") or "/", root)
+            and at_close_menu(row, root, stream, key)):
+        return f"menu:{row['address']}:{row['pid']}:{row['turn']}"
+
+
+def exit_menu(target, hc):
+    hc("keep", target, "--off")
+    hc("keys", target, "ctrl+d")
+    for _ in range(20):
+        if hc("get", target).get("state") == "finished":
+            hc("rm", target)
+            break
+        time.sleep(0.25)
+    else:
+        raise RuntimeError("The terminal did not confirm exit. Inspect it before retrying cleanup.")
+
+
 def terminal_owners(root, stream, key, target, hc, *, finished=None):
-    """Exclude our worker only. Other roles, helpers and shells may still use scratch."""
+    """Offer finished helpers and parked role menus for confirmed closure."""
     owners = []
     for row in hc("ls")["terminals"]:
         address = row["address"]
@@ -39,9 +87,9 @@ def terminal_owners(root, stream, key, target, hc, *, finished=None):
         if (any(same_path(root, parent) for parent in (cwd, *cwd.parents)) or same_path(labels.get("repo-tools.checkout") or "/", root)
                 or (labels.get("repo-tools.repo"), labels.get("repo-tools.stream")) == (key, stream)):
             name = row.get("name")
-            if target and finished is not None:
+            if finished is not None:
                 helper = hc("get", address)
-                ticket = finished_helper(helper, root, target)
+                ticket = finished_helper(helper, root, target) or parked_menu(helper, root, stream, key, target)
                 if ticket:
                     finished.append(dict(ticket=ticket, name=name or address))
                     continue
@@ -64,8 +112,14 @@ def finished_helper(row, root, target):
         return f"{row['address']}:{row['pid']}:{row['turn']}"
 
 
-def exit_helpers(root, target, tickets, hc):
+def exit_terminals(root, stream, key, target, tickets, hc):
     for ticket in tickets:
+        if ticket.startswith("menu:"):
+            address = ticket.split(":")[1]
+            if parked_menu(hc("get", address), root, stream, key, target) != ticket:
+                raise RuntimeError("A role terminal changed after the preview. Check again.")
+            exit_menu(address, hc)
+            continue
         address = ticket.split(":")[0]
         row = hc("get", address)
         if finished_helper(row, root, target) != ticket:

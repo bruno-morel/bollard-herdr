@@ -8,6 +8,7 @@ sys.path.insert(0, str(BIN))
 from repo_process import agent_running
 from contextlib import ExitStack
 import repo_shutdown as shutdown
+from repo_shutdown import managed, menu_ready
 import repo_operations as O
 import repo_role_handoff as handoffs
 import repo_roles as profiles
@@ -53,14 +54,6 @@ def validate(row, root, stream, key):
             "Use this terminal’s own New chat menu; it is not a managed Herdr supervisor"
         )
     return labels
-
-
-def managed(argv, role, stream):
-    words = [Path(word).name for word in argv]
-    return any(words[i:i+4] == ["repo_herdr.py", "_pane", role, stream]
-               for i in range(len(words))) or (
-        role == "work" and words[:3] == ["work", "_herdr-pane", stream]
-    )
 
 
 ACTIVE = O.CHECKPOINT_ACTIVE
@@ -268,10 +261,6 @@ def report_progress(a, ctx, flow):
             ),
         )
     print(json.dumps(dict(message="Checkpoint progress reported", stage=a.stage)))
-
-
-def menu_ready(text):
-    return "Choice:" in text and ("n: new chat" in text or "n / new: START NEW" in text)
 
 
 def restart(target, start=True):
@@ -518,15 +507,7 @@ def close_workstream(ctx, flow, job):
         verify_saved(root, stream, job)
         if target:
             require_close_menu(hc("get", target), root, stream, key)
-            hc("keep", target, "--off")
-            hc("keys", target, "ctrl+d")
-            for _ in range(20):
-                if hc("get", target).get("state") == "finished":
-                    hc("rm", target)
-                    break
-                time.sleep(0.25)
-            else:
-                raise RuntimeError("The terminal did not confirm exit. Inspect it before retrying cleanup.")
+            shutdown.exit_menu(target, hc)
         def verify_volumes():
             proof = verify_saved(root, stream, job)
             if (proof["head"] != job["volume_head"]
@@ -576,17 +557,8 @@ def close_workstream(ctx, flow, job):
 
 
 def require_close_menu(row, root, stream, key):
-    labels = row.get("labels") or {}
-    role = labels.get("repo-tools.role")
-    if (row.get("state") != "live" or role not in ("studio", "work")
-        or not managed(row.get("argv", []), role, stream)
-        or (labels.get("repo-tools.repo"), labels.get("repo-tools.stream")) != (key, stream)
-        or not os.path.samefile(labels.get("repo-tools.checkout", ""), root)
-        or agent_running(row)):
-        raise RuntimeError("The selected terminal is no longer at its managed resume menu.")
-    screen = shutdown.run(root, "hc", "read", row["address"])
-    if not menu_ready(screen[-2000:]) or not screen.rstrip().endswith("Choice:"):
-        raise RuntimeError("Return the terminal to its managed resume menu before shutdown.")
+    if not shutdown.at_close_menu(row, root, stream, key):
+        raise RuntimeError("Return the selected terminal to its managed resume menu before shutdown.")
 
 
 def prepare_close(ctx, flow, job):
@@ -599,7 +571,7 @@ def prepare_close(ctx, flow, job):
         if agent_running(row):
             validate(row, root, stream, key)
             if R.git(root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
-                shutdown.exit_helpers(root, job["target"], tickets, hc)
+                shutdown.exit_terminals(root, stream, key, job["target"], tickets, hc)
                 job["agent_checkpoint"] = True
                 return False
         else:
@@ -615,7 +587,7 @@ def prepare_close(ctx, flow, job):
         shutdown.run(root, "git", "-c", "push.followTags=false", "push", "--no-force", "--", dest["remote"],
                      head + ":" + dest["ref"], env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
     verify_saved(root, stream, job)
-    shutdown.exit_helpers(root, job.get("target"), tickets, hc)
+    shutdown.exit_terminals(root, stream, key, job.get("target"), tickets, hc)
     close_workstream(ctx, flow, job)
     return True
 
@@ -795,9 +767,10 @@ def main():
     if (a.remove_checkout or a.remove_remote) and not (a.close_stream and a.confirm
             and re.fullmatch("[0-9a-f]{40,64}", a.cleanup_head or "")):
         p.error("Retiring a stream requires the confirmed preview commit.")
-    if a.helper and not (a.close_stream and a.confirm and a.target
-            and all(re.fullmatch(r"t[0-9a-z]+:[0-9]+:[0-9]+", t) for t in a.helper)):
-        p.error("Closing helpers requires their confirmed identities.")
+    if a.helper and not (a.close_stream and a.confirm
+            and all(re.fullmatch(r"(?:menu:)?t[0-9a-z]+:[0-9]+:[0-9]+", t)
+                    and (a.target or t.startswith("menu:")) for t in a.helper)):
+        p.error("Closing other terminals requires their confirmed identities.")
     ctx, flow = paths(a.stream)
     root, stream, review, packet, key = ctx
     if (a.close_preview or a.close_stream) and not root.samefile(Path.cwd()):

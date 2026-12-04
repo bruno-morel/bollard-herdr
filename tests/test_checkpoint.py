@@ -100,13 +100,49 @@ class Checkpoint(unittest.TestCase):
         for changes in [dict(parent="t9"), dict(turn=5), dict(status={"state":"working"}), dict(cwd="/"), dict(keep=True)]:
             rows["t2"] = dict(row, **changes)
             with self.assertRaisesRegex(RuntimeError, "changed"):
-                N.shutdown.exit_helpers(self.root, "t1", ["t2:12:4"], backend)
+                N.shutdown.exit_terminals(self.root, "sample", "key", "t1", ["t2:12:4"], backend)
         self.assertFalse(any(op[0] == "send" for op in calls))
         rows["t2"] = row
-        N.shutdown.exit_helpers(self.root, "t1", ["t2:12:4"], backend)
+        N.shutdown.exit_terminals(self.root, "sample", "key", "t1", ["t2:12:4"], backend)
         self.assertIn(("send", "t2", "/exit"), calls)
         self.assertIn(("rm", "t2"), calls)
         self.assertIn("t3", rows)
+
+    def test_parked_role_menu_is_offered_then_rechecked_at_close(self):
+        row = dict(address="t2", pid=12, turn=4, state="live", cwd=str(self.root),
+                   foreground={"pid":12,"argv":["python3","repo_herdr.py","_pane","studio","sample"]},
+                   argv=["python3","repo_herdr.py","_pane","studio","sample"],
+                   labels={"repo-tools.repo":"key","repo-tools.stream":"sample",
+                           "repo-tools.role":"studio","repo-tools.checkout":str(self.root)})
+        calls = []
+        def backend(command, *args):
+            calls.append((command, *args))
+            if command == "ls": return {"terminals":[row]}
+            if command == "get": return row
+            if command == "keys": row["state"] = "finished"
+        candidates = []
+        with patch.object(N.shutdown, "agent_running", return_value=False) as running, patch.object(
+            N.shutdown, "run", return_value="n / new: START NEW conversation\nChoice:"
+        ) as screen:
+            self.assertEqual(N.shutdown.terminal_owners(self.root,"sample","key","t1",backend,finished=candidates), [])
+            tickets = [item["ticket"] for item in candidates]
+            self.assertEqual(tickets, ["menu:t2:12:4"])
+            for field, changed in (("turn",5), ("cwd",str(self.base)), ("foreground",{"pid":99})):
+                with patch.dict(row,{field:changed}), self.assertRaisesRegex(RuntimeError,"changed"):
+                    N.shutdown.exit_terminals(self.root,"sample","key","t1",tickets,backend)
+            running.return_value = True
+            with self.assertRaisesRegex(RuntimeError,"changed"):
+                N.shutdown.exit_terminals(self.root,"sample","key","t1",tickets,backend)
+            running.return_value = False
+            screen.return_value += " s\n$"
+            with self.assertRaisesRegex(RuntimeError,"changed"):
+                N.shutdown.exit_terminals(self.root,"sample","key","t1",tickets,backend)
+            self.assertFalse(any(call[0] in ("keep","keys","rm") for call in calls))
+            screen.return_value = "n / new: START NEW conversation\nChoice:"
+            N.shutdown.exit_terminals(self.root,"sample","key","t1",tickets,backend)
+            self.assertIn(("keep","t2","--off"),calls)
+            self.assertIn(("keys","t2","ctrl+d"),calls)
+            self.assertIn(("rm","t2"),calls)
 
     def test_confirmed_linked_worktree_cleanup_and_kept_resources(self):
         self.run_git("branch", "main")
