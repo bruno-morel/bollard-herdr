@@ -198,9 +198,13 @@ def activity(row, now, error=""):
     stamp = row.get("status_ms")
     age = max(0, int(now - stamp / 1000)) if isinstance(stamp, (int, float)) and 0 < stamp <= now * 1000 else None
     elapsed = (str(age) + "s" if age < 60 else str(age // 60) + "m" if age < 3600 else str(age // 3600) + "h " + str(age % 3600 // 60) + "m") if age is not None else None
-    kind = {"permission": "Permission needed", "question": "Question"}.get(s.get("kind"), "Input needed" if state == "blocked" else state)
+    kind = {"permission": "Permission needed", "question": "Question", "auth": "Sign-in needed"}.get(s.get("kind"), "Input needed") if state == "blocked" else state
+    waiting = None
+    if state == "blocked" and row.get("state") == "live":
+        waiting = "Wait time unavailable" if age is None else "Waiting " + ("<1m" if age < 60 else elapsed)
     health = "Status unavailable" if error else "No conversation" if not row else "Conversation ended" if row.get("state") != "live" else "Status not reported" if state == "unknown" else "Agent reported an error" if state in ("error", "failed") else "Status available"
-    return dict(kind=kind, health=health, timing="Last status " + elapsed + " ago" if elapsed else "Status time unavailable", message=s.get("msg") if isinstance(s.get("msg"), str) else "")
+    message = next((v for v in (s.get("msg"), s.get("title")) if isinstance(v, str) and v.strip()), "")
+    return dict(kind=kind, health=health, waiting=waiting, timing="Last status " + elapsed + " ago" if elapsed else "Status time unavailable", message=message)
 
 
 def stream_status(lead, rows, saved, now, error=""):

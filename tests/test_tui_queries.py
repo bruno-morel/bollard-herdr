@@ -65,7 +65,7 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(requests['lead'][1], 1)
 
     def test_information_views_use_expected_sources(self):
-        for tab, key in [('docs', 'docs'), ('git', 'git'), ('git-info', 'git'), ('agents', 'agents'), ('questions', 'agents'), ('context', 'metadata'), ('services', 'services')]:
+        for tab, key in [('docs', 'docs'), ('git', 'git'), ('git-info', 'git'), ('agents', 'agents'), ('context', 'metadata'), ('services', 'services')]:
             with self.subTest(tab=tab):
                 requests = self.requests(tab)
                 self.assertIn(key, requests)
@@ -80,9 +80,13 @@ class QueryTests(unittest.TestCase):
             return dict(address=address, state="live", status={"state": state}, **values)
         rows = [row("host/t2", "working"), row("host/t3", "done", parent="t2"),
                 row("host/t4", "blocked", parent="host/t3", labels=None),
-                row("other/t4", "blocked", parent="other/t3"), row("host/t8", "blocked", cwd="/unrelated")]
+                row("other/t4", "blocked", parent="other/t3"), row("host/t8", "blocked", cwd="/unrelated"),
+                row("host/t9", "blocked", parent="other/t2")]
+        rows[2].update(status_ms=123, status={"state":"blocked","kind":"question","msg":"Use Montréal?"})
         self.assertEqual([r["address"] for r in waiting_relatives(rows, lead)], ["host/t4"])
         self.assertNotIn("waiting", self.requests("home", panel=True))
-        self.backend.hc.return_value = {"terminals": rows}
-        self.requests("home", panel=True, attached=True)["waiting"][0]()
-        self.backend.hc.assert_called_once_with("ls")
+        self.backend.terminal_rows.return_value = rows
+        requests = self.requests("questions", panel=True, attached=True)
+        self.assertEqual(set(requests), {"lead", "waiting", "checkpoint"})
+        self.assertEqual(requests["waiting"][0](), [rows[2]])
+        self.backend.terminal_rows.assert_called_once_with()

@@ -6,7 +6,7 @@ from repo_stream_picker import label
 
 
 def waiting_relatives(rows, lead):
-    """Scope the compact terminal listing to this host and stream, including native children."""
+    """Scope terminal reports to this host and checkout, including native children."""
     address = lead["address"]
     host, _, terminal = address.rpartition("/")
     checkout = label(lead, "checkout") or lead.get("cwd")
@@ -23,7 +23,10 @@ def waiting_relatives(rows, lead):
     previous = set()
     while previous != members:
         previous = members.copy()
-        members.update(key for key, r in live.items() if (r.get("parent") or "").rpartition("/")[2] in previous)
+        for key, row in live.items():
+            parent_host, _, parent = (row.get("parent") or "").rpartition("/")
+            if parent_host in ("", host) and parent in previous:
+                members.add(key)
     return [r for key, r in live.items() if key in members and key != terminal
             and (r["status"].get("state") if isinstance(r.get("status"), dict) else r.get("status")) == "blocked"]
 
@@ -43,9 +46,9 @@ def queries(backend, row, tab, *, panel=False, attached=False, frozen=False):
     def work(key, *args, period=5):
         result.append((key, partial(backend.work, row, *args), period))
 
-    if panel and attached:
+    if tab == "questions" or (panel and attached):
         def waiting():
-            return waiting_relatives(backend.hc("ls").get("terminals", []), row)
+            return waiting_relatives(backend.terminal_rows(), row)
         result.append(("waiting", waiting, 5))
     if panel:
         call("checkpoint", "repo-new-conversation.py", [stream, "--status", "--activity"], 3)
@@ -65,7 +68,7 @@ def queries(backend, row, tab, *, panel=False, attached=False, frozen=False):
     elif tab == "review":
         work(tab, "review", stream, "--status", "--json")
         work("completion", "complete", stream, "--status", "--json", period=15)
-    elif tab in ("agents", "questions"):
+    elif tab == "agents":
         result.append(("agents", partial(backend.data, row, "agents", terminal), 5))
     elif tab == "usage":
         call("usage", "repo-provider.py", ["status"], 30)
@@ -74,6 +77,6 @@ def queries(backend, row, tab, *, panel=False, attached=False, frozen=False):
         work(tab, "observe", stream, "--json", "--status-only", "--metrics", period=15)
     elif tab == "git-info":
         result.append(("git", partial(backend.data, row, "git"), 10))
-    if tab in ("agents", "questions", "context", "usage"):
+    if tab in ("agents", "context", "usage"):
         call("metadata", "repo-panel.py", ["metadata", terminal], 30)
     return result

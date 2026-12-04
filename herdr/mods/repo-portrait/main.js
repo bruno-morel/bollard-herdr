@@ -424,6 +424,10 @@ export default class Portrait extends View {
     return div().id(id).px(9).py(5).rounded(5).text_size(12).text_color(on ? t.foreground : t.accent).bg(on ? t.selected : t.chrome).hover(s => s.bg(t.hover)).cursor_pointer().on_click(fn).child(text);
   }
   refresh(cx) {
+    if (Object.values(shared(VIEWS) || {}).includes('questions') && terminals().some(r => agentState(r) === 'blocked')) {
+      const minute = Math.floor(Date.now() / 60000);
+      if (shared('repo.questions.minute') !== minute) setShared('repo.questions.minute', minute);
+    }
     if (this.busy) return;
     this.busy = true;
     cx.spawn(async cx => {

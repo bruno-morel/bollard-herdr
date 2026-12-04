@@ -4,7 +4,7 @@ import {scopedAgents,agentTree,statusKind,memoryReading} from './agent-cards.js'
 import {showAccount} from './account-pane.js';
 import {View,div} from 'gpui-kit';
 import {v_flex,h_flex} from 'gpui-base';
-import {exec,theme,props,terminals,shared,setShared,run,settings,notify} from 'herdr';
+import {exec,theme,props,terminals,agents,shared,setShared,run,settings,notify} from 'herdr';
 import {scopedLocation,leadFor,machineOf} from './scope.js';
 import {button,caption,INFO,info,toolColors} from './ui.js';
 import {quotaCard,meterCard,meter,stat,badge,level,palette,number,duration,count} from './metrics.js';
@@ -151,13 +151,23 @@ export class Questions extends View {
   const c=scopedLocation(),t=theme(),lane=props()?.lane,selected=(shared('repo.portrait.questions')||{})[lane];
   const all=relatives(c),waiting=all.filter(r=>r.state==='live'&&state(r)==='blocked');
   const rows=all.filter(r=>waiting.includes(r)||r.address===selected),embedded=props()?.embedded;
+  const since=new Map(agents().filter(a=>a.status==='blocked').map(a=>[a.address,a.since]));
+  // Repaint elapsed minutes from the manager's existing refresh.
+  shared('repo.questions.minute');
   let el=v_flex().size_full().min_h(0).bg(toolColors().background).text_color(t.foreground).p(10).gap(6)
    .child(h_flex().gap(6).items_center().child(div().flex_1().text_size(12).font_semibold().child('Questions · '+waiting.length+' pending'))
     .when(!!selected,e=>e.child(button('question-list','Back to questions',()=>setShared('repo.portrait.questions',{...(shared('repo.portrait.questions')||{}),[lane]:null}),{icon:'rows'}))))
    .child(caption(embedded?'Answer directly below · main conversation stays separate.':'Choose a question to answer here. Permissions still require your explicit choice.'));
-  const list=v_flex().id('questions-list').flex_1().min_h(0).overflow_y_scrollbar().gap(5).children(rows.map(r=>h_flex().gap(8).items_center()
-   .child(v_flex().flex_1().child(div().text_size(12).child((r.name||r.title||r.labels?.['repo-tools.role']||'Agent')+' · '+(state(r)==='blocked'?activity(r).kind:state(r)==='done'?'Response ready':state(r)||'Unknown'))).when(!embedded,e=>e.child(caption(activity(r).message||r.title||'')).child(caption(activity(r).timing))))
-   .child(button('question-'+r.address,selected===r.address?'Selected':'Answer here',()=>run('repo-portrait.question-open:'+encodeURIComponent(JSON.stringify({lane,terminal:r.address}))),{icon:'question',selected:selected===r.address}))));
+  const list=v_flex().id('questions-list').flex_1().min_h(0).overflow_y_scrollbar().gap(5).children(rows.map(r=>{
+   const report=activity(r,Date.now(),'',since.get(r.address));
+   const who=r.name||r.title||r.labels?.['repo-tools.role']||'Agent';
+   const status=state(r)==='done'?'Response ready':report.kind;
+   const summary=[status,report.waiting,who].filter(Boolean).join(' · ');
+   return h_flex().gap(8).items_center()
+    .child(v_flex().flex_1().min_w(0).child(div().text_size(12).child(summary))
+     .when(!!report.waiting,e=>e.child(caption(report.message||(report.kind==='Permission needed'?'Open to review and approve or decline.':'Open the conversation for the request.')))))
+    .child(button('question-'+r.address,selected===r.address?'Selected':'Answer here',()=>run('repo-portrait.question-open:'+encodeURIComponent(JSON.stringify({lane,terminal:r.address}))),{icon:'question',selected:selected===r.address}));
+  }));
   el=el.child(list).when(!rows.length,e=>e.child(caption(selected?'That agent is no longer live. Its saved conversation is preserved.':'No pending agent questions.')));
   const flow=(shared('repo.flow-status')||{})[c?.key];
   return el.when(!embedded&&flow?.state==='needs-you',e=>e.child(caption(flow.message)));

@@ -2,6 +2,26 @@ import unittest
 from repo_tui_present import activity
 
 class ActivityTests(unittest.TestCase):
+    def test_questions_on_a_phone_shows_selected_request_and_its_wait(self):
+        from unittest.mock import Mock, patch
+        from repo_tui_panel import Panel
+        lead = dict(address="t1", state="live", status=dict(state="done", kind="question"))
+        child = dict(address="t2", state="live", status_ms=60000,
+                     status=dict(state="blocked", kind="auth", title="Sign in to continue"))
+        panel = Panel.__new__(Panel)
+        panel.cache, panel.errors = dict(lead=lead, waiting=[child]), {}
+        panel.ui, panel.index, panel.click_rows = Mock(), 0, []
+        panel.ui.color.return_value = 0
+        with patch("repo_tui_panel.time.time", return_value=180):
+            panel.paint_questions(1, 3, 36)
+        displayed = [call.args[2] for call in panel.ui.put.call_args_list]
+        self.assertEqual(displayed, ["Sign-in needed · Waiting 2m · t2", "Sign in to continue"])
+        self.assertEqual(panel.rows, [child])
+        self.assertEqual([row[-1] for row in panel.click_rows], [0, 0])
+        child.pop("status_ms")
+        self.assertEqual(activity(child, 180)["waiting"], "Wait time unavailable")
+        self.assertIsNone(activity(lead, 180)["waiting"])
+
     def test_permission_and_timestamp(self):
         row = dict(state='live', created_ms=1, status_ms=60000, status=dict(state='blocked',kind='permission'))
         self.assertEqual(activity(row,120)['kind'], 'Permission needed')

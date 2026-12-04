@@ -1418,6 +1418,43 @@ class Panel:
             else:
                 self.paint_text(text, y, x, height, width)
 
+    def paint_questions(self, y, height, width):
+        lead = self.cache.get("lead")
+        self.rows = [lead] if lead and "lead" not in self.errors and lead.get("state") == "live" and status(lead) == "blocked" else []
+        if "waiting" not in self.errors:
+            self.rows.extend(self.cache.get("waiting", []))
+        issue = self.errors.get("waiting") or self.errors.get("lead")
+        if issue:
+            self.ui.put(y, 1, "Status unavailable · " + str(issue), self.ui.color(4))
+            y, height = y + 1, height - 1
+            if height <= 0:
+                return
+        if not self.rows:
+            if not issue:
+                loaded = "waiting" in self.cache and lead is not None
+                self.ui.put(y, 1, "No pending agent questions." if loaded else "Loading questions…", curses.A_DIM)
+            return
+        self.index = max(0, min(self.index, len(self.rows) - 1))
+        # Each request gets a heading and up to two lines of text on a phone.
+        block = min(3, max(1, height))
+        count = max(1, height // block)
+        start = max(0, self.index - count + 1)
+        for i in range(start, min(len(self.rows), start + count)):
+            row = self.rows[i]
+            report = activity(row, time.time())
+            name = row.get("name") or row.get("title") or row["address"]
+            heading = f"{report['kind']} · {report['waiting']} · {name}"
+            top = y + (i - start) * block
+            style = self.ui.color(3) | (curses.A_REVERSE if i == self.index else 0)
+            self.ui.put(top, 1, heading, style)
+            self.click_rows.append((top, 1, width - 1, i))
+            message = report["message"] or ("Open to review and approve or decline."
+                                            if report["kind"] == "Permission needed"
+                                            else "Open the conversation for the request.")
+            for offset, line in enumerate(lines_for(message, width - 3)[:block - 1], 1):
+                self.ui.put(top + offset, 2, line)
+                self.click_rows.append((top + offset, 1, width - 1, i))
+
     def render(self):
         self.markdown_visible = False
         self.s.erase()
@@ -1538,17 +1575,10 @@ class Panel:
                 height,
                 w - 1,
             )
-        elif self.tab in ("agents", "questions"):
-            rows = self.cache.get("agents", {}).get("agents", [])
-            self.rows = (
-                [r for r in rows if r.get("state") == "live" and status(r) == "blocked"]
-                if self.tab == "questions"
-                else rows
-            )
-            if self.tab == "questions" and "waiting" in self.cache and "waiting" not in self.errors:
-                lead = self.cache.get("lead") or {}
-                self.rows = [lead] if lead.get("state") == "live" and status(lead) == "blocked" else []
-                self.rows.extend(self.cache["waiting"])
+        elif self.tab == "questions":
+            self.paint_questions(y, height, w)
+        elif self.tab == "agents":
+            self.rows = self.cache.get("agents", {}).get("agents", [])
             self.index = max(0, min(self.index, len(self.rows) - 1))
             for i, r in enumerate(self.rows[: height // 2]):
                 st = status(r)
@@ -1564,7 +1594,7 @@ class Panel:
                     + " · "
                     + W.label(r, "agent")
                     + " · "
-                    + (report["kind"] if self.tab == "questions" else st)
+                    + st
                 )
                 if lead:
                     line += (
@@ -1588,11 +1618,7 @@ class Panel:
                 self.ui.put(
                     y,
                     1,
-                    (
-                        "No agent needs your input."
-                        if self.tab == "questions"
-                        else "Loading agents…"
-                    ),
+                    "Loading agents…",
                     curses.A_DIM,
                 )
         else:

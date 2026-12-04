@@ -480,15 +480,13 @@ only live agents reporting that they are blocked. Errors fetching status
 remain visible; this indicator is not a probe of Docker, the VPN or every
 installed dependency. An ended conversation is different from a working agent.
 
-Questions distinguishes **Permission needed**, **Question** and **Input needed**
-when the agent reports that information. It shows the reported message or
-conversation title and opens the originating conversation for the exact prompt.
-It never guesses an answer or approves a command. Desktop agent cards and TUI
-agent/question rows show **Last status … ago**. This is the age of the status
-report, not a task stopwatch: a quiet long-running test is not declared stuck.
-Missing timestamps show as unavailable. These displays reuse existing data and
-refreshes; they do not read more conversation history, call models, restart
-agents or add a monitoring service.
+In desktop and TUI **Questions**, each waiting agent shows its request and how
+long it has been blocked, for example **Permission needed · Waiting 4m**.
+Questions, sign-in requests and generic requests for input have distinct labels.
+If the agent omits the request text, choose **Answer here** on desktop or press
+**Enter** in the TUI to see the prompt in its original conversation. If the core
+omits the timestamp, the row shows **Wait time unavailable**. The elapsed time
+uses the existing status refresh and starts when the agent reports being blocked.
 
 On the iPhone, in **Heeler → Settings → Notifications**, enable your JumpBox
 host, tap it, then enable **Live Activity** (and **Done Notifications** if

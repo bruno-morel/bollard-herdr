@@ -147,6 +147,18 @@ def status(row):
     return s if isinstance(s, str) else (s or {}).get('state', 'unknown')
 
 class Backend(Streams.Backend):
+    def terminal_rows(self):
+        # The compact hc ls output omits request details and the state-change time.
+        request = {"jsonrpc": "2.0", "id": 1, "method": "terminal.list", "params": {}}
+        result = sp.run([self.binary, "connect"], input=json.dumps(request) + "\n",
+                        capture_output=True, text=True, timeout=35)
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip() or "Could not read terminal status")
+        reply = json.loads(result.stdout)
+        if "error" in reply:
+            raise RuntimeError(reply["error"].get("message") or "Could not read terminal status")
+        return reply["result"]["terminals"]
+
     def call(self, row, name, args=(), timeout=40, raw=False):
         return self.script(
             Streams.machine(row['address']), name, args,
