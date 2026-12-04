@@ -263,8 +263,20 @@ def report_progress(a, ctx, flow):
     print(json.dumps(dict(message="Checkpoint progress reported", stage=a.stage)))
 
 
+def send_to_ready_agent(target, text):
+    row = hc("get", target)
+    status = row.get("status")
+    state = status.get("state") if isinstance(status, dict) else None
+    if row.get("state") != "live" or state not in ("idle", "done") or not agent_running(row):
+        raise RuntimeError("The selected agent is busy or unavailable. Check its conversation before retrying.")
+    # Core's exact send guard accepts idle and working only. A finished turn
+    # accepts normal input and core still protects approval dialogs.
+    guard = ("--if", "idle") if state == "idle" else ()
+    return hc("send", target, text, *guard)
+
+
 def restart(target, start=True):
-    sent = hc("send", target, "/exit", "--if", "idle")
+    sent = send_to_ready_agent(target, "/exit")
     # /exit can succeed without starting a model turn. Verify the foreground
     # program and its current prompt before acting on the terminal again.
     for _ in range(24):
@@ -635,9 +647,7 @@ def worker(a, ctx, flow):
                 )
                 return
             job["stage"] = job.get("resume_from", "saving")
-            sent = hc(
-                "send", job["target"], checkpoint_prompt(stream, job), "--if", "idle"
-            )
+            sent = send_to_ready_agent(job["target"], checkpoint_prompt(stream, job))
             if sent.get("started") is False:
                 raise RuntimeError(
                     "Agent is no longer idle; no checkpoint task was started"

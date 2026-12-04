@@ -353,7 +353,7 @@ class Checkpoint(unittest.TestCase):
         N.R.write(self.flow / "new-chat.json", self.job)
         proof = N.verify_saved(self.root, "sample", self.job)
         N.R.write(self.flow / "checkpoint-abc123.json", proof)
-        row = dict(state="live", status={"state": "idle"}, turn=1)
+        row = dict(state="live", status={"state": "idle"}, foreground={"name": "codex"}, turn=1)
         sent = []
 
         def hc(*a):
@@ -379,7 +379,7 @@ class Checkpoint(unittest.TestCase):
         def hc(*a):
             if a[0] == "get":
                 counter[0] += 1
-                return dict(state="live", status={"state": "idle"}, turn=counter[0])
+                return dict(state="live", status={"state": "idle"}, foreground={"name": "codex"}, turn=counter[0])
             return {"started": True}
 
         with patch.object(N, "hc", side_effect=hc), patch.object(
@@ -482,21 +482,28 @@ if __name__ == "__main__":
 
 class RoleCheckpointTests(unittest.TestCase):
     def test_shutdown_accepts_exit_that_did_not_start_a_model_turn(self):
-        with patch.object(N, "hc", side_effect=[{"started": False}, {"state": "live"}]) as hc, patch.object(
-            N, "agent_running", return_value=False
+        with patch.object(N, "hc", side_effect=[{"state": "live", "status": {"state": "done"}}, {"started": False}, {"state": "live"}]) as hc, patch.object(
+            N, "agent_running", side_effect=[True, False]
         ), patch.object(N.time, "sleep"), patch.object(N.sp, "run", return_value=sp.CompletedProcess(
             [], 0, "n / new: START NEW conversation\nChoice: "
         )):
             N.restart("t1", start=False)
-            self.assertEqual([c.args for c in hc.call_args_list], [("send", "t1", "/exit", "--if", "idle"), ("get", "t1")])
+            self.assertEqual([c.args for c in hc.call_args_list], [("get", "t1"), ("send", "t1", "/exit"), ("get", "t1")])
+
+    def test_busy_agent_receives_no_checkpoint_input(self):
+        with patch.object(N, "hc", return_value={"state": "live", "status": {"state": "working"}}) as hc:
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                N.send_to_ready_agent("t1", "/exit")
+            hc.assert_called_once_with("get", "t1")
 
     def test_shutdown_leaves_newly_busy_agent_alone(self):
-        with patch.object(N, "hc", side_effect=[{"started": False}, {"state": "live", "status": {"state": "working"}}]) as hc, patch.object(
+        with patch.object(N, "hc", side_effect=[{"state": "live", "status": {"state": "idle"}}, {"started": False}, {"state": "live", "status": {"state": "working"}}]) as hc, patch.object(
             N, "agent_running", return_value=True
         ), patch.object(N.time, "sleep"):
             with self.assertRaisesRegex(RuntimeError, "busy"):
                 N.restart("t1", start=False)
-            self.assertEqual(hc.call_count, 2)
+            self.assertEqual(hc.call_args_list[1].args, ("send", "t1", "/exit", "--if", "idle"))
+            self.assertEqual(hc.call_count, 3)
 
     def test_restart_menu_accepts_explicit_and_legacy_wording(self):
         self.assertTrue(N.menu_ready("n / new: START NEW conversation\nChoice: "))
