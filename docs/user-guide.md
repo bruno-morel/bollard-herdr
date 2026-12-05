@@ -329,6 +329,11 @@ setup instructions are listed in the [agent guide](agents.md).
 
 ### Heeler and native mobile clients
 
+For the two-stream dashboard in Heeler, select **Herdr TUI** for the host and
+set **herdr Session** to `studio-work-v2`. A blank session selects Herdr’s
+default server. If the named session is stopped after a reboot, open
+`repo-tui` on that host to bring back the dashboard and its saved stream pins.
+
 Connect Heeler to the machine's **herdr-core** server to access the same
 conversations. Bollard gives the selected CLI its own foreground terminal job,
 so clients can identify the agent while our launcher keeps the role prompt,
