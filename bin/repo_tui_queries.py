@@ -6,20 +6,12 @@ from repo_stream_picker import label
 
 
 def waiting_relatives(rows, lead):
-    """Scope terminal reports to this host and checkout, including native children."""
+    """Only this conversation and its live descendants can request input here."""
     address = lead["address"]
     host, _, terminal = address.rpartition("/")
-    checkout = label(lead, "checkout") or lead.get("cwd")
-    stream = label(lead, "stream")
     live = {r["address"].rpartition("/")[2]: r for r in rows if r.get("state") == "live"
             and r.get("address") and r["address"].rpartition("/")[0] == host}
     members = {terminal}
-    for key, row in live.items():
-        tags = row.get("labels") or {}
-        if stream and tags.get("repo-tools.stream") == stream and checkout and checkout in (
-            tags.get("repo-tools.checkout"), tags.get("repo-tools.parent-checkout"), row.get("cwd")
-        ):
-            members.add(key)
     previous = set()
     while previous != members:
         previous = members.copy()

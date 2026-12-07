@@ -90,3 +90,20 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(set(requests), {"lead", "waiting", "checkpoint"})
         self.assertEqual(requests["waiting"][0](), [rows[2]])
         self.backend.terminal_rows.assert_called_once_with()
+
+    def test_same_checkout_questions_belong_to_their_lead(self):
+        from repo_tui_queries import waiting_relatives
+
+        def agent(name, role, status, parent=None):
+            return dict(address="host/" + name, state="live", cwd="/checkout", status=status,
+                        labels={"repo-tools.role": role, "repo-tools.stream": "demo"}, parent=parent)
+
+        studio = agent("s", "studio", "done")
+        work = agent("w", "work", "working")
+        child = agent("c", "helper", "working", "w")
+        question = agent("q", "helper", "blocked", "host/c")
+        rows = [question, child, studio, work]
+        self.assertEqual(waiting_relatives(rows, studio), [])
+        self.assertEqual(waiting_relatives(rows, work), [question])
+        question["status"] = "done"
+        self.assertEqual(waiting_relatives(rows, work), [])

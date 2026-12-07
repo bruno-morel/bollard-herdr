@@ -1,7 +1,7 @@
 import {workflowForLane} from './signals.js';
 import {activity} from './activity.js';
 import {publishedPorts} from './docker-ports.js';
-import {scopedAgents,agentTree,statusKind,memoryReading} from './agent-cards.js';
+import {conversationAgents,scopedAgents,agentTree,statusKind,memoryReading} from './agent-cards.js';
 import {showAccount} from './account-pane.js';
 import {View,div} from 'gpui-kit';
 import {v_flex,h_flex} from 'gpui-base';
@@ -16,13 +16,16 @@ export function resetNote(epoch,now=Date.now()){
  return 'Resets in '+(days?days+' day'+(days===1?'':'s')+' '+hours+'h':hours?hours+'h '+minutes+'m':minutes+'m')+' · '+new Date(epoch*1000).toLocaleString();
 }
 const state=r=>typeof r.status==='string'?r.status:r.status?.state;
-export function relatives(c){return scopedAgents(terminals(),c);}
+export function relatives(c){
+ const rows=terminals();
+ return conversationAgents(rows,leadFor(rows,c));
+}
 export default class Info extends View {
  init(_p,cx){this.agentDetails={};this.key=null;this.data=null;this.services=null;this.git='';this.providers=null;this.codexData=null;this.accountBusy=false;this.accountMessage='';this.accountAddress=null;this.busy=false;this.error='';cx.timer.every(30000,cx=>this.refresh(cx));}
  refresh(cx,force=false){const c=scopedLocation(),tab=(shared(INFO)||{})[props()?.lane];if(!c||this.busy||(!force&&!tab))return;this.busy=true;const lead=leadFor(terminals(),c),key=c.key,requestKey=this.key;const current=()=>this.key===requestKey&&scopedLocation()?.key===key;
  cx.spawn(async cx=>{try{
   if(tab==='agents'){
-   const rows=relatives(c);const results=await Promise.allSettled(rows.map(async row=>{const r=await exec('repo-panel.py',['metadata',row.address.split('/').pop()],{cwd:row.labels?.['repo-tools.checkout']||row.cwd,on:c.on});return [row.address,r.code?{note:'Metadata unavailable'}:JSON.parse(r.stdout)];}));
+   const rows=scopedAgents(terminals(),c);const results=await Promise.allSettled(rows.map(async row=>{const r=await exec('repo-panel.py',['metadata',row.address.split('/').pop()],{cwd:row.labels?.['repo-tools.checkout']||row.cwd,on:c.on});return [row.address,r.code?{note:'Metadata unavailable'}:JSON.parse(r.stdout)];}));
    if(!current())return;this.agentDetails=Object.fromEntries(results.map((result,i)=>result.status==='fulfilled'?result.value:[rows[i].address,{note:'Metadata unavailable'}]));
   }
   if(['context','usage'].includes(tab)&&lead){const r=await exec('repo-panel.py',['metadata',lead.address.split('/').pop()],{cwd:c.cwd,on:c.on});if(!current())return;if(r.code)throw new Error(r.stderr||r.stdout);this.data=JSON.parse(r.stdout);}
@@ -48,7 +51,7 @@ export default class Info extends View {
  const card=(title,body)=>v_flex().gap(5).p(10).rounded(9).bg(t.background).border_1().border_color(t.border).child(div().text_size(11).font_semibold().child(title)).child(body);
  let content=v_flex().id('info-scroll').flex_1().min_h(0).overflow_y_scrollbar().p(9).gap(9);
  if(tab==='agents'){
-  const rows=relatives(c);content=content.child(h_flex().gap(5).flex_wrap().child(badge(rows.filter(r=>state(r)==='working').length+' WORKING',colors.blue)).child(badge(rows.filter(r=>state(r)==='blocked').length+' NEED INPUT',colors.amber))).child(caption('Lead conversation and scoped helpers'));
+  const rows=scopedAgents(terminals(),c);content=content.child(h_flex().gap(5).flex_wrap().child(badge(rows.filter(r=>state(r)==='working').length+' WORKING',colors.blue)).child(badge(rows.filter(r=>state(r)==='blocked').length+' NEED INPUT',colors.amber))).child(caption('Lead conversation and scoped helpers'));
   for(const {row:r,depth} of agentTree(rows,lead?.address)){
    const status=state(r)||'unknown',role=r.labels?.['repo-tools.role']||(depth?'helper':'agent'),d=this.agentDetails[r.address],ink={error:colors.red,attention:colors.amber,working:colors.blue,done:colors.green,idle:t.muted}[statusKind(r)];
    content=content.child(v_flex().id('info-agent-'+r.address).ml(Math.min(depth,3)*10).gap(4).p(8).rounded(8).bg(t.background).border_1().border_color(depth?t.accent+'40':t.border)

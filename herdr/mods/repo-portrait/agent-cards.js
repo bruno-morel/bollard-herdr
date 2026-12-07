@@ -4,6 +4,15 @@ export function parentAddress(row){const p=row.parent;if(!p)return null;return p
 export function scopedAgents(all,c){
  if(!c)return [];
  const live=all.filter(r=>r.state==='live'&&machine(r.address)===c.on),selected=new Set(live.filter(r=>r.labels?.['repo-tools.stream']===c.stream&&((r.labels?.['repo-tools.checkout']||r.cwd)===c.cwd||r.labels?.['repo-tools.parent-checkout']===c.cwd)).map(r=>r.address));
+ return withDescendants(live, selected);
+}
+export function conversationAgents(all, lead) {
+ if (!lead || lead.state !== 'live') return [];
+ const host = machine(lead.address);
+ const live = all.filter(row => row.state === 'live' && machine(row.address) === host);
+ return withDescendants(live, new Set([lead.address]));
+}
+function withDescendants(live, selected) {
  let changed=true;while(changed){changed=false;for(const r of live)if(!selected.has(r.address)&&selected.has(parentAddress(r))){selected.add(r.address);changed=true;}}
  return live.filter(r=>selected.has(r.address));
 }

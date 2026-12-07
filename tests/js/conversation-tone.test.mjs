@@ -53,3 +53,19 @@ test('the Conversation button renders distinct fills and pulses only for attenti
   assert.equal(ready.child.styles.loop, undefined);
   assert.equal(attention.child.styles.loop, 'opacity');
 });
+
+test('Studio and Work in the same checkout only signal their own live questions', async () => {
+  const {conversationAgents} = await loadModule('../../herdr/mods/repo-portrait/agent-cards.js');
+  const agent = (id, role, status, parent) => ({
+    address: 'host/' + id, parent, cwd: '/checkout', state: 'live', status,
+    labels: {'repo-tools.stream': 'demo', 'repo-tools.role': role},
+  });
+  const studio = agent('s', 'studio', 'done'), work = agent('w', 'work', 'working');
+  const child = agent('c', 'helper', 'working', 'w'), request = agent('q', 'helper', 'blocked', 'host/c');
+  const rows = [request, child, studio, work, {...request, address:'other/q', parent:'host/w'}];
+  const tone = lead => interactionTone(conversationAgents(rows, lead), lead, {});
+  assert.equal(tone(studio), 'ready');
+  assert.equal(tone(work), 'attention');
+  request.status = 'done';
+  assert.equal(tone(work), null);
+});
