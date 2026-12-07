@@ -785,7 +785,7 @@ export default class Portrait extends View {
     if (this.kind === 'interaction') {
       const rows = relatives(c),
         flow = (shared('repo.flow-status') || {})[JSON.stringify([c?.on, c?.cwd])],
-        tone = interactionTone(rows, lead, shared(COMPLETE)) || (flow?.state === 'needs-you' ? 'attention' : null);
+        tone = interactionTone(rows, lead, shared(COMPLETE), flow);
       return v_flex().p(8).gap(4).bg(t.surface).text_color(t.foreground)
         .child(control('interaction-conversation', 'Conversation', (_e, cx) => {
           closeOverlay(p.overlay);
@@ -903,7 +903,7 @@ export default class Portrait extends View {
       icon: 'plus',
       dropdown: true
     }));
-    const tone = interactionTone(relatives(c), lead, shared(COMPLETE)) || (status?.state === 'needs-you' ? 'attention' : null),
+    const tone = interactionTone(relatives(c), lead, shared(COMPLETE), status),
       failed = panels => panelFailed(lane, c, panels);
     const health = laneStatus(c, lead);
     const compact = (this.width || 1500) < 1250;

@@ -87,8 +87,9 @@ Git**, and **Tests / Review**. A group's title follows the selected tool. **Acti
 is a menu of operations, rather than a viewer. **Conversation** returns attention
 to the chat and closes the optional tool view.
 
-Yellow can indicate attention needed or completed agent work; red indicates a
-reported failure. Read the panel details: a color alone is not a test verdict.
+A steady green **Conversation** button means the agent is ready for your next
+message. Amber with a pulsing dot means an agent or workflow needs your input.
+Red indicates a reported failure.
 
 ## Conversation and Questions
 
