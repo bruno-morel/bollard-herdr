@@ -14,6 +14,7 @@ import time
 from typing import NamedTuple
 
 from repo_state import write_json
+import repo_terminal_display as colors
 
 BIN = Path(__file__).resolve().parent
 STATE = Path(os.environ.get('XDG_STATE_HOME', Path.home()/'.local/state'))/'repo-tools'
@@ -291,6 +292,10 @@ def restore_shell(pid):
         args = ([str(BIN/'work'), '_herdr-pane'] if entry['role'] == 'work' else
                 [sys.executable, str(BIN/'repo_herdr.py'), '_pane', 'studio'])
         args += [entry['stream'], '--agent', entry['provider'], '--mode', 'resume', '--resume-id', entry['chat']]
+        display = colors.saved_display(STATE/'agents'/entry['repo']/entry['stream'])
+        if display:
+            colors.apply_to_kept_terminal(display)
+            os.environ[colors.ENV] = json.dumps(display)
         os.environ['BOLLARD_REBOOT_RESUME'] = '1'
         os.execvp(args[0], args)
 

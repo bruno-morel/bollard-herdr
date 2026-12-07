@@ -1,3 +1,4 @@
+import {rememberStreamDisplay} from './terminal-display.js';
 import {addLane,laneIds} from './stream-tree.js';
 import { shared,setShared,terminals,exec,hc,run,notify,appHome,layout } from 'herdr';
 const PENDING='repo.open-requests';
@@ -35,7 +36,8 @@ export async function openExisting(cwd,stream,role,on,lane,newWindow=false,optio
   if(same)matches.push(row);
  }
  if(matches.length>1)throw new Error('Multiple live '+role+' conversations match this checkout. Select the intended conversation.');
- if(!matches.length)return false;if(newWindow)await showInWindow(matches[0],on,lane,options);else showConversation(matches[0],on,lane,options);return true;
+ if(!matches.length)return false;await rememberStreamDisplay(stream,root,on);
+ if(newWindow)await showInWindow(matches[0],on,lane,options);else showConversation(matches[0],on,lane,options);return true;
 }
 export function watchOpen(request){setShared(PENDING,{...(shared(PENDING)||{}),[qualify(request.on,request.terminal)]:{...request,time:Date.now()}});}
 export async function followOpens(){

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Studio/Work terminals in herdr-core; all runtime data stays outside Git."""
 import argparse
-from repo_terminal_display import launch as launch_terminal
+import repo_terminal_display as colors
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -179,6 +179,8 @@ def open_stream(args):
         live = [r for r in matches if r['state'] == 'live']
         if len(live) > 1:
             fail('multiple live terminals match this role/stream; inspect hc ls before continuing')
+        viewer = colors.display_from_env()
+        display = viewer or colors.saved_display(pref.parent)
         record = read_record(pref)
         name = args.agent or api.selected(pref)
         profile_id = getattr(args, 'profile', None) or profiles.selected(target or root, pref, role)[0]
@@ -259,7 +261,7 @@ def open_stream(args):
             command = ['hc', 'run', '--bg', '--keep', '--no-parent', '--name', terminal_name, '--cwd', str(target)]
             for k, v in labels.items():
                 command += ['--label', k+'='+v]
-            result = launch_terminal(command+['--']+pane, cwd=target)
+            result = colors.launch(command+['--']+pane, cwd=target, display=display)
             if result.returncode:
                 fail('Herdr launch did not confirm success; inspect hc ls --all before retrying. Stream preserved.')
             row = hc_json('get', terminal_name)
@@ -267,7 +269,9 @@ def open_stream(args):
                 fail('terminal ended during startup; inspect hc read '+row['address'])
             address = row['address']
             write_record(pref, dict(record, address=address, agent=name, profile=profile_id, started=True))
+        colors.remember_display(pref.parent, viewer)
     if in_place:
+        colors.apply_to_kept_terminal(display)
         return run_once(*in_place)
     show_terminal(address, role, stream, args.attach)
     return 0
@@ -378,6 +382,16 @@ def guard_remove(path):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) == 2 and argv[0] == '_remember-display':
+        api = agent_api()
+        root = api.root_at()
+        stream = api.slug(argv[1])
+        if api.current(root) != stream:
+            fail('The selected checkout belongs to another stream.')
+        directory = api.preferences(root, stream, 'studio').parent
+        directory.mkdir(parents=True, exist_ok=True)
+        colors.remember_display(directory, colors.display_from_env())
+        return 0
     if argv and argv[0] == '_pane':
         return pane_main(argv[1:])
     if argv and argv[0] == '_guard-remove':

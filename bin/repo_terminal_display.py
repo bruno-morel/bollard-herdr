@@ -3,6 +3,9 @@ import json
 import os
 import re
 import subprocess as sp
+import sys
+
+from repo_state import write_json
 
 ENV = 'BOLLARD_TERMINAL_DISPLAY'
 
@@ -12,17 +15,41 @@ def display_from_env():
     if not raw:
         return None
     value = json.loads(raw)
-    if not isinstance(value, dict) or set(value) != {'fg', 'bg'} or not all(
-        isinstance(v, str) and re.fullmatch(r'#[0-9a-fA-F]{6}', v)
-        for v in value.values()
-    ):
+    if not valid_display(value):
         raise ValueError('Invalid viewer terminal colors; reopen from the current window.')
     return value
 
 
-def launch(argv, **kwargs):
-    """Keep CLI behavior without a viewer palette. Never retry uncertain launches."""
-    display = display_from_env()
+def valid_display(value):
+    return (isinstance(value, dict) and set(value) == {'fg', 'bg'} and
+            all(isinstance(v, str) and re.fullmatch(r'#[0-9a-fA-F]{6}', v)
+                for v in value.values()))
+
+
+def saved_display(stream_dir):
+    try:
+        value = json.loads((stream_dir/'terminal-display.json').read_text())
+    except (OSError, ValueError):
+        return None  # Older streams and damaged preferences can still resume.
+    return value if valid_display(value) else None
+
+
+def remember_display(stream_dir, display):
+    if display and saved_display(stream_dir) != display:
+        write_json(stream_dir/'terminal-display.json', display)
+
+
+def apply_to_kept_terminal(display):
+    # Recovery reuses a PTY. Herdr answers the agent's OSC queries from these
+    # terminal defaults even when no viewer has attached since boot.
+    if display and sys.stdout.isatty():
+        sys.stdout.write(f"\033]10;{display['fg']}\007\033]11;{display['bg']}\007")
+        sys.stdout.flush()
+
+
+def launch(argv, *, display=None, **kwargs):
+    """Use the current viewer or the stream's remembered initial colors."""
+    display = display_from_env() or display
     if not display:
         return sp.run(argv, **kwargs)
     args = [str(x) for x in argv]

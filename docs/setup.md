@@ -235,7 +235,12 @@ window’s foreground/background colors to Herdr before the program starts.
 This prevents an agent from detecting Herdr’s headless default palette before
 its light-theme window attaches. The palette travels with the setup worker and
 agent launcher; existing conversations are never restarted to change colors.
-Terminal-only launches retain `hc`’s normal terminal detection.
+Opening a stream in a desktop window remembers that window’s foreground and
+background in the host’s private per-repository, per-stream preferences. Work
+and Studio share the preference. The next SSH launch uses the saved colours,
+and reboot recovery applies them to the kept terminal before resuming its
+original chat. Selecting the stream from another desktop palette updates the
+preference. Streams without a saved palette use normal terminal detection.
 
 An already-running agent may retain the colors it detected at startup. Finish
 its current task and resume that saved conversation from the desktop picker to

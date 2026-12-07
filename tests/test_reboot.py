@@ -154,3 +154,20 @@ class BootRecovery(unittest.TestCase):
             argv = launch.call_args.args[1]
             self.assertEqual(argv,[str(R.BIN/'work'), '_herdr-pane', 'demo', '--agent', 'codex',
                                    '--mode', 'resume', '--resume-id', self.chat])
+
+    def test_reboot_sets_colors_in_original_terminal_before_exec(self):
+        folder = self.state/'agents'/('a'*16)/'demo'
+        folder.mkdir(parents=True)
+        colors = {'fg':'#123456', 'bg':'#abcdef'}
+        R.colors.remember_display(folder, colors)
+        self.reboot()
+        with patch.dict(os.environ, HC_TERMINAL_ID='t1'), patch.object(R.colors.sys, 'stdout') as tty:
+            tty.isatty.return_value = True
+            def verify(program, args):
+                tty.write.assert_called_once_with('\x1b]10;#123456\x07\x1b]11;#abcdef\x07')
+                tty.flush.assert_called_once()
+                self.assertEqual(json.loads(os.environ[R.colors.ENV]), colors)
+                self.assertEqual(args[-1], self.chat)
+            with patch.object(os, 'execvp', side_effect=verify) as launch:
+                R.restore_shell(20)
+                launch.assert_called_once()
