@@ -811,8 +811,16 @@ def main():
             try:
                 token = job.get("token", "")
                 saved_proof = R.read(flow / ("checkpoint-" + token + ".json"), {}) if re.fullmatch(r"[a-zA-Z0-9-]+", token) else {}
-                report["activity"] = O.stream_activity(report, saved_proof, R.read(tests, {}),
-                                                     R.read(flow / "state.json", {}), time.time())
+                checks = R.read(tests, {})
+                workflow = R.read(flow / "state.json", {})
+                now = time.time()
+                report["activity"] = O.stream_activity(report, saved_proof, checks, workflow, now)
+                if workflow:
+                    report["activity_by_role"] = {
+                        role: report["activity"] if role == workflow.get("role") else
+                        O.stream_activity(report, saved_proof, checks, {}, now)
+                        for role in ("studio", "work")
+                    }
             except (OSError, ValueError) as exc:
                 report["activity"] = {"error": "Could not read saved stream activity: " + str(exc)}
         print(json.dumps(report))

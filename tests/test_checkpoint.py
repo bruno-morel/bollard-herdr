@@ -258,6 +258,10 @@ class Checkpoint(unittest.TestCase):
         summary = query("--activity")["activity"]
         self.assertEqual(summary["current"], "Running browser")
         self.assertIn("Check unit passed", summary["last"])
+        N.R.write(self.flow / "state.json", dict(role="work", state="needs-you", message="Prepare handoff"))
+        scoped = query("--activity")["activity_by_role"]
+        self.assertEqual(scoped["work"]["action"], "Prepare handoff")
+        self.assertEqual(scoped["studio"], summary)
 
     def test_remote_proof(self):
         self.assertEqual(

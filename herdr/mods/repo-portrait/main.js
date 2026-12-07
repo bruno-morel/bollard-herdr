@@ -27,6 +27,7 @@ import {
   COMPLETE,
   agentState,
   interactionTone,
+  workflowForLane,
   panelFailed
 } from './signals.js';
 import {
@@ -85,7 +86,8 @@ import {
 
 function laneStatus(context, lead) {
   const key = JSON.stringify([context?.on, context?.cwd]);
-  return streamStatus(lead, relatives(context), (shared('repo.checkpoint-status') || {})[key]?.activity,
+  const report = (shared('repo.checkpoint-status') || {})[key];
+  return streamStatus(lead, relatives(context), report?.activity_by_role?.[context?.role] || report?.activity,
     (shared('repo.operation-errors') || {})[key]);
 }
 
@@ -784,7 +786,7 @@ export default class Portrait extends View {
     }
     if (this.kind === 'interaction') {
       const rows = relatives(c),
-        flow = (shared('repo.flow-status') || {})[JSON.stringify([c?.on, c?.cwd])],
+        flow = workflowForLane((shared('repo.flow-status') || {})[JSON.stringify([c?.on, c?.cwd])], c),
         tone = interactionTone(rows, lead, shared(COMPLETE), flow);
       return v_flex().p(8).gap(4).bg(t.surface).text_color(t.foreground)
         .child(control('interaction-conversation', 'Conversation', (_e, cx) => {
@@ -895,7 +897,7 @@ export default class Portrait extends View {
       if (!ack) view(lane, /\.(md|markdown|mdown|mkd|txt)$/i.test(r.path) ? 'read' : 'files');
     }
     const key = c ? JSON.stringify([c.on, c.cwd]) : null,
-      status = key ? (shared('repo.flow-status') || {})[key] : null;
+      status = workflowForLane((shared('repo.flow-status') || {})[key], c);
     const picked = (shared(VIEWS) || {})[lane],
       browser = ['read', 'files', 'changes'].includes(picked) ? picked : (shared('repo.portrait.browser') || {})[lane] || 'read';
     const state = agentState(lead) || 'not open';

@@ -1,3 +1,4 @@
+import {workflowForLane} from './signals.js';
 import {activity} from './activity.js';
 import {publishedPorts} from './docker-ports.js';
 import {scopedAgents,agentTree,statusKind,memoryReading} from './agent-cards.js';
@@ -62,7 +63,7 @@ export default class Info extends View {
     .child(caption(activity(r).timing).tooltip(activity(r).detail)));
   }
   if(!rows.length)content=content.child(caption('No managed agents in this stream.'));
-  const flow=(shared('repo.flow-status')||{})[c?.key];if(flow)content=content.child(card('Workflow · '+flow.state,caption(flow.message)));
+  const flow=(shared('repo.flow-status')||{})[c?.key];if(flow)content=content.child(card((flow.role ? flow.role+' workflow' : 'Workflow')+' · '+flow.state,caption(flow.message)));
  }
  if(tab==='context'){
   const d=this.data,x=d?.context,used=number(x?.input),limit=number(x?.window),pct=used!==null&&limit>0?100*used/limit:null;
@@ -169,7 +170,7 @@ export class Questions extends View {
     .child(button('question-'+r.address,selected===r.address?'Selected':'Answer here',()=>run('repo-portrait.question-open:'+encodeURIComponent(JSON.stringify({lane,terminal:r.address}))),{icon:'question',selected:selected===r.address}));
   }));
   el=el.child(list).when(!rows.length,e=>e.child(caption(selected?'That agent is no longer live. Its saved conversation is preserved.':'No pending agent questions.')));
-  const flow=(shared('repo.flow-status')||{})[c?.key];
-  return el.when(!embedded&&flow?.state==='needs-you',e=>e.child(caption(flow.message)));
+  const flow=workflowForLane((shared('repo.flow-status')||{})[c?.key], c);
+  return el.when(flow?.state==='needs-you',e=>e.child(caption('Workflow · '+(flow.message || 'Open workflow details.'))));
  }
 }

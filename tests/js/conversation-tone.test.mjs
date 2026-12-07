@@ -6,7 +6,7 @@ async function loadModule(path, imports = '') {
   const source = readFileSync(new URL(path, import.meta.url), 'utf8').replace(/^import .*;$/gm, '');
   return import('data:text/javascript;base64,' + Buffer.from(imports + source).toString('base64'));
 }
-const {interactionTone} = await loadModule('../../desktop/shared/signals.js');
+const {interactionTone, workflowForLane} = await loadModule('../../desktop/shared/signals.js');
 const row = status => ({address:'lead', status:{state:status}});
 
 test('Conversation distinguishes readiness, requests, work and failure', () => {
@@ -20,6 +20,16 @@ test('Conversation distinguishes readiness, requests, work and failure', () => {
   assert.equal(interactionTone([row('failed')], row('failed'), completed, {state:'needs-you'}), 'error');
   assert.equal(interactionTone([row('working')], row('working'), completed), null);
   assert.equal(interactionTone([], undefined, completed), null);
+});
+
+test('an earlier Work launch cannot mark an idle Studio conversation as waiting', () => {
+  const lead = row('idle');
+  const flow = {role:'work', state:'needs-you', action:'open'};
+  const studioFlow = workflowForLane(flow, {role:'studio'});
+  assert.equal(studioFlow, null);
+  assert.equal(interactionTone([lead], lead, {}, studioFlow), 'ready');
+  assert.equal(interactionTone([lead, {status:'blocked'}], lead, {}, studioFlow), 'attention');
+  assert.equal(interactionTone([lead], lead, {}, workflowForLane(flow, {role:'work'})), 'attention');
 });
 
 test('the Conversation button renders distinct fills and pulses only for attention', async () => {

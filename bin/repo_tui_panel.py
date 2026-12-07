@@ -1024,7 +1024,9 @@ class Panel:
         rows = self.cache.get("waiting", []) if "waiting" not in self.errors else []
         lead_error = self.errors.get("lead", "")
         lead = None if lead_error else self.cache.get("lead", self.row)
-        return stream_status(lead, rows, self.cache.get("checkpoint", {}).get("activity", {}), time.time(),
+        report = self.cache.get("checkpoint", {})
+        saved = report.get("activity_by_role", {}).get(W.label(self.row, "role"), report.get("activity", {}))
+        return stream_status(lead, rows, saved, time.time(),
                              lead_error or self.errors.get("checkpoint") or self.errors.get("waiting"))
 
     def show_status(self):
