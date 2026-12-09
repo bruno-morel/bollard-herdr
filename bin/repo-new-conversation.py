@@ -82,7 +82,7 @@ def config(root, name):
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
-def push_destination(root, stream):
+def push_destination(root, stream, *, close=False):
     branch = "codex/" + stream
     remote = config(root, "branch." + branch + ".remote") or "origin"
     ref = config(root, "branch." + branch + ".merge") or "refs/heads/" + branch
@@ -94,6 +94,11 @@ def push_destination(root, stream):
         raise RuntimeError(
             "Configure a remote for this stream before saving and restarting"
         )
+    if ref != "refs/heads/" + branch and close:
+        # Some older worktrees track the base branch for pulling. For an already
+        # saved checkout the controller explicitly addresses its own feature ref.
+        clean_head(root, stream)
+        ref = "refs/heads/" + branch
     if ref != "refs/heads/" + branch:
         raise RuntimeError(
             "Checkpoint push must target this stream branch, never main or another branch"
@@ -117,7 +122,7 @@ def clean_head(root, stream):
 def verify_saved(root, stream, job):
     head = clean_head(root, stream)
     if job.get("merged_backup") == head:
-        dest = push_destination(root, stream)
+        dest = push_destination(root, stream, close=job.get("close_stream") and not job.get("agent_checkpoint"))
         if dest != job["destination"] or not shutdown.merged_base(root, head, dest["remote"], stream):
             raise RuntimeError("The saved commit can no longer be verified on the remote default branch.")
         url = R.git(root, "remote", "get-url", "--push", dest["remote"])
@@ -150,7 +155,7 @@ def verify_saved(root, stream, job):
 
 
 def verify_remote(root, stream, job, head):
-    destination = push_destination(root, stream)
+    destination = push_destination(root, stream, close=job.get("close_stream") and not job.get("agent_checkpoint"))
     if destination != job["destination"]:
         raise RuntimeError("Push destination changed; restart refused")
     # Query the push destination directly; a stale tracking ref is not proof of backup.
@@ -387,7 +392,7 @@ def receipt(a, ctx, flow):
 def retry_stage(root, stream, job):
     if R.git(root, "symbolic-ref", "--quiet", "--short", "HEAD") != "codex/" + stream:
         raise RuntimeError("Branch changed; retry refused")
-    if push_destination(root, stream) != job["destination"]:
+    if push_destination(root, stream, close=job.get("close_stream") and not job.get("agent_checkpoint")) != job["destination"]:
         raise RuntimeError("Push destination changed; inspect it before retrying")
     path = R.safe(root, "docs/handoffs/" + stream + "/context.md")
     if not path.is_file() or job["token"] not in path.read_text():
@@ -586,13 +591,14 @@ def prepare_close(ctx, flow, job):
         if agent_running(row):
             validate(row, root, stream, key)
             if R.git(root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
+                push_destination(root, stream)  # The agent needs its usual safe upstream before saving changes.
                 shutdown.exit_terminals(root, stream, key, job["target"], tickets, hc)
                 job["agent_checkpoint"] = True
                 return False
         else:
             require_close_menu(row, root, stream, key)
     head = clean_head(root, stream)
-    dest = push_destination(root, stream)
+    dest = push_destination(root, stream, close=True)
     if dest != job["destination"]:
         raise RuntimeError("Push destination changed. Inspect the stream before retrying.")
     state(flow, job, "verifying", "Saving the committed stream branch to its remote…")
@@ -789,7 +795,7 @@ def main():
     if (a.close_preview or a.close_stream) and not root.samefile(Path.cwd()):
         p.error("Open shutdown from the selected checkout")
     if a.close_preview:
-        dest = push_destination(root, stream)
+        dest = push_destination(root, stream, close=True)
         head = R.git(root, "rev-parse", "HEAD")
         if R.git(root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
             plan = dict(head=head, base=None, volumes=[], docker=shutdown.compose_env(root, stream, key) is not None)
@@ -872,7 +878,7 @@ def main():
                     a.handoff_profile,
                     H.local_terminals(root),
                 )
-            destination = push_destination(root, stream)
+            destination = push_destination(root, stream, close=a.close_stream)
             if not a.confirm:
                 print(
                     json.dumps(

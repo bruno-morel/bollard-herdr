@@ -287,6 +287,7 @@ class Checkpoint(unittest.TestCase):
             head = N.R.git(tree, "rev-parse", "HEAD")
             N.R.git(tree, "push", "origin", "HEAD:main", "HEAD:refs/heads/codex/"+stream)
             if stream == "stale":
+                self.run_git("config","branch.codex/"+stream+".merge","refs/heads/main")
                 self.run_git("push",str(self.remote),":refs/heads/codex/"+stream)
                 self.assertEqual(N.shutdown.cached_stream_ref(tree,"origin",str(self.remote),stream,head),
                                  "refs/remotes/origin/codex/"+stream)
@@ -299,7 +300,7 @@ class Checkpoint(unittest.TestCase):
             job = dict(token="a"*16, close_stream=True, target=None, keep_scratch=keep, keep_docker=keep,
                        remove_checkout=not keep, remove_branch=not keep, remove_remote=stream == "remove",
                        prune_tracking=stream == "stale",
-                       cleanup_head=head, destination=N.push_destination(tree,stream))
+                       cleanup_head=head, destination=N.push_destination(tree,stream,close=True))
             with patch.object(N.shutdown, "compose_env", return_value=None), patch.object(N,"hc",return_value={"terminals":[]}), patch.object(N.shutdown.repo_sessions,"listing",return_value={}):
                 self.assertTrue(N.prepare_close((tree,stream,review,tree/"docs", key),flow,job))
             self.assertEqual(tree.exists(),keep)
@@ -462,6 +463,23 @@ class Checkpoint(unittest.TestCase):
         self.assertRaisesRegex(
             RuntimeError, "never main", N.push_destination, self.root, "sample"
         )
+
+    def test_close_clean_base_tracking_branch_pushes_only_named_stream(self):
+        self.run_git("branch","main")
+        self.run_git("push","origin","main")
+        self.run_git("config","branch.codex/sample.merge","refs/heads/main")
+        base = self.run_git("rev-parse","main")
+        self.run_git("commit","--allow-empty","-qm","stream tip")
+        dest = N.push_destination(self.root,"sample",close=True)
+        self.assertEqual(dest["ref"],"refs/heads/codex/sample")
+        with patch.object(N.shutdown,"compose_env",return_value=None), patch.object(N,"hc",return_value={"terminals":[]}), patch.object(N.shutdown.repo_sessions,"listing",return_value={}):
+            N.prepare_close(self.ctx,self.flow,dict(self.job,target=None,close_stream=True,destination=dest))
+        self.assertEqual(self.run_git("ls-remote","origin","refs/heads/codex/sample").split()[0],self.run_git("rev-parse","HEAD"))
+        self.assertEqual(self.run_git("ls-remote","origin","refs/heads/main").split()[0],base)
+        self.assertEqual(self.run_git("config","branch.codex/sample.merge"),"refs/heads/main")
+        (self.root/"code.txt").write_text("unsaved change")
+        with self.assertRaisesRegex(RuntimeError,"Uncommitted"):
+            N.push_destination(self.root,"sample",close=True)
 
     def test_ignore_scratch_does_not_count_as_backup(self):
         (self.root / ".gitignore").write_text("/scratch/\n")
