@@ -36,11 +36,73 @@ def menu_ready(text):
     return "Choice:" in text and ("n: new chat" in text or "n / new: START NEW" in text)
 
 
+def _login_shell(row):
+    return (row.get("argv") == ["/bin/zsh", "-l"] and not row.get("parent")
+            and row.get("state") == "live" and type(row.get("pid")) is int and row["pid"] > 1)
+
+
+def _process_tree():
+    raw = sp.check_output(["ps", "-axww", "-o", "pid=,ppid=,pgid=,tpgid=,tty=,command="],
+                          text=True, timeout=5)
+    result = {}
+    for line in raw.splitlines():
+        fields = line.split(None, 5)
+        if len(fields) == 6:
+            pid, parent, group, foreground = map(int, fields[:4])
+            result[pid] = (parent, group, foreground, *fields[4:])
+    return result
+
+
+def _recovery_owner(row, root, role, stream, *, menu=False):
+    """A kept login shell is only a launcher if its *direct child* owns this pane."""
+    if not (_login_shell(row) and row.get("keep") and same_path(row.get("cwd") or "/", root)):
+        return False
+    tree = _process_tree()
+    pid = row["pid"]
+    shell = tree.get(pid)
+    children = [(p, v) for p, v in tree.items() if v[0] == pid]
+    if not shell or shell[3] in ("?", "??") or shell[4] != "/bin/zsh -l" or len(children) != 1:
+        return False
+    child, proc = children[0]
+    # Only accept the installed interpreter/script invocation from restore_shell.
+    # Never search arbitrary argv for a matching substring.
+    interpreter, sep, args = proc[4].partition(" ")
+    prefix = f"{BIN}/repo_herdr.py _pane {role} {stream} "
+    if (not sep or Path(interpreter).name not in ("Python", "python3", "python")
+            or not args.startswith(prefix) or proc[3] != shell[3]):
+        return False
+    tail = args[len(prefix):].split()
+    flags = dict(zip(tail[::2], tail[1::2]))
+    provider = (row.get("labels") or {}).get("repo-tools.agent")
+    if (len(tail) != 6 or set(flags) != {"--agent", "--mode", "--resume-id"}
+            or provider not in ("codex", "claude", "cursor") or flags["--agent"] != provider
+            or flags["--mode"] != "resume"
+            or not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", flags["--resume-id"])):
+        return False
+    fg = (row.get("foreground") or {}).get("pid")
+    if fg not in tree or tree[fg][1] != shell[2] or tree[fg][3] != shell[3]:
+        return False
+    if menu:
+        # Core may report the group leader's interpreter at the menu.
+        return fg == child and not any(v[0] == child for v in tree.values())
+    seen = set()
+    while fg in tree and fg not in seen:
+        if fg == child:
+            return True
+        seen.add(fg)
+        fg = tree[fg][0]
+    return False
+
+
+def managed_lead(row, root, role, stream, *, menu=False):
+    return managed(row.get("argv", []), role, stream) or _recovery_owner(row, root, role, stream, menu=menu)
+
+
 def at_close_menu(row, root, stream, key):
     labels = row.get("labels") or {}
     role = labels.get("repo-tools.role")
     if (row.get("state") != "live" or role not in ("studio", "work")
-            or not managed(row.get("argv", []), role, stream)
+            or not managed_lead(row, root, role, stream, menu=True)
             or (labels.get("repo-tools.repo"), labels.get("repo-tools.stream")) != (key, stream)
             or not same_path(labels.get("repo-tools.checkout") or "/", root)
             or agent_running(row)):
@@ -60,12 +122,31 @@ def parked_menu(row, root, stream, key, target):
 
 
 def exit_menu(target, hc):
+    row = hc("get", target)
+    recovered = _login_shell(row)
+    if recovered:
+        labels = row.get("labels") or {}
+        if not at_close_menu(row, labels.get("repo-tools.checkout") or "/", labels.get("repo-tools.stream"), labels.get("repo-tools.repo")):
+            raise RuntimeError("Recovered launcher changed before exit. Check again.")
     hc("keep", target, "--off")
     hc("keys", target, "ctrl+d")
+    shell_exit_sent = False
     for _ in range(20):
-        if hc("get", target).get("state") == "finished":
+        current = hc("get", target)
+        if current.get("state") == "finished":
             hc("rm", target)
             break
+        if recovered and not shell_exit_sent and _login_shell(current) and (
+                current.get("created_ms"), current["pid"], current.get("labels")
+        ) == (row.get("created_ms"), row["pid"], row.get("labels")):
+            tree = _process_tree()
+            shell = tree.get(row["pid"])
+            if (shell and shell[4] == "/bin/zsh -l" and shell[1] == shell[2] == row["pid"]
+                    and not any(v[0] == row["pid"] for v in tree.values())
+                    and (current.get("foreground") or {}).get("pid") == row["pid"]):
+                # The recovered supervisor returned to the original empty login shell.
+                hc("keys", target, "ctrl+d")
+                shell_exit_sent = True
         time.sleep(0.25)
     else:
         raise RuntimeError("The terminal did not confirm exit. Inspect it before retrying cleanup.")

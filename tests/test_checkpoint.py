@@ -74,6 +74,50 @@ class Checkpoint(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     N.main()
 
+    def test_recovered_supervisor_is_bound_to_stream_foreground_and_shell(self):
+        S = N.shutdown
+        labels = {"repo-tools.repo":"key", "repo-tools.role":"work", "repo-tools.stream":"sample",
+                  "repo-tools.agent":"codex", "repo-tools.checkout":str(self.root)}
+        row = dict(address="t1", pid=10, turn=1, created_ms=12, keep=True, state="live", cwd=str(self.root),
+                   foreground={"pid":30}, argv=["/bin/zsh","-l"], labels=labels)
+        cmd = f"/usr/bin/python3 {S.BIN}/repo_herdr.py _pane work sample --mode resume --resume-id 12345678-1234-1234-1234-123456789abc --agent codex"
+        def tree(fg=30):
+            return {10:(1,10,fg,"ttys1","/bin/zsh -l"), 20:(10,20,fg,"ttys1",cmd),
+                    30:(20,30,fg,"ttys1","codex")}
+        good = tree()
+        with patch.object(S,"_process_tree",return_value=good):
+            self.assertTrue(S.managed_lead(row,self.root,"work","sample"))
+            self.assertFalse(S.managed_lead(row,self.root,"work","other"))
+            self.assertFalse(S.managed_lead(row,self.root,"studio","sample"))
+            self.assertFalse(S.managed_lead(dict(row,keep=False),self.root,"work","sample"))
+        for danger in [good | {20:(10,20,30,"ttys1","/bin/echo "+cmd)},
+                       good | {30:(1,30,30,"ttys1","codex")},
+                       good | {40:(10,40,30,"ttys1","editor")}]:
+            with patch.object(S,"_process_tree",return_value=danger):
+                self.assertFalse(S.managed_lead(row,self.root,"work","sample"))
+
+        row["foreground"] = {"pid":20}
+        menu = tree(20)
+        del menu[30]
+        calls = []
+        def backend(command, *args):
+            calls.append((command,*args))
+            if command == "get": return dict(row)
+            if command == "keep": row["keep"] = False
+            if command == "keys":
+                if 20 in menu:
+                    del menu[20]
+                    menu[10] = (1,10,10,"ttys1","/bin/zsh -l")
+                    row["foreground"] = {"pid":10}
+                else: row["state"] = "finished"
+        with patch.object(S,"_process_tree",return_value=menu), patch.object(S,"agent_running",return_value=False), patch.object(
+            S,"run",return_value="n / new: START NEW conversation\nChoice:"
+        ), patch.object(S.time,"sleep"):
+            self.assertTrue(S.at_close_menu(row,self.root,"sample","key"))
+            S.exit_menu("t1",backend)
+            self.assertEqual(calls.count(("keys","t1","ctrl+d")),2)
+            self.assertIn(("rm","t1"),calls)
+
     def test_worker_identifies_itself_when_list_omits_labels(self):
         row = {"address": "t9", "cwd": str(self.root)}
         with patch.dict(os.environ, HC_TERMINAL_ID="t9"):

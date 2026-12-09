@@ -48,10 +48,9 @@ def validate(row, root, stream, key):
             "Finish/stop the current agent task first. A new conversation can only replace an idle managed agent."
         )
     # Only the managed supervisor provides the verified New chat menu.
-    command = row.get("argv", [])
-    if not managed(command, labels["repo-tools.role"], stream):
+    if not shutdown.managed_lead(row, root, labels["repo-tools.role"], stream):
         raise RuntimeError(
-            "Use this terminal’s own New chat menu; it is not a managed Herdr supervisor"
+            "Bollard could not verify the launcher for this terminal. Leave the conversation open and check again."
         )
     return labels
 
