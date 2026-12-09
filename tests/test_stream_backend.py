@@ -5,6 +5,23 @@ import repo_stream_backend as B
 
 
 class StreamBackend(unittest.TestCase):
+    def test_existing_excludes_empty_login_shell_even_if_selected_before_exit(self):
+        backend = B.Backend()
+        base = dict(state="live", pid=11, argv=["/bin/zsh", "-l"],
+                    labels={"repo-tools.role": "studio", "repo-tools.stream": "demo",
+                            "repo-tools.checkout": "/demo"})
+        shell = dict(base, address="host/t1", foreground={"name":"zsh","pid":11})
+        agent = dict(base, address="host/t2", foreground={"name":"codex","pid":12},status={"state":"idle"})
+        rows = {r["address"]:r for r in (shell,agent)}
+        def hc(cmd, *args):
+            return {"terminals": list(rows.values())} if cmd == "ls" else dict(rows[args[0]])
+        with patch.object(backend,"hc",side_effect=hc), patch.object(backend,"catalog",return_value={"repo":"demo"}) as cat:
+            self.assertEqual([r["address"] for r in backend.inventory()], ["host/t2"])
+            cat.assert_called_once()
+            with self.assertRaisesRegex(RuntimeError,"ended"):
+                backend.verify(shell)
+        self.assertFalse(B.login_shell_only(dict(shell,foreground=agent["foreground"])))
+
     def test_remote_arguments_are_never_interpolated_as_shell_text(self):
         backend = B.Backend()
         with patch.object(

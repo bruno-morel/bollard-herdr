@@ -78,3 +78,14 @@ test('picker details tolerate native helpers with missing labels and inherit dis
  assert.equal(conversationDetails({address:'t1'}).role.toUpperCase(),'AGENT');
  assert.equal(conversationDetails({labels:{'repo-tools.role':'studio'}}).role.toUpperCase(),'STUDIO');
 });
+
+test('existing picker drops a kept login shell while retaining idle and restored agents', async()=>{
+ const {running}=await import('../../herdr/mods/repo-stream-picker/model.js');
+ const base={state:'live',argv:['/bin/zsh','-l'],labels:{'repo-tools.role':'studio','repo-tools.stream':'demo'}};
+ const shell={...base,address:'box/t1',program:{shell:true}};
+ const restored={...base,address:'box/t2',agent:'codex',program:{agent:true}};
+ const idle={...restored,address:'box/t3',status:'idle'};
+ const oldCore={...base,address:'box/t4',agent:'zsh'};
+ const finished={...idle,address:'box/t5',state:'finished'};
+ assert.deepEqual(running([shell,restored,idle,oldCore,finished],shell.address).map(t=>t.address),['box/t2','box/t3']);
+});

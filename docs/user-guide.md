@@ -400,6 +400,8 @@ For installation, SSH and platform limits, see [Setup](setup.md).
 
 ### Closing a workstream
 
+**Existing conversation** shows live conversations, including idle agents. A login shell left open after a reboot is hidden once Herdr reports that only the shell is running. Its worktree can still be opened from the worktree picker until you retire it.
+
 In the window bar, click **− → Close down workstream**, pick the stream, and check the cleanup preview, and confirm. If there are pending changes, an idle lead agent updates the handoff, commits intentional changes, and pushes its own branch. If the agent needs approval, return to the conversation. With no running agent, shutdown can push an already clean checkout. Uncommitted work then requires reopening the lead or saving the changes yourself.
 
 **Save and clean up** selects cleanup by default. The preview lists finished child agents and eligible Docker volumes. Confirming exits the listed helpers and the lead, stops the stream’s Docker project and removes ignored scratch files. Working agents, pending approvals, other shells and running checks block shutdown. Use **Only close the view** to leave the stream running.

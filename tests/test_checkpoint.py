@@ -215,6 +215,7 @@ class Checkpoint(unittest.TestCase):
             self.assertEqual((tree/"scratch/file").exists(),keep)
             self.assertEqual(bool(self.run_git("branch","--list","codex/"+stream)),keep)
             self.assertEqual(bool(self.run_git("ls-remote","origin","refs/heads/codex/"+stream)), keep)
+            self.assertEqual(bool(self.run_git("branch","-r","--list","origin/codex/"+stream)),keep)
             self.assertEqual(self.run_git("ls-remote","origin","refs/heads/main").split()[0],head)
             self.assertEqual(N.R.read(flow/"new-chat.json")["state"], "closed")
             previous = Path.cwd()
@@ -251,11 +252,11 @@ class Checkpoint(unittest.TestCase):
             if args[1:3] == ("compose", "config"):
                 return json.dumps({"volumes": {"external": {"name":"project-external", "external":True}}})
             if args[1:3] == ("volume", "ls"):
-                return "project-db\nproject-cache\nproject-external\nforeign-db"
+                return "project-db\nproject_cache\nproject-external\nforeign-db"
             if args[1:3] == ("volume", "inspect"):
                 return json.dumps([{"Name":name, "Labels":{"com.docker.compose.project":owner,
                     "com.docker.compose.volume":logical}} for name, owner, logical in (
-                    ("project-db", "project", "db"), ("project-cache", "project", "cache"),
+                    ("project-db", "project", "db"), ("project_cache", "project", "cache"),
                     ("project-external", "project", "external"), ("foreign-db", "foreign", "db"))])
             return ""
         (self.root / ".git/info/exclude").write_text("scratch/\n")
@@ -268,14 +269,14 @@ class Checkpoint(unittest.TestCase):
             N.shutdown.cleanup(self.root, "sample", "key")
             self.assertFalse(scratch.exists())
             self.assertEqual(docker, [("docker", "compose", "down", "--remove-orphans")])
-            approved = ["project-db", "foreign-db", "project-external"]
+            approved = ["project-db", "project_cache", "foreign-db", "project-external"]
             with self.assertRaisesRegex(RuntimeError, "changed"):
                 N.shutdown.cleanup(self.root, "sample", "key", approved, lambda: N.R.fail("changed"))
             self.assertFalse(any(c[1:3] == ("volume","rm") for c in docker))
             removed = N.shutdown.cleanup(self.root, "sample", "key", approved, lambda: None)
-            self.assertEqual(removed, ["project-db"])
+            self.assertEqual(removed, ["project-db", "project_cache"])
             self.assertEqual([c for c in docker if c[1:3] == ("volume", "rm")],
-                             [("docker", "volume", "rm", "project-db")])
+                             [("docker", "volume", "rm", "project-db"), ("docker", "volume", "rm", "project_cache")])
         self.assertTrue((self.root / "code.txt").is_file())
 
     def test_close_clean_agentless_stream_and_refuse_dirty_retry(self):

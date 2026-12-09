@@ -16,6 +16,15 @@ def label(row, key, default=""):
     return row.get("labels", {}).get("repo-tools." + key, default)
 
 
+def login_shell_only(row):
+    """Use the host's terminal snapshot, including for remote terminals."""
+    argv = row.get("argv") or []
+    fg = row.get("foreground") or {}
+    return (len(argv) == 2 and argv[1] == "-l" and Path(argv[0]).name in ("zsh", "bash", "sh")
+            and not row.get("status") and bool(row.get("pid"))
+            and fg.get("pid") == row["pid"] and fg.get("name") == Path(argv[0]).name)
+
+
 class Backend:
     def __init__(self):
         self.binary = shutil.which("hc") or str(Path.home() / ".local/bin/hc")
@@ -70,7 +79,7 @@ class Backend:
 
     def describe(self, address):
         row = self.hc("get", address)
-        if row.get("state") == "live" and label(row, "checkout"):
+        if row.get("state") == "live" and not login_shell_only(row) and label(row, "checkout"):
             try:
                 row["project_name"] = self.catalog(
                     machine(address), label(row, "checkout")
@@ -94,6 +103,7 @@ class Backend:
                     row = f.result()
                     if (
                         row.get("state") == "live"
+                        and not login_shell_only(row)
                         and label(row, "role") in ("studio", "work")
                         and label(row, "stream")
                     ):
@@ -111,7 +121,7 @@ class Backend:
 
     def verify(self, row):
         live = self.hc("get", row["address"])
-        if live.get("state") != "live":
+        if live.get("state") != "live" or login_shell_only(live):
             raise RuntimeError(
                 "This conversation ended. Select its worktree to reopen it."
             )

@@ -329,7 +329,7 @@ def owned_volumes(root, env):
         name = volume["Name"]
         logical = labels.get("com.docker.compose.volume")
         if (logical and labels.get("com.docker.compose.project") == project
-                and name == project + "-" + logical and name not in external):
+                and name in (project + "-" + logical, project + "_" + logical) and name not in external):
             result.append(name)
     return sorted(result)
 
@@ -383,6 +383,19 @@ def retire_checkout(root, stream, job, verify):
             if tip != [head, ref]:
                 raise RuntimeError("Remote branch changed. Refresh the cleanup preview.")
             run(root, "git", "push", "--force-with-lease=" + ref + ":" + head, "--", url, ":" + ref)
+        # Pushing to an explicit URL leaves the local remote-tracking ref behind.
+        # Limit pruning to the ordinary fetch mapping for this same repository.
+        remote = dest["remote"]
+        tracking = f"refs/remotes/{remote}/codex/{stream}"
+        mapping = sp.run(["git", "config", "--get-all", f"remote.{remote}.fetch"], cwd=root,
+                         capture_output=True, text=True, check=False)
+        if (mapping.stdout.splitlines() == [f"+refs/heads/*:refs/remotes/{remote}/*"]
+                and run(root, "git", "remote", "get-url", remote).strip() == url
+                and sp.run(["git", "symbolic-ref", "--quiet", tracking], cwd=root, stdout=sp.DEVNULL).returncode == 1
+                and sp.run(["git", "rev-parse", "--verify", "--quiet", tracking], cwd=root,
+                           capture_output=True, text=True).stdout.strip() == head
+                and not run(root, "git", "ls-remote", "--", url, ref).strip()):
+            run(root, "git", "update-ref", "--no-deref", "-d", tracking, head)
     if job.get("remove_checkout"):
         verify()
         run(primary, "git", "worktree", "remove", str(root))
