@@ -114,6 +114,7 @@ class Checkpoint(unittest.TestCase):
             S,"run",return_value="n / new: START NEW conversation\nChoice:"
         ), patch.object(S.time,"sleep"):
             self.assertTrue(S.at_close_menu(row,self.root,"sample","key"))
+            self.assertEqual(S.parked_menu(row,self.root,"sample","key",None),"menu:t1:10:1")
             S.exit_menu("t1",backend)
             self.assertEqual(calls.count(("keys","t1","ctrl+d")),2)
             self.assertIn(("rm","t1"),calls)
@@ -188,18 +189,107 @@ class Checkpoint(unittest.TestCase):
             self.assertIn(("keys","t2","ctrl+d"),calls)
             self.assertIn(("rm","t2"),calls)
 
+    def test_close_button_preview_and_confirm_with_two_kept_shells(self):
+        rows, procs, calls = {}, {}, []
+        stream = "sample"
+        for pid, role in ((11, "work"), (12, "studio")):
+            a = "t" + str(pid)
+            rows[a] = dict(address=a, keep=True, state="live", argv=["/bin/zsh","-l"], turn=3,
+                           pid=pid, created_ms=42, cwd=str(self.root), foreground={
+                               "pid":pid, "argv":["/bin/zsh","-l"], "cwd":str(self.root)},
+                           labels={"repo-tools.repo":"key","repo-tools.role":role,"repo-tools.stream":stream,
+                                   "repo-tools.checkout":str(self.root),"repo-tools.agent":"codex"})
+            procs[pid] = (1,pid,pid,"ttys"+str(pid),"/bin/zsh -l")
+        def backend(cmd,*args):
+            calls.append((cmd,*args))
+            if cmd == "ls": return {"terminals":[r.copy() for r in rows.values()
+                                                 if "--all" in args or r["state"]=="live"]}
+            row = rows[args[0]]
+            if cmd == "get": return row.copy()
+            if cmd == "keys": row["state"]="finished"
+            if cmd == "rm": del rows[args[0]]
+            if cmd == "keep": row["keep"]="--off" not in args
+        def cli(*args):
+            with patch.object(sys,"argv",["close",stream,*args]), contextlib.redirect_stdout(io.StringIO()) as output:
+                N.main()
+                return json.loads(output.getvalue())
+        def start(root, stream, job):
+            self.assertIsNone(job["target"])
+            N.worker(argparse.Namespace(worker=job["token"]),self.ctx,self.flow)
+        import argparse
+        with patch.object(N,"paths",return_value=(self.ctx,self.flow)), patch.object(N.Path,"cwd",return_value=self.root), patch.object(
+            N,"hc",side_effect=backend), patch.object(N.shutdown,"_process_tree",return_value=procs), patch.object(
+            N.shutdown,"compose_env",return_value=None), patch.object(N.shutdown.repo_sessions,"listing",return_value={}), patch.object(
+            N,"launch_worker",side_effect=start):
+            plan = cli("--close-preview","--target","t11")
+            self.assertEqual(plan["shell_target"], "t11")
+            self.assertEqual(plan["other_terminals"], [])
+            tickets = [h["ticket"] for h in plan["helpers"]]
+            self.assertEqual(tickets, ["shell:t11:11:42:3","shell:t12:12:42:3"])
+            self.assertFalse(any(op[0] in ("keep","keys","rm") for op in calls))
+            # A background job and a different checkout must block; no inputs are sent.
+            shell = rows["t11"]
+            for field, value in (("parent","t1"), ("status",{"state":"blocked"}), ("cwd",str(self.base))):
+                with patch.dict(shell,{field:value}):
+                    self.assertIsNone(N.shutdown.empty_shell_ticket(shell,self.root,stream,"key"))
+            with patch.dict(procs,{99:(11,99,11,"ttys11","worker")}):
+                with self.assertRaisesRegex(RuntimeError,"changed"):
+                    N.shutdown.exit_terminals(self.root,stream,"key",None,tickets,backend)
+            self.assertFalse(any(op[0] in ("keep","keys","rm") for op in calls))
+            def starts_job(cmd,*args):
+                result = backend(cmd,*args)
+                if cmd == "keep" and "--off" in args:
+                    procs[99] = (11,99,99,"ttys11","new agent")
+                return result
+            with self.assertRaisesRegex(RuntimeError,"no longer empty"):
+                N.shutdown.exit_terminals(self.root,stream,"key",None,tickets,starts_job)
+            self.assertTrue(rows["t11"]["keep"])
+            self.assertFalse(any(op[0] in ("keys","rm") for op in calls))
+            del procs[99]
+            cli("--close-stream","--confirm",*[arg for t in tickets for arg in ("--helper",t)])
+            self.assertEqual(N.R.read(self.flow/"new-chat.json")["state"],"closed")
+            self.assertFalse(rows)
+            self.assertEqual([cmd for cmd in calls if cmd[0]=="keys"],[("keys","t11","ctrl+d"),("keys","t12","ctrl+d")])
+
+    def test_container_left_after_compose_down_requires_project_and_checkout(self):
+        cid = "a"*64
+        env = {"COMPOSE_PROJECT_NAME":"project"}
+        mounts = [{"Type":"bind", "Source":str(self.root/"packages")}]
+        labels = {"com.docker.compose.project":"project", "com.docker.compose.service":"web"}
+        calls, remaining = [], [cid]
+        def docker(root,*args,**kwargs):
+            calls.append(args)
+            if args[1]=="ps": return "\n".join(remaining)
+            if args[1]=="inspect": return json.dumps([{"Id":cid,"Config":{"Labels":labels},"Mounts":mounts}])
+            if args[1]=="rm": remaining.remove(args[-1])
+            return ""
+        with patch.object(N.shutdown,"run",side_effect=docker):
+            for unsafe in (patch.dict(labels,{"com.docker.compose.project":"other"}),
+                           patch.dict(mounts[0],{"Source":str(self.base/"another")})):
+                with unsafe,self.assertRaisesRegex(RuntimeError,"could not be tied"):
+                    N.shutdown.down_project(self.root,env)
+            self.assertFalse(any(call[1] in ("stop","rm") for call in calls))
+            N.shutdown.down_project(self.root,env)
+            self.assertIn(("docker","stop",cid),calls)
+            self.assertIn(("docker","rm","--volumes",cid),calls)
+            self.assertFalse(remaining)
+
     def test_confirmed_linked_worktree_cleanup_and_kept_resources(self):
         self.run_git("branch", "main")
         self.run_git("checkout", "-q", "main")
         self.run_git("push", "origin", "main")
         sp.run(["git","--git-dir",str(self.remote),"symbolic-ref","HEAD","refs/heads/main"],check=True)
-        for keep in (True, False):
-            stream = "keep" if keep else "remove"
+        for stream in ("keep", "remove", "stale"):
+            keep = stream == "keep"
             tree = self.base / stream
             self.run_git("worktree", "add", "-qb", "codex/"+stream, str(tree))
             N.R.git(tree, "commit", "--allow-empty", "-qm", "finished stream")
             head = N.R.git(tree, "rev-parse", "HEAD")
             N.R.git(tree, "push", "origin", "HEAD:main", "HEAD:refs/heads/codex/"+stream)
+            if stream == "stale":
+                self.run_git("push",str(self.remote),":refs/heads/codex/"+stream)
+                self.assertEqual(N.shutdown.cached_stream_ref(tree,"origin",str(self.remote),stream,head),
+                                 "refs/remotes/origin/codex/"+stream)
             (tree / "scratch").mkdir()
             (tree / "scratch/file").write_text("evidence")
             (self.root / ".git/info/exclude").write_text("scratch/\n")
@@ -207,7 +297,8 @@ class Checkpoint(unittest.TestCase):
             review = self.base / "state/repo-tools/review" / key / stream
             flow = self.base / "state/repo-tools/agents" / key / stream / "workflow"
             job = dict(token="a"*16, close_stream=True, target=None, keep_scratch=keep, keep_docker=keep,
-                       remove_checkout=not keep, remove_branch=not keep, remove_remote=not keep,
+                       remove_checkout=not keep, remove_branch=not keep, remove_remote=stream == "remove",
+                       prune_tracking=stream == "stale",
                        cleanup_head=head, destination=N.push_destination(tree,stream))
             with patch.object(N.shutdown, "compose_env", return_value=None), patch.object(N,"hc",return_value={"terminals":[]}), patch.object(N.shutdown.repo_sessions,"listing",return_value={}):
                 self.assertTrue(N.prepare_close((tree,stream,review,tree/"docs", key),flow,job))
@@ -268,7 +359,8 @@ class Checkpoint(unittest.TestCase):
                 N.shutdown, "compose_env", return_value={"COMPOSE_PROJECT_NAME":"project"}):
             N.shutdown.cleanup(self.root, "sample", "key")
             self.assertFalse(scratch.exists())
-            self.assertEqual(docker, [("docker", "compose", "down", "--remove-orphans")])
+            self.assertEqual(docker, [("docker", "compose", "down", "--remove-orphans"),
+                                     ("docker", "ps", "-aq", "--no-trunc", "--filter", "label=com.docker.compose.project=project")])
             approved = ["project-db", "project_cache", "foreign-db", "project-external"]
             with self.assertRaisesRegex(RuntimeError, "changed"):
                 N.shutdown.cleanup(self.root, "sample", "key", approved, lambda: N.R.fail("changed"))

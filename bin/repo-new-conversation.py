@@ -502,6 +502,7 @@ def close_workstream(ctx, flow, job):
         shutdown.scratch_ready(root)
     shutdown.compose_env(root, stream, key)
     verify_saved(root, stream, job)
+    stat = root.stat()
     state(flow, job, "closing", "Closing the saved conversation and cleaning up Docker and scratch…")
     # Launchers for both roles share this lock. Keep their agent locks through cleanup.
     with ExitStack() as locks:
@@ -536,7 +537,7 @@ def close_workstream(ctx, flow, job):
                     or not shutdown.merged_base(root, job["cleanup_head"], job["destination"]["remote"], stream)
                     or clean_head(root, stream) != job["cleanup_head"]):
                 raise RuntimeError("Checkout changed since the cleanup preview. Check again.")
-        retire = job.get("remove_checkout") or job.get("remove_remote")
+        retire = job.get("remove_checkout") or job.get("remove_remote") or job.get("prune_tracking")
         if retire:
             verify_cleanup()
         removed = shutdown.cleanup(root, stream, key, volumes, verify_volumes,
@@ -556,6 +557,9 @@ def close_workstream(ctx, flow, job):
                 except OSError as exc:
                     if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY):
                         raise
+
+        from repo_reboot import forget_closed_stream
+        forget_closed_stream((stat.st_dev, stat.st_ino), key, stream)
 
     message = "Workstream shut down. Clean checkout and remote commit verified."
     if job.get("remove_checkout"):
@@ -742,7 +746,7 @@ def main():
     p.add_argument("--shutdown-status", metavar="TOKEN")
     p.add_argument("--helper", action="append", default=[])
     p.add_argument("--cleanup-head")
-    for flag in ("keep-scratch", "keep-docker", "remove-checkout", "remove-branch", "remove-remote"):
+    for flag in ("keep-scratch", "keep-docker", "remove-checkout", "remove-branch", "remove-remote", "prune-tracking"):
         p.add_argument("--" + flag, action="store_true")
     p.add_argument("--volume-head")
     p.add_argument("--volume", action="append", default=[])
@@ -773,12 +777,12 @@ def main():
     if (a.remove_checkout and (a.keep_scratch or a.keep_docker) or a.remove_branch and not a.remove_checkout
             or a.keep_docker and a.volume):
         p.error("Keeping a dependent resource requires keeping its checkout or Docker project.")
-    if (a.remove_checkout or a.remove_remote) and not (a.close_stream and a.confirm
+    if (a.remove_checkout or a.remove_remote or a.prune_tracking) and not (a.close_stream and a.confirm
             and re.fullmatch("[0-9a-f]{40,64}", a.cleanup_head or "")):
         p.error("Retiring a stream requires the confirmed preview commit.")
     if a.helper and not (a.close_stream and a.confirm
-            and all(re.fullmatch(r"(?:menu:)?t[0-9a-z]+:[0-9]+:[0-9]+", t)
-                    and (a.target or t.startswith("menu:")) for t in a.helper)):
+            and all((re.fullmatch(r"(?:menu:)?t[0-9a-z]+:[0-9]+:[0-9]+", t) and (a.target or t.startswith("menu:")))
+                    or re.fullmatch(r"shell:t[0-9a-z]+:[0-9]+:[0-9]+:[0-9]+", t) for t in a.helper)):
         p.error("Closing other terminals requires their confirmed identities.")
     ctx, flow = paths(a.stream)
     root, stream, review, packet, key = ctx
@@ -794,10 +798,20 @@ def main():
         primary = shutdown.primary_checkout(root)
         plan.update(primary=str(primary), linked=not root.samefile(primary) and (root/".git").is_file(),
                     scratch=os.path.lexists(root/"scratch"), helpers=[])
-        plan["other_terminals"] = shutdown.terminal_owners(root, stream, key, a.target, hc, finished=plan["helpers"])
+        # The desktop can have the former lead selected even when its login shell is all that remains.
+        # Include that shell among the explicitly confirmed terminals and save without an agent.
+        selected_shell = a.target and shutdown.empty_shell_ticket(hc("get", a.target), root, stream, key)
+        target = None if selected_shell else a.target
+        plan["other_terminals"] = shutdown.terminal_owners(root, stream, key, target, hc, finished=plan["helpers"])
+        if selected_shell:
+            if not any(h["ticket"] == selected_shell for h in plan["helpers"]):
+                raise RuntimeError("The selected recovery shell changed. Check again.")
+            plan["shell_target"] = a.target
         if plan["base"] and plan["linked"]:
             url = R.git(root, "remote", "get-url", "--push", dest["remote"])
-            plan["remote_branch"] = shutdown.run(root, "git", "ls-remote", "--", url, dest["ref"]).split() == [head, dest["ref"]]
+            tip = shutdown.run(root, "git", "ls-remote", "--", url, dest["ref"]).split()
+            plan["remote_branch"] = tip == [head, dest["ref"]]
+            plan["stale_tracking"] = not tip and bool(shutdown.cached_stream_ref(root, dest["remote"], url, stream, head))
         print(json.dumps(plan))
         return
     if a.volume and (not a.close_stream or not re.fullmatch("[0-9a-f]{40,64}", a.volume_head or "")):
@@ -882,7 +896,7 @@ def main():
                 close_stream=a.close_stream,
                 helpers=a.helper, keep_scratch=a.keep_scratch, keep_docker=a.keep_docker,
                 remove_checkout=a.remove_checkout, remove_branch=a.remove_branch,
-                remove_remote=a.remove_remote, cleanup_head=a.cleanup_head,
+                remove_remote=a.remove_remote, prune_tracking=a.prune_tracking, cleanup_head=a.cleanup_head,
                 volume_head=a.volume_head,
                 volumes=a.volume,
                 stream=stream,

@@ -52,8 +52,19 @@ test('shutdown defaults to all previewed cleanup and honours individual keep cho
   const start=source.indexOf('export function cleanupArguments');
   const fn=new Function('return ('+source.slice(start+7,source.indexOf('async function command',start)).trim()+')')();
   const plan={head:'head', base:'main', linked:true, remote_branch:true, helpers:[{ticket:'t1:1:2'}], volumes:['db','cache']};
-  const args=(keep={}, keptVolumes=[], options=plan)=>fn('stream',{plan:options,keep,keptVolumes});
+  const args=(keep={}, keptVolumes=[], options=plan,target)=>fn('stream',{plan:options,keep,keptVolumes,target});
   const full=args();
+  const shellPlan={...plan,shell_target:'t7',helpers:[{ticket:'shell:t7:10:111:4'},{ticket:'shell:t8:12:222:1'}]};
+  assert.deepEqual(args({},[],plan,'host/t7').slice(-2),['--target','t7']);
+  for(const selected of ['host/t7', undefined]) {
+    const fromButton=args({},[],shellPlan,selected);
+    assert.ok(!fromButton.includes('--target'));
+    for(const h of shellPlan.helpers) assert.ok(fromButton.includes(h.ticket));
+  }
+  const stale={...plan,remote_branch:false,stale_tracking:true};
+  assert.ok(args({},[],stale).includes('--prune-tracking'));
+  assert.ok(!args({},[],stale).includes('--remove-remote'));
+  assert.ok(!args({remote:true},[],stale).includes('--prune-tracking'));
   for (const arg of ['--remove-checkout','--remove-branch','--remove-remote','db','cache','t1:1:2']) assert.ok(full.includes(arg));
   for (const keep of [{scratch:true},{docker:true},{checkout:true}]) assert.ok(!args(keep).includes('--remove-checkout'));
   assert.ok(!args({docker:true}).includes('--volume'));
@@ -90,6 +101,16 @@ test('final confirmed shutdown closes the instance unless keep-window was select
     f.view.closeFinishedStreams(f.cx);
     assert.deepEqual(f.calls,keep ? ['layout.set'] : ['layout.set','app.quit']);
     assert.deepEqual(f.store.lanes,{});
+  }
+});
+test('agentless shutdown waits for the last shell update and preserves a replacement lead',()=>{
+  for (const address of ['host/t7','host/t8']) {
+    const f=closedStream();
+    f.job.target=null; f.request.closedShell='t7'; f.live.push({address});
+    f.view.closeFinishedStreams(f.cx);
+    assert.deepEqual(f.calls,[]);
+    f.live.pop(); f.view.closeFinishedStreams(f.cx);
+    assert.equal(!!f.store.lanes[f.id],address==='host/t8');
   }
 });
 test('late receipts cannot close a replaced, dirty, live, or reopening conversation',()=>{

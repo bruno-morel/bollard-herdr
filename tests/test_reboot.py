@@ -84,6 +84,16 @@ class BootRecovery(unittest.TestCase):
         R.tick()
         self.assertEqual(self.started,['a'*64])
 
+    def test_closed_stream_removed_from_pending_live_and_docker_only_for_same_checkout(self):
+        R.tick()
+        entry=self.snapshot()['live']['t1']
+        with R.state() as data:
+            for name in ('pending','live','docker'):
+                data[name]={'t1':entry,'t2':dict(entry,repo='b'*16),'t3':dict(entry, directory=[1,2])}
+        R.forget_closed_stream(entry['directory'],entry['repo'],entry['stream'])
+        for name in ('pending','live','docker'):
+            self.assertEqual(set(self.snapshot()[name]),{'t2','t3'})
+
     def test_normal_exit_cancels_even_between_snapshots(self):
         R.tick()
         R.forget_closed_chat('t1')

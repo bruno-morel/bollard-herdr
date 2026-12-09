@@ -113,10 +113,11 @@ def at_close_menu(row, root, stream, key):
 
 def parked_menu(row, root, stream, key, target):
     fg = row.get("foreground") or {}
+    role = (row.get("labels") or {}).get("repo-tools.role")
     if (row.get("address") != target and not row.get("parent") and row.get("pid")
-            and fg.get("pid") == row["pid"] and isinstance(row.get("turn"), int)
-            and managed(fg.get("argv") or [], (row.get("labels") or {}).get("repo-tools.role"), stream)
-            and same_path(row.get("cwd") or "/", root)
+            and isinstance(row.get("turn"), int) and same_path(row.get("cwd") or "/", root)
+            and (fg.get("pid") == row["pid"] and managed(fg.get("argv") or [], role, stream)
+                 or _login_shell(row) and fg.get("pid") != row["pid"])
             and at_close_menu(row, root, stream, key)):
         return f"menu:{row['address']}:{row['pid']}:{row['turn']}"
 
@@ -152,6 +153,61 @@ def exit_menu(target, hc):
         raise RuntimeError("The terminal did not confirm exit. Inspect it before retrying cleanup.")
 
 
+def empty_shell_ticket(row, root, stream, key, *, kept=True):
+    """Identify a stream's unattended recovery shell, never a parked agent or a user job."""
+    labels, fg = row.get("labels") or {}, row.get("foreground") or {}
+    if (not _login_shell(row) or row.get("keep") is not kept or row.get("status")
+            or not re.fullmatch(r"t[0-9a-z]+", row.get("address") or "")
+            or labels.get("repo-tools.role") not in ("studio", "work")
+            or labels.get("repo-tools.agent") not in ("codex", "claude", "cursor")
+            or (labels.get("repo-tools.repo"), labels.get("repo-tools.stream")) != (key, stream)
+            or not all(path and same_path(path, root) for path in
+                       (row.get("cwd"), fg.get("cwd"), labels.get("repo-tools.checkout")))
+            or fg.get("pid") != row["pid"] or fg.get("argv") != row["argv"]
+            or type(row.get("created_ms")) is not int or type(row.get("turn")) is not int):
+        return None
+    tree = _process_tree()
+    pid = row["pid"]
+    shell = tree.get(pid)
+    if (not shell or shell[4] != "/bin/zsh -l" or shell[1:3] != (pid, pid) or shell[3] in ("?", "??")
+            or any(p != pid and (proc[0] == pid or proc[3] == shell[3]) for p, proc in tree.items())):
+        return None
+    return f"shell:{row['address']}:{pid}:{row['created_ms']}:{row['turn']}"
+
+
+def exit_empty_shell(root, stream, key, ticket, hc):
+    _, address, _, created, _ = ticket.split(":")
+    def matches(kept):
+        return empty_shell_ticket(hc("get", address), root, stream, key, kept=kept) == ticket
+    if not matches(True):
+        raise RuntimeError("A recovery terminal changed. Check again.")
+    hc("keep", address, "--off")
+    try:
+        if not matches(False):
+            raise RuntimeError("The shell is no longer empty. Check again.")
+        hc("keys", address, "ctrl+d")
+        for _ in range(20):
+            rows = hc("ls", "--all")["terminals"]
+            current = next((r for r in rows if r["address"] == address), None)
+            if current is None:
+                break
+            if current.get("state") == "finished":
+                ended = hc("get", address)
+                if ended.get("created_ms") != int(created) or ended.get("state") != "finished":
+                    raise RuntimeError("The terminal identity changed. Check again.")
+                hc("rm", address)
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("The shell did not confirm exit. Inspect it before retrying.")
+    except Exception:
+        # Undo our keep change if this same shell is still open, including when a job started.
+        row = hc("get", address)
+        if row.get("state") == "live" and row.get("created_ms") == int(created) and not row.get("keep"):
+            hc("keep", address)
+        raise
+
+
 def terminal_owners(root, stream, key, target, hc, *, finished=None):
     """Offer finished helpers and parked role menus for confirmed closure."""
     owners = []
@@ -170,9 +226,13 @@ def terminal_owners(root, stream, key, target, hc, *, finished=None):
             name = row.get("name")
             if finished is not None:
                 helper = hc("get", address)
-                ticket = finished_helper(helper, root, target) or parked_menu(helper, root, stream, key, target)
+                ticket = (finished_helper(helper, root, target) or parked_menu(helper, root, stream, key, target)
+                          or empty_shell_ticket(helper, root, stream, key))
                 if ticket:
-                    finished.append(dict(ticket=ticket, name=name or address))
+                    title = name or address
+                    if ticket.startswith("shell:"):
+                        title = helper["labels"]["repo-tools.role"].title() + " · empty recovery shell"
+                    finished.append(dict(ticket=ticket, name=title))
                     continue
             owners.append(f"{name} ({address})" if name else address)
     return owners
@@ -195,6 +255,9 @@ def finished_helper(row, root, target):
 
 def exit_terminals(root, stream, key, target, tickets, hc):
     for ticket in tickets:
+        if ticket.startswith("shell:"):
+            exit_empty_shell(root, stream, key, ticket, hc)
+            continue
         if ticket.startswith("menu:"):
             address = ticket.split(":")[1]
             if parked_menu(hc("get", address), root, stream, key, target) != ticket:
@@ -340,12 +403,53 @@ def volume_plan(root, stream, key, remote, head):
     return dict(head=head, base=base, volumes=owned_volumes(root, env) if base and env else [], docker=env is not None)
 
 
+def down_project(root, env):
+    """Compose can leave test containers whose names differ from its service names."""
+    project = env["COMPOSE_PROJECT_NAME"]
+    def remaining():
+        return run(root, "docker", "ps", "-aq", "--no-trunc", "--filter",
+                   "label=com.docker.compose.project=" + project, env=env).split()
+
+    def down():
+        run(root, "docker", "compose", "down", "--remove-orphans", env=env, timeout=180)
+
+    try:
+        down()
+    except RuntimeError:
+        ids = remaining()
+        if not ids:
+            raise
+    else:
+        ids = remaining()
+    if ids:
+        records = json.loads(run(root, "docker", "inspect", *ids, env=env))
+        def inside(path):
+            return bool(path) and any(same_path(root, p) for p in (Path(path), *Path(path).parents))
+        if {r.get("Id") for r in records} != set(ids):
+            raise RuntimeError("The remaining Docker containers changed. Check again.")
+        for r in records:
+            labels = r.get("Config", {}).get("Labels") or {}
+            mounts = [m.get("Source") for m in r.get("Mounts", []) if m.get("Type") == "bind"]
+            if (not re.fullmatch(r"[a-f0-9]{64}", r["Id"])
+                    or labels.get("com.docker.compose.project") != project
+                    or not labels.get("com.docker.compose.service")
+                    or not (inside(labels.get("com.docker.compose.project.working_dir"))
+                            or (mounts and all(inside(m) for m in mounts)))):
+                raise RuntimeError("A remaining Docker container could not be tied to this checkout. Inspect it before retrying.")
+        for cid in ids:
+            run(root, "docker", "stop", cid, env=env, timeout=60)
+            run(root, "docker", "rm", "--volumes", cid, env=env)
+        down()  # Release the project network after its last endpoint has left.
+        if remaining():
+            raise RuntimeError("The stream still has Docker containers. Check again.")
+
+
 def cleanup(root, stream, key, approved_volumes=(), verify_volumes=None, *, keep_scratch=False, keep_docker=False):
     removed = []
     clean_scratch = not keep_scratch and scratch_ready(root)
     env = compose_env(root, stream, key)
     if env is not None and not keep_docker:
-        run(root, "docker", "compose", "down", "--remove-orphans", env=env, timeout=180)
+        down_project(root, env)
         if approved_volumes:
             verify_volumes()
             owned = owned_volumes(root, env)
@@ -367,6 +471,19 @@ def primary_checkout(root):
     return Path(first[len("worktree "):]).resolve()
 
 
+def cached_stream_ref(root, remote, url, stream, head):
+    """Only the direct, exact tip in the normal fetch mapping of this push repository."""
+    tracking = f"refs/remotes/{remote}/codex/{stream}"
+    mapping = sp.run(["git", "config", "--get-all", f"remote.{remote}.fetch"], cwd=root,
+                     capture_output=True, text=True)
+    if (mapping.stdout.splitlines() == [f"+refs/heads/*:refs/remotes/{remote}/*"]
+            and run(root, "git", "remote", "get-url", remote).strip() == url
+            and sp.run(["git", "symbolic-ref", "--quiet", tracking], cwd=root, stdout=sp.DEVNULL).returncode == 1
+            and sp.run(["git", "rev-parse", "--verify", "--quiet", tracking], cwd=root,
+                       capture_output=True, text=True).stdout.strip() == head):
+        return tracking
+
+
 def retire_checkout(root, stream, job, verify):
     """Delete only the confirmed merged tip, preserving a retry path on refusal."""
     primary = primary_checkout(root)
@@ -383,18 +500,11 @@ def retire_checkout(root, stream, job, verify):
             if tip != [head, ref]:
                 raise RuntimeError("Remote branch changed. Refresh the cleanup preview.")
             run(root, "git", "push", "--force-with-lease=" + ref + ":" + head, "--", url, ":" + ref)
-        # Pushing to an explicit URL leaves the local remote-tracking ref behind.
-        # Limit pruning to the ordinary fetch mapping for this same repository.
+    if job.get("remove_remote") or job.get("prune_tracking"):
         remote = dest["remote"]
-        tracking = f"refs/remotes/{remote}/codex/{stream}"
-        mapping = sp.run(["git", "config", "--get-all", f"remote.{remote}.fetch"], cwd=root,
-                         capture_output=True, text=True, check=False)
-        if (mapping.stdout.splitlines() == [f"+refs/heads/*:refs/remotes/{remote}/*"]
-                and run(root, "git", "remote", "get-url", remote).strip() == url
-                and sp.run(["git", "symbolic-ref", "--quiet", tracking], cwd=root, stdout=sp.DEVNULL).returncode == 1
-                and sp.run(["git", "rev-parse", "--verify", "--quiet", tracking], cwd=root,
-                           capture_output=True, text=True).stdout.strip() == head
-                and not run(root, "git", "ls-remote", "--", url, ref).strip()):
+        url = run(root, "git", "remote", "get-url", "--push", remote).strip()
+        tracking = cached_stream_ref(root, remote, url, stream, head)
+        if tracking and not run(root, "git", "ls-remote", "--", url, ref).strip():
             run(root, "git", "update-ref", "--no-deref", "-d", tracking, head)
     if job.get("remove_checkout"):
         verify()

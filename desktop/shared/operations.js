@@ -36,7 +36,7 @@ export async function requestCheckpoint(target, retry = false) {
   return command('repo-new-conversation.py', args, target);
 }
 
-export function cleanupArguments(stream, {plan, keep, keptVolumes}) {
+export function cleanupArguments(stream, {plan, keep, keptVolumes, target}) {
   const args = [stream, '--close-stream', '--confirm'];
   if (keep.scratch) args.push('--keep-scratch');
   if (keep.docker) args.push('--keep-docker');
@@ -51,7 +51,10 @@ export function cleanupArguments(stream, {plan, keep, keptVolumes}) {
       if (!keep.branch) args.push('--remove-branch');
     }
     if (plan.remote_branch && !keep.remote) args.push('--remove-remote');
+    if (plan.stale_tracking && !keep.remote) args.push('--prune-tracking');
   }
+  const lead = target?.split('/').pop();
+  if (lead && lead !== plan.shell_target) args.push('--target', lead);
   return args;
 }
 

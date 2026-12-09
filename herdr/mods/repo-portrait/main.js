@@ -723,7 +723,7 @@ export default class Portrait extends View {
           el = el.child(option('checkout', 'Keep worktree and local branch'));
         if (retiring) el = el.child(div().text_size(12).child('Removing this worktree also deletes its ignored local files, including any .env files.'))
           .child(option('branch', 'Keep local branch after removing worktree'));
-        if (plan.remote_branch) el = el.child(option('remote', 'Keep merged remote branch'));
+        if (plan.remote_branch || plan.stale_tracking) el = el.child(option('remote', plan.remote_branch ? 'Keep merged remote branch' : 'Keep cached branch entry'));
         if (lastStreamInWindow(layout(), id)) el = el.child(option('window', 'Keep this window open after cleanup'));
         if (!plan.base) el = el.child(div().text_size(12).child('Worktree, Git branches and volumes are kept until a clean merge can be verified.'));
         return el.child(control('confirm-shutdown', 'Save and clean up', (_e, cx) => this.startShutdown(id, context, cx), {strong:true}))
@@ -1083,13 +1083,12 @@ export default class Portrait extends View {
         if (lead?.address !== this.shutdown.target) throw Error('Lead conversation changed. Check again.');
         const {plan} = this.shutdown;
         const args = cleanupArguments(current.stream, this.shutdown);
-        if (lead) args.push('--target', lead.address.split('/').pop());
         const result = await exec('repo-new-conversation.py', args, {on:current.on, cwd:current.cwd});
         if (result.code) throw Error(result.stderr || result.stdout || 'Could not start shutdown.');
         this.shutdown.token = JSON.parse(result.stdout).token;
         const pending = {...(shared('repo.portrait.shutdown') || {})};
         this.shutdown.keepWindow = !!this.shutdown.keep.window;
-        pending[id] = {id, context, primary:plan.primary, token:this.shutdown.token, keepWindow:this.shutdown.keepWindow};
+        pending[id] = {id, context, primary:plan.primary, token:this.shutdown.token, closedShell:plan.shell_target, keepWindow:this.shutdown.keepWindow};
         setShared('repo.portrait.shutdown', pending);
       } catch (e) {
         this.error = String(e);
@@ -1112,7 +1111,7 @@ export default class Portrait extends View {
         continue;
       }
       const lead = leadFor(terminals(), context);
-      if (lead && lead.address.split('/').pop() !== result.target) {
+      if (lead && lead.address.split('/').pop() !== (result.target || request.closedShell)) {
         // A new conversation claimed the slot after the confirmed shutdown.
         setShared('repo.portrait.shutdown', withoutLaneState(shared('repo.portrait.shutdown'), id));
         continue;

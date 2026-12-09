@@ -158,6 +158,19 @@ def forget_closed_chat(address):
             data['docker'].pop(address, None)
 
 
+def forget_closed_stream(directory_id, repo, stream):
+    """A completed shutdown must not be replayed by a pending reboot restore."""
+    if not SNAPSHOT.is_file():
+        return
+    with state() as data:
+        for name in ("pending", "live", "docker"):
+            entries = data.get(name, {})
+            for address, saved in list(entries.items()):
+                if (saved.get("repo") == repo and saved.get("stream") == stream
+                        and saved.get("directory") == list(directory_id)):
+                    del entries[address]
+
+
 def inventory():
     rows = json.loads(output('hc', 'ls', '--json'))['terminals']
     return [t for t in rows if re.fullmatch(r't[0-9a-z]+', t['address'])]
