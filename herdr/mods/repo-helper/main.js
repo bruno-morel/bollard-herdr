@@ -49,7 +49,7 @@ export default class Helper extends View{
    .child(div().font_semibold().text_size(12).child('Context preview · '+(s?.pane||'pane')+' · '+(s?.source||'')))
    .child(div().text_size(11).text_color(s?.draft||s?.truncated?t.blocked:t.muted).child([s?.captured_at,s?.head?'Commit '+s.head.slice(0,9):'',s?.observed_at?'Observed '+s.observed_at:'',s?.draft?'UNSAVED DRAFT · shared as shown; not saved':'',s?.truncated?'Excerpt only · '+(s?.pane==='docker'?'last':'first')+' 18,000 characters':''].filter(Boolean).join(' · ')))
    .child(Editor.new(this.preview).flex_1().min_h(110).rounded(6).border(1).border_color(t.border))
-   .child(div().text_size(11).text_color(t.muted).child('Shares this snapshot and permits relevant read-only investigation. No full conversation is sent. Findings stay in the helper tab; your lead decides what to adopt. One helper at a time.'))
+   .child(div().text_size(11).text_color(t.muted).child('Shares this snapshot and permits relevant read-only investigation. No full conversation is sent. Findings stay in the helper tab; your lead decides what to adopt. Give each helper a distinct question.'))
    .when(!!this.message,el=>el.child(div().text_size(11).text_color(t.blocked).child(this.message)))
    .child(h_flex().gap(8).justify_end().flex_none().child(button('helper-cancel',this.busy?'Close preview':'Cancel',()=>closeOverlay(props().overlay)))
     .when(!this.busy&&!this.attempted,el=>el.child(button('helper-start','Start read-only helper',(_e,cx)=>this.submit(cx),{icon:'agents',strong:true}))))

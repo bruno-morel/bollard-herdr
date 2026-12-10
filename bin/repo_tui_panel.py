@@ -764,7 +764,7 @@ class Panel:
         preset = self.choose(
             "Read-only helper",
             [(k, v[0], v[1]) for k, v in PRESETS.items()],
-            "Uses selected account. One helper at a time.",
+            "Uses the selected account. Give each helper a distinct task.",
         )
         if not preset:
             return

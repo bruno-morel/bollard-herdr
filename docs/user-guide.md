@@ -289,6 +289,14 @@ Checkpoint and opening progress show their current step. On failure, read the
 message, fix the cause and use **Retry unfinished step** / **Retry**. Retrying
 revalidates state; it does not blindly repeat a successful commit or open more windows.
 
+### Parallel work in Studio and Work
+
+For a real task, the lead delegates pieces that can make progress independently and works on the part that unblocks the rest. Studio might ask one helper to check audience evidence and another to find gaps in acceptance criteria while it drafts the brief. Work might assign an isolated component and ask a second helper to check a different integration point. Small edits, dependent decisions, ordinary resumes and startup checks stay with the lead. Say **“keep this task solo”** to opt out for a task.
+
+In Herdr, the lead uses the stream’s scoped helper launcher. Research children are read-only. Coding children need a clean checkpoint and each gets a separate worktree. Give each a distinct assignment. New children stay under their lead and do not start children of their own. Automatic helpers use Codex, or Cursor for a Cursor lead, with the host’s CLI account. A provider limit leaves the remaining work with the lead. The lead collects the evidence, integrates changes and checks the result before independent review. Helpers use subscription quota.
+
+New chats receive these instructions at startup. An explicit guided implementation or fix also carries them into an existing conversation. Ordinary resumes restore the saved chat without sending a prompt. In Zellij, the lead can use native child agents when its provider supports them.
+
 ### Ask a helper about this
 
 Pane helper buttons carry a snapshot of the selected document, diff, log or report.

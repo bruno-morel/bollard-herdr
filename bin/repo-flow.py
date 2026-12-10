@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Shared desktop/TUI workflow. Runtime records outside Git; review allowance owned by repo-review."""
 import argparse
+import hashlib
+from repo_delegation import guidance as delegation_guidance
 from repo_terminal_display import launch as launch_terminal
 import repo_agents as agents
 import repo_operations as O
@@ -269,19 +271,39 @@ def task_prompt(job, fix=False):
     return (
         RISK_POLICY
         + "\n\n"
+        + delegation_guidance("work", job["stream"], herdr=True)
+        + "\n\n"
         + f"""The user selected Implement through review for this stream. This authorizes the requested implementation and normal validation, within the handoff scope.
 Read the current handoff, context, implementation plan, repository instructions and actual code. Preserve others' changes. {'Fix the concrete findings in the latest review report and failed check logs.' if fix else 'Implement the agreed feature and meaningful tests.'}
 User task: {task or 'Use the existing implementation handoff; ask if its scope is incomplete.'}
 Update implementation-plan.md and context.md; fill review-input.json with every acceptance criterion in the agreed review scope and real integration/e2e checks. Preserve earlier acceptance criteria and blockers; do not silently narrow an existing review. For a visual-only task, avoid adjacent behavioral refactors and historical full-stream regression. Run the selected normal checks and inspect actual behavior before reporting ready; do not repeat passing checks without a relevant change or failure.
 Do not weaken assertions, skip tests, reduce acceptance criteria, add fake success, or claim 100% correctness. If evidence or a decision is missing, ask the user and stop.
-A separate workflow controller owns the final review. Do not run work review or start any other agents. Do not edit the review counter or workflow state. No merges, pushes or deployment.
+A separate workflow controller owns the final review. Finish and verify delegated work before the ready receipt. Do not launch the independent reviewer yourself. Do not edit the review counter or workflow state. No merges, pushes or deployment.
 When implementation, documentation and normal checks are complete, run `{receipt}` as your LAST operation, then end your turn and wait. If that command fails, resolve the stated issue or report a blocker. Do not modify files after that receipt. The controller will run the bounded independent review and, if appropriate, send one focused fix task back to this same conversation.
 """
     )
 
 
+def step_submitted(runtime, job):
+    receipt = read(runtime / ("ready-" + job["token"] + ".json"), {})
+    return receipt.get("step") == job["step"]
+
+
+def unfinished_helper(row):
+    if row.get("state") != "live" or row.get("labels", {}).get("repo-tools.role") != "helper":
+        return False
+    # Startup idle is not evidence that a launched task finished.
+    return status(row) != "done" and not (status(row) == "idle" and (row.get("turn") or 0) > 0)
+
+
 def ready(args):
     root, stream, runtime, key = context(args.stream)
+    # Serialize the last helper launch and the receipt handed to the reviewer.
+    with H.locked(runtime / "launch.lock", "A helper or workflow is launching; check it before marking ready"):
+        return record_ready(args, root, stream, runtime, key)
+
+
+def record_ready(args, root, stream, runtime, key):
     job = read(runtime / "state.json")
     if (
         not job
@@ -294,6 +316,9 @@ def ready(args):
     if os.environ.get("HC_TERMINAL_ID") != job.get("lead"):
         fail("only the assigned Work terminal can report this step ready")
     check_cancel(runtime, job)
+    _, rows = details(root, stream, key)
+    if any(unfinished_helper(row) for row in rows):
+        fail("A stream helper has not finished. Collect its result or resolve its blocker before review.")
     c = R.load_config(target, stream)
     plan = G.assessment(target, stream)
     if not set(plan["checks"]) <= {x["id"] for x in c["checks"]}:
@@ -551,11 +576,7 @@ def launch(args):
                 fail("A review is active; wait before changing this stream.")
         if args.action == "implement":
             for r in rows:
-                if (
-                    r.get("labels", {}).get("repo-tools.role") == "helper"
-                    and r["state"] == "live"
-                    and status(r) in ("working", "blocked", None)
-                ):
+                if unfinished_helper(r):
                     fail(
                         "Finish the helper before starting implementation through review"
                     )
@@ -669,12 +690,18 @@ def helper(args):
         return
     if args.agent is not None and args.agent not in agents.AGENTS:
         fail("Choose codex, claude or cursor")
-    with H.locked(runtime / "helper.lock", "Another helper is launching"):
+    from_lead = getattr(args, "from_lead", False)
+    with H.locked(runtime / "launch.lock", "Another stream launch is in progress; check before retrying"):
         job = read(runtime / "state.json", {})
         if job.get("state") in ACTIVE:
-            fail(
-                "Wait for the current implementation/review workflow before adding a helper"
-            )
+            preparing = job.get("action") == "prepare" and job["state"] == "preparing" and args.kind == "research"
+            implementing = job.get("action") == "implement" and job["state"] in ("implementing", "fixing")
+            if not (from_lead and args.role == "work" and (preparing or implementing)
+                    and os.environ.get("HC_TERMINAL_ID") == job.get("lead") and job.get("lead")):
+                fail("Wait for the current implementation/review workflow before adding a helper")
+            check_cancel(runtime, job)
+            if implementing and step_submitted(runtime, job):
+                fail("This step has already been submitted for review")
         _, rows = details(root, stream, key)
         lead = primary(rows, args.role)
         if not lead:
@@ -684,18 +711,34 @@ def helper(args):
             fail(
                 "The pane lead changed. Reopen Ask a helper from the intended conversation."
             )
-        helpers = [
-            r
-            for r in rows
-            if r["state"] == "live"
-            and r.get("labels", {}).get("repo-tools.role") == "helper"
-        ]
-        if helpers:
-            fail(
-                "One helper is already open. Read/close its pane before starting another."
-            )
-        name = args.agent or "codex"
+        caller = os.environ.get("HC_TERMINAL_ID")
+        if from_lead and (not caller or caller != lead["address"]):
+            fail("Only the assigned lead terminal can automatically delegate its work")
+        if caller and any(r.get("address") == caller and r.get("labels", {}).get("repo-tools.role") == "helper" for r in rows):
+            fail("A helper cannot launch more helpers")
+        if from_lead:
+            if args.agent is not None:
+                fail("Automatic helpers use the stream’s default subscription provider")
+            review_dir = R.resolve(stream)[2]
+            if read(review_dir / "state.json", {}).get("state") in ("preflight", "reviewing"):
+                fail("An independent review is active; inspect its status before delegating")
+        # Repeated clicks or retries must not duplicate work, but distinct scopes can run together.
+        assignment = [args.kind, " ".join(args.scope.split()).casefold()]
+        if packet:
+            assignment += [packet["preset"], packet["evidence"].get("source"), packet["evidence"]["digest"],
+                           packet.get("period"), packet.get("compare_period")]
+        scope_id = hashlib.sha256(json.dumps(assignment).encode()).hexdigest()
+        if any(r.get("state") == "live" and r.get("labels", {}).get("repo-tools.role") == "helper"
+               and r["labels"].get("repo-tools.helper-scope") == scope_id
+               and r.get("parent") == lead["address"] for r in rows):
+            fail("This helper task is already open. Read or reuse that child.")
+        default = "cursor" if from_lead and lead["labels"].get("repo-tools.agent") == "cursor" else "codex"
+        name = args.agent or default
         A.executable(name)  # Fail before creating helper state if the CLI is missing.
+        if from_lead:
+            login = R.reviewer_readiness(name)
+            if not login["ready"]:
+                fail(login["message"] + " No child was started.")
         token = uuid.uuid4().hex[:10]
         base = A.git(target, "rev-parse", "HEAD")
         helper_root = target
@@ -735,6 +778,9 @@ Read applicable repository instructions and docs/handoffs/{stream}/ context and 
 {'Do not modify any files. Report findings and evidence in this conversation.' if args.kind=='research' else 'Edit only the assigned scope in this child checkout. Run relevant checks. Do not change the parent checkout. Leave changes for the lead to inspect; report the child branch, file list, tests, limitations, and whether changes are committed. Use isolated test resources; do not start or reuse the parent Docker stack.'}
 The lead/user will collect your report in this helper tab. Do not send input to a busy agent. Stop when done and remain available for follow-up. Your completion is not final feature verification.
 """
+        if from_lead:
+            text += ("\nThe lead assigned only this part of its task. Follow the same role limits and subscription settings; "
+                     "do not enable paid usage. Leave your evidence in this child conversation for the lead.\n")
         text += C.instructions(packet)
         promptfile = runtime / ("helper-" + token + ".json")
         write(
@@ -748,6 +794,7 @@ The lead/user will collect your report in this helper tab. Do not send input to 
                 base=base,
                 branch=branch,
                 pane_context=packet,
+                from_lead=from_lead,
             ),
         )
         labels = {
@@ -758,6 +805,7 @@ The lead/user will collect your report in this helper tab. Do not send input to 
             "repo-tools.role": "helper",
             "repo-tools.checkout": str(helper_root),
             "repo-tools.parent-checkout": str(target),
+            "repo-tools.helper-scope": scope_id,
             "repo-tools.agent": name,
         }
         if packet:
@@ -767,10 +815,9 @@ The lead/user will collect your report in this helper tab. Do not send input to 
             "hc",
             "run",
             "--bg",
-            "--keep",
+            *([] if from_lead else ["--keep", "--outlive-parent"]),
             "--parent",
             address,
-            "--outlive-parent",
             "--no-notify",
             "--name",
             "helper-" + key[:8] + "-" + token,
@@ -791,7 +838,7 @@ The lead/user will collect your report in this helper tab. Do not send input to 
             timeout=20,
         )
         print(
-            "Helper opened in this stream. Its own conversation contains its report. Coding helpers must be integrated and tested by the lead before review."
+            f"Opened helper-{key[:8]}-{token} under {address}. Its own conversation contains its report. Coding helpers must be integrated and tested by the lead before review."
         )
 
 
@@ -818,6 +865,12 @@ def helper_pane(path):
         argv = [binary, "--workspace", str(root), "--sandbox", "enabled"]
         if job["kind"] == "research":
             argv += ["--mode", "ask"]
+    if job.get("from_lead"):
+        # Herdr observes the actual agent as the root process. Once it exits
+        # there is no parked login shell to keep the child terminal alive.
+        env = R.review_env(job["agent"])
+        os.chdir(root)
+        return os.execvpe(binary, argv + [job["prompt"]], env)
     try:
         sp.run(argv + [job["prompt"]], cwd=root)
     except KeyboardInterrupt:
@@ -883,6 +936,7 @@ def main(argv=None):
         action="store_true",
         help="Validate/print helper context without launching anything",
     )
+    p.add_argument("--from-lead", action="store_true", help="Delegate a scoped child from the owning lead terminal")
     p.add_argument("--kind", choices=["research", "code"], default="research")
     p.add_argument("--token")
     p.add_argument("--step", type=int)
@@ -891,6 +945,7 @@ def main(argv=None):
         p.error("--retry-token is only for open")
     if a.action != "helper" and any(
         (
+            a.from_lead,
             a.preset,
             a.context_json,
             a.context_file,

@@ -168,7 +168,7 @@ def main():
         # Install shared Python/JS dependencies before their callers.
         changes.sort(
             key=lambda entry: entry[0].name
-            not in ("repo_operations.py", "operations.js")
+            not in ("repo_operations.py", "repo_delegation.py", "operations.js")
         )
         for destination, data, old, mode in changes:
             atomic_write(destination, data, mode)

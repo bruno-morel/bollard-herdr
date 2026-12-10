@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from pathlib import Path
+from repo_delegation import guidance as delegation_guidance
 import hashlib
 import json
 import os
@@ -89,6 +90,8 @@ Expected Git branch: {json.dumps(branch)}
 Handoff directory: {json.dumps(str(packet)) if packet else '(none selected)'}
 
 {role_rules[role]}
+
+{delegation_guidance(role, stream, herdr=False)}
 
 Read AGENTS.md and any more specific applicable repository instructions.
 Shared rules apply in both roles. The other role's section describes the other
