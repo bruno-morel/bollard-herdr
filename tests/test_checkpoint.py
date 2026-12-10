@@ -288,7 +288,11 @@ class Checkpoint(unittest.TestCase):
             N.R.git(tree, "push", "origin", "HEAD:main", "HEAD:refs/heads/codex/"+stream)
             if stream == "stale":
                 self.run_git("config","branch.codex/"+stream+".merge","refs/heads/main")
-                self.run_git("push",str(self.remote),":refs/heads/codex/"+stream)
+                # Simulate deletion elsewhere. Pushing from this checkout can also
+                # update its remote-tracking ref, defeating the stale-ref fixture.
+                sp.run(["git", "--git-dir", str(self.remote), "update-ref", "-d",
+                        "refs/heads/codex/" + stream, head], check=True)
+                self.assertFalse(self.run_git("ls-remote", "origin", "refs/heads/codex/" + stream))
                 self.assertEqual(N.shutdown.cached_stream_ref(tree,"origin",str(self.remote),stream,head),
                                  "refs/remotes/origin/codex/"+stream)
             (tree / "scratch").mkdir()
