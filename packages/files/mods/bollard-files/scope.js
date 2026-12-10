@@ -14,13 +14,14 @@ export function requestFile(context,path,lane=props()?.lane){
  const time=Date.now(),id=time.toString(36)+'-'+Math.random().toString(36).slice(2);
  const request={local:true,on:context.on,root:context.cwd,path,time,key:'ui:'+id};
  setShared(FILE_REQUESTS,{...(shared(FILE_REQUESTS)||{}),[lane]:request});
- setShared(VIEWS,{...(shared(VIEWS)||{}),[lane]:/\.(md|markdown|mdown|mkd|txt)$/i.test(path)?'read':'files'});
+ setShared(VIEWS,{...(shared(VIEWS)||{}),[lane]:/\.(md|markdown|mdown|mkd|txt|docx|odt|pdf)$/i.test(path)?'read':'files'});
  return request;
 }
 export function scopedRequest(){
  const c=laneConfig();if(!c)return null;
  const local=(shared(FILE_REQUESTS)||{})[props()?.lane];
- const requests=matching(terminals(),c).map(t=>{try{
+ const all=terminals(),lead=leadFor(all,c);
+ const requests=(lead?[lead]:[]).map(t=>{try{
   const r=JSON.parse(t.labels?.['repo-read.request']||'{}');
   if(r.v!==1||!/^[a-f0-9]{24}$/.test(r.id)||r.root!==c.cwd||typeof r.path!=='string'||r.path.startsWith('/')||r.path.split('/').includes('..')||r.path.includes('\0')||!Number.isFinite(r.time))return null;
   return {...r,address:t.address,key:t.address+':'+r.id};

@@ -12,6 +12,7 @@ import subprocess as sp
 import sys
 import time
 import urllib.request
+from repo_document import SUFFIXES as RICH_DOCS, extract as document_text
 
 MD = {'.md', '.markdown', '.mdown', '.mkd'}
 SELF = shlex.join([sys.executable, str(Path(__file__).resolve())])
@@ -194,6 +195,8 @@ HERDR_LIMIT = 512 * 1024
 
 
 def herdr_file(name):
+    from repo_file_io import safe
+    safe(ROOT, name)
     relative = Path(name)
     if relative.is_absolute() or '..' in relative.parts or not relative.parts:
         fail('use a repository-relative file path without ..')
@@ -203,6 +206,8 @@ def herdr_file(name):
         if path.is_symlink():
             fail('Herdr READ does not follow symlinks: ' + name)
     path = file_at(name)
+    if path.suffix.lower() in RICH_DOCS:
+        return {'root':str(ROOT),'path':str(path.relative_to(ROOT)),'text':document_text(path),'readonly':True}
     with path.open('rb') as f:
         data = f.read(HERDR_LIMIT + 1)
     if len(data) > HERDR_LIMIT:
@@ -224,7 +229,14 @@ def hc_json(*args):
 
 
 def herdr_show(name):
-    document = herdr_file(name)
+    from repo_file_io import safe
+    candidate = safe(ROOT, name)
+    if candidate.suffix.lower() in {'.png','.jpg','.jpeg','.gif','.webp','.heic','.heif','.tif','.tiff','.bmp'}:
+        if not candidate.is_file() or candidate.stat().st_size > 16*1024*1024:
+            fail('Image must exist in this checkout and be at most 16 MiB')
+        document = {'path':str(candidate.relative_to(ROOT))}
+    else:
+        document = herdr_file(name)
     terminal = os.environ['HC_TERMINAL_ID']
     record = hc_json('get', terminal)
     if record.get('state') != 'live':
@@ -247,7 +259,7 @@ def herdr_show(name):
         if result.get('id') == request['id']:
             if result.get('status') == 'shown':
                 place = 'TUI ' if result.get('viewer') == 'tui' else ''
-                view = 'Docs' if Path(document['path']).suffix.lower() in MD | {'.txt'} else 'Files'
+                view = 'Docs' if Path(document['path']).suffix.lower() in MD | {'.txt'} | RICH_DOCS else 'Files'
                 print('Opened in Herdr ' + place + view + ': ' + document['path'])
                 return
             if result.get('status') == 'error':

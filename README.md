@@ -88,3 +88,21 @@ Tested on macOS Apple Silicon and Intel. Linux is unverified; Windows is not
 supported. This is an independent project, not an official Herdr product.
 
 [Apache-2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+### Files and pictures in desktop conversations
+
+In a Bollard desktop stream, **Command-click** a worktree path such as
+`./docs/brief.md` to open it in that stream. Markdown, text, DOCX, ODT and
+text-based PDFs open in Docs. Word, OpenDocument and PDF previews are
+read-only text. Source files and raster images open in Files. Web links use
+your default browser. Relative links inside Markdown resolve from that document.
+
+Recent pictures from a live Codex or Claude chat appear as thumbnails in the
+stream header. Click one for a larger preview, or use **Conversation → Refresh
+conversation images** to check the recent history again. The terminal itself
+continues to show its original output. Previews use the clicked stream's host
+and worktree, including private Heeler photo uploads referenced by that chat.
+No model calls or additional polling are needed. Up to six unique images from
+the most recent 12 MiB of chat history are available, with three thumbnails
+in the header. Raster decoding and PDF text previews currently require macOS
+on the agent host.

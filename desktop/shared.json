@@ -65,5 +65,13 @@
   ],
   "activity.js": [
     "repo-portrait/activity.js"
+  ],
+  "conversation-links.js": [
+    "repo-portrait/conversation-links.js",
+    "repo-portrait-reader/conversation-links.js"
+  ],
+  "pictures.js": [
+    "repo-portrait/pictures.js",
+    "repo-portrait-reader/pictures.js"
   ]
 }

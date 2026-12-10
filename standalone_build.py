@@ -28,6 +28,8 @@ def plan(root=ROOT):
         if kind == "files":
             sources.update(
                 {
+                    "conversation-links.js": root / "desktop/shared/conversation-links.js",
+                    "pictures.js": root / "desktop/shared/pictures.js",
                     "reader.js": mods / "repo-portrait-reader/main.js",
                     "changes.js": mods / "repo-portrait-changes/main.js",
                     "files.js": root / "desktop/shared/files.js",

@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Display bounded raster previews from one checkout or one live chat. Read-only."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+import repo_reboot
+from repo_file_io import root, safe
+
+EXT = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic', '.heif', '.tiff', '.tif', '.bmp'}
+MAX_BYTES = 16 * 1024 * 1024
+HISTORY = 12 * 1024 * 1024
+MAX_ITEMS = 6
+
+
+def workspace_file(folder, name):
+    path = Path(name)
+    rel = str(path.relative_to(folder)) if path.is_absolute() else name
+    p = safe(folder, rel)
+    if p.suffix.lower() not in EXT or not p.is_file() or p.stat().st_size > MAX_BYTES:
+        raise ValueError('Choose a supported image of at most 16 MiB inside this worktree.')
+    return p
+
+
+def attached_file(folder, name):
+    try:
+        return workspace_file(folder, name)
+    except (ValueError, OSError, RuntimeError):
+        # Heeler uploads to a private temp folder on the *agent host*. Only
+        # structured chat references can use this exception to worktree scope.
+        path = Path(name)
+        if not path.is_absolute() or '..' in path.parts:
+            raise ValueError('Not a staged image')
+        for parent in {Path('/tmp'),Path(tempfile.gettempdir())}:
+            try:
+                rel = path.relative_to(parent)
+            except ValueError:
+                try:
+                    rel = path.relative_to(parent.resolve())
+                except ValueError:
+                    continue
+            if (len(rel.parts) != 3 or not re.fullmatch(r'heeler\.[a-zA-Z0-9]{8}',rel.parts[0])
+                    or not re.fullmatch('stage-'+repo_reboot.UUID,rel.parts[1])
+                    or rel.stem != 'image' or rel.suffix.lower() not in EXT):
+                continue
+            staged=safe(parent.resolve(),str(rel))
+            owner=staged.parent.parent.stat()
+            if owner.st_uid==os.getuid() and not owner.st_mode & 0o077 and staged.is_file() and staged.stat().st_size<=MAX_BYTES:
+                return staged
+        raise ValueError('Not a worktree or verified mobile attachment')
+
+
+def entries(record, folder):
+    """Prefer attachment fields. Markdown images may refer only to this checkout."""
+    payload = record.get('payload') or {}
+    items = []
+    def file(name):
+        if isinstance(name, str):
+            try:
+                p = attached_file(folder, name)
+                items.append((p.name, p))
+            except (ValueError, OSError, RuntimeError):
+                pass
+
+    def markdown(text):
+        if not isinstance(text,str) or '![' not in text:
+            return
+        from urllib.parse import unquote
+        for match in re.finditer(r'!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^()\s]+))\s*\)',text):
+            name=unquote(match[1] or match[2])
+            try:
+                p=workspace_file(folder,name)
+                items.append((p.name,p))
+            except (ValueError,OSError,RuntimeError):
+                pass
+
+    def embedded(data):
+        if isinstance(data, str) and re.match(r'^data:image/(?:png|jpeg|gif|webp|heic|heif);base64,', data, re.I):
+            items.append(('Attached image', data))
+
+    if record.get('type') == 'event_msg' and payload.get('type') == 'user_message':
+        for name in payload.get('local_images') or []:
+            file(name)
+        for data in payload.get('images') or []:
+            embedded(data)
+    if record.get('type') == 'event_msg' and payload.get('type') == 'agent_message':
+        markdown(payload.get('message'))
+    if record.get('type') == 'response_item':
+        if payload.get('type') == 'message' and payload.get('role') == 'assistant':
+            for part in payload.get('content') or []:
+                if isinstance(part,dict) and part.get('type')=='output_text':
+                    markdown(part.get('text'))
+        if payload.get('type') == 'message' and payload.get('role') == 'user':
+            for part in payload.get('content') or []:
+                if isinstance(part, dict) and part.get('type') == 'input_image':
+                    embedded(part.get('image_url'))
+        if payload.get('type') == 'function_call' and payload.get('name','').split('.')[-1] == 'view_image':
+            args = json.loads(payload.get('arguments') or '{}')
+            file(args.get('path'))
+    if record.get('type') == 'user':
+        parts = (record.get('message') or {}).get('content')
+        for part in parts if isinstance(parts,list) else []:
+            if isinstance(part,dict) and part.get('type') == 'image':
+                source = part.get('source') or {}
+                if source.get('type') == 'base64':
+                    embedded('data:'+str(source.get('media_type'))+';base64,'+str(source.get('data')))
+    return items
+
+
+def live_history(folder, address):
+    if not re.fullmatch('t[0-9a-z]+', address):
+        raise ValueError('Invalid terminal')
+    row = repo_reboot.terminal(address)
+    identity = repo_reboot.identity(row)
+    if not identity or not os.path.samefile(identity['root'], folder):
+        raise ValueError('The terminal no longer owns this worktree.')
+    processes = {int(p): (int(parent), Path(cmd).name) for p, parent, cmd in
+                 (line.split(None, 2) for line in repo_reboot.output('ps', '-axo', 'pid=,ppid=,comm=').splitlines())}
+    session = repo_reboot.conversation(row, identity, processes)
+    if not session or not session.get('history'):
+        raise ValueError('No open image history for this conversation.')
+    return session['chat'], Path(session['history'])
+
+
+def parse(line, folder):
+    try:
+        if not any(token in line for token in (b'![', b'local_images', b'input_image', b'view_image', b'"images"', b'"base64"')):
+            return []
+        return entries(json.loads(line), folder)
+    except (ValueError, AttributeError, KeyError, TypeError):
+        return []
+
+
+def recent(history, folder):
+    with history.open('rb') as f:
+        start = max(0, f.seek(0, 2) - HISTORY)
+        if start:
+            f.seek(start-1)
+            if f.read(1) != b'\n':
+                f.readline(HISTORY)
+            start = f.tell()
+        else:
+            f.seek(0)
+        lines = f.read(HISTORY).splitlines(keepends=True)
+        offset = f.tell()
+        result, seen = [], set()
+        for line in reversed(lines):
+            offset -= len(line)
+            for i, (name, value) in reversed(list(enumerate(parse(line, folder)))):
+                key = str(value) if isinstance(value,Path) else hashlib.sha256(value.encode()).hexdigest()
+                if key in seen:
+                    continue
+                seen.add(key)
+                result.append((dict(name=name, ref=f'{offset}-{i}'),value))
+                if len(result) >= MAX_ITEMS:
+                    return result
+        return result
+
+
+def get_item(history, folder, ref):
+    match = re.fullmatch(r'(\d{1,18})-(\d{1,4})',ref)
+    if not match:
+        raise ValueError('Invalid image reference')
+    offset, i = map(int,match.groups())
+    with history.open('rb') as f:
+        f.seek(max(0,offset-1))
+        if offset and f.read(1) != b'\n':
+            raise ValueError('Image reference has changed.')
+        line = f.readline(HISTORY + 1)
+    items = parse(line,folder) if len(line) <= HISTORY else []
+    if i >= len(items):
+        raise ValueError('Image is no longer available in this conversation.')
+    return items[i][1]
+
+
+def preview(value, size):
+    if size not in ('thumb','large'):
+        raise ValueError('Invalid preview size')
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)/'source'
+        if isinstance(value,Path):
+            with value.open('rb') as f:
+                raw = f.read(MAX_BYTES+1)
+        else:
+            raw = base64.b64decode(value.split(',',1)[1],validate=True)
+        if len(raw) > MAX_BYTES:
+            raise ValueError('Image exceeds the preview limit.')
+        p.write_bytes(raw)
+        def sips(*args):
+            result = subprocess.run(['/usr/bin/sips', *args],capture_output=True,text=True,timeout=12)
+            if result.returncode:
+                raise ValueError('macOS could not decode this image.')
+            return result.stdout
+        meta = sips('-g','format','-g','pixelWidth','-g','pixelHeight',str(p))
+        def prop(key):
+            m = re.search(r'^\s*'+key+r': (\S+)',meta,re.M)
+            return m[1] if m else ''
+        if prop('format') not in {'png','jpeg','gif','webp','heic','heif','tiff','bmp'}:
+            raise ValueError('Unsupported raster image format.')
+        w,h = int(prop('pixelWidth')),int(prop('pixelHeight'))
+        if min(w,h) <= 0 or w*h > 50_000_000:
+            raise ValueError('Image dimensions exceed preview limits.')
+        out = Path(d)/'preview.jpg'
+        sips('-Z',str(min(max(w,h),128 if size=='thumb' else 1920)),'-s','format','jpeg',
+             '-s','formatOptions','80',str(p),'--out',str(out))
+        if out.stat().st_size > 3*1024*1024:
+            raise ValueError('Preview exceeds the display limit.')
+        data=out.read_bytes()
+        return dict(digest=hashlib.sha256(data).hexdigest(), data=base64.b64encode(data).decode())
+
+
+def main(args):
+    folder = root()
+    if len(args)==3 and args[0]=='file':
+        return preview(workspace_file(folder,args[1]),args[2])
+    if (len(args)==2 and args[0]=='list') or (len(args)==3 and args[0]=='attached-path') or (len(args)==5 and args[0]=='item'):
+        chat,history = live_history(folder,args[1])
+        if args[0]=='attached-path':
+            # A link outside the repo must identify a *recent actual attachment*
+            # of this terminal, in Heeler's private staging area.
+            path=attached_file(folder,args[2])
+            for item,value in recent(history,folder):
+                if isinstance(value,Path) and value==path:
+                    return dict(chat=chat,item=item)
+            raise ValueError('This image is not a recent attachment of this chat.')
+        if args[0]=='list':
+            items=[]
+            for item,value in recent(history,folder):
+                if len(items)<3:
+                    try:
+                        item['preview']=preview(value,'thumb')
+                    except (ValueError, OSError, subprocess.SubprocessError):
+                        pass
+                items.append(item)
+            return dict(chat=chat,items=items)
+        if args[2] != chat:
+            raise ValueError('This terminal has changed conversations.')
+        return preview(get_item(history,folder,args[3]),args[4])
+    raise ValueError('Invalid image request')
+
+
+if __name__ == '__main__':
+    try:
+        print(json.dumps(main(sys.argv[1:])))
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
+        sys.exit(str(e))

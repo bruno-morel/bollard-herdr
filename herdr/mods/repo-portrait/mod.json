@@ -1,1 +1,1 @@
-{"place": "none", "title": "Portrait Studio / Work"}
+{"place": "none", "title": "Portrait Studio / Work", "link_handlers": [{"kind": "file", "pattern": ".+"}]}

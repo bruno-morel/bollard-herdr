@@ -1,3 +1,4 @@
+import {AttachmentStrip, PictureViewer} from './attachments.js';
 import {mobileRequests,publishViews,placeMobile} from './mobile-sync.js';
 import Move, {receiveMove} from './move.js';
 import {streamStatus} from './activity.js';
@@ -200,6 +201,8 @@ function lastStreamInWindow(tree, id) {
 
 export default class Portrait extends View {
   init(_p, cx) {
+    this.attachments = new AttachmentStrip();
+    this.started = Date.now();
     this.kind = props()?.kind || 'header';
     this.busy = false;
     this.error = '';
@@ -210,6 +213,7 @@ export default class Portrait extends View {
     this.splitAxis = null;
     this.separateWindow = false;
     const panel = {
+      picture: PictureViewer,
       move: Move,
       docker: Docker,
       tests: Tests,
@@ -837,7 +841,8 @@ export default class Portrait extends View {
         }, {
           icon: 'question',
           tone: tone === 'attention' ? 'attention' : null
-        }).w_full());
+        }).w_full())
+        .child(this.attachments.menu(c,lead,cx));
     }
     if (this.kind === 'actions') {
       const item = (id, label, action, role) => control(id, label, () => {
@@ -923,9 +928,10 @@ export default class Portrait extends View {
       this.seen.add(r.key);
       let ack = false;
       try {
-        ack = JSON.parse(terminals().find(t => t.address === r.address)?.labels?.['repo-read.result'] || '{}').id === r.id;
+        const result = JSON.parse(terminals().find(t => t.address === r.address)?.labels?.['repo-read.result'] || '{}');
+        ack = !r.local && result.id === r.id && (r.time < this.started || (result.viewer !== 'tui' && result.status === 'shown'));
       } catch {}
-      if (!ack) view(lane, /\.(md|markdown|mdown|mkd|txt)$/i.test(r.path) ? 'read' : 'files');
+      if (!ack) view(lane, /\.(md|markdown|mdown|mkd|txt|docx|odt|pdf)$/i.test(r.path) ? 'read' : 'files');
     }
     const key = c ? JSON.stringify([c.on, c.cwd]) : null,
       status = workflowForLane((shared('repo.flow-status') || {})[key], c);
@@ -965,6 +971,7 @@ export default class Portrait extends View {
         .tooltip([health.current, 'Last confirmed · ' + health.last, health.action, health.timing].join('\n'))
         .child(health.label))
       .child(div().flex_1().min_w(8))
+      .child(this.attachments.render(c,lead,cx))
       .child(control('view-agent', picked === 'questions' ? 'Questions' : 'Conversation', () => openOverlay({
         mod: 'repo-portrait',
         kind: 'popup',
