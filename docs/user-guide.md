@@ -398,6 +398,14 @@ when its terminal has focus.
 For transfer, safe removal and finishing merged work, see [Daily workflow](workflow.md).
 For installation, SSH and platform limits, see [Setup](setup.md).
 
+### Sharing open streams with iPhone and iPad
+
+On iPhone and iPad, choose **••• → Sync from desktop**. The gear menu has the same action when all streams are folded. Sync replaces this dashboard’s open streams with the selection last published by Herdr desktop. It saves the result, including an empty selection. Changes on the Mac only reach your dashboard when you sync again. If a configured Herdr host is still connecting, your current dashboard stays unchanged.
+
+On a wide display, the two accordion groups keep desktop windows together where possible. If all streams share a window, the groups follow its split. A folded phone shows the same streams in desktop order. You can change the split and open other conversations after syncing. Closing or replacing a view leaves the agent running.
+
+Opening another workstream from the mobile picker adds a **Place** button to the desktop window bar if the workstream is not already open there. Click it in the window you want and choose a split, a new window, or **Keep on mobile only**. The mobile menu also lets you request placement for the current conversation.
+
 ### Closing a workstream
 
 **Existing conversation** shows live conversations, including idle agents. A login shell left open after a reboot is hidden once Herdr reports that only the shell is running. Its worktree can still be opened from the worktree picker until you retire it.

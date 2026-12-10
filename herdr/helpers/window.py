@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Open an independent Herdr window on the same core; never launch an agent."""
-import argparse,copy,ctypes,fcntl,hashlib,json,os,re,shutil,subprocess as sp,sys,time
+import argparse,copy,ctypes,fcntl,hashlib,json,os,re,shutil,socket,subprocess as sp,sys,time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -264,11 +264,142 @@ def move_view(source,lane,packet):
  raise RuntimeError('Destination did not confirm the conversation. Original view preserved; check the destination before retrying.')
 
 
+# This bridge shares only view membership through the existing core subscription.
+# A terminal label includes its creation time so an address cannot be recycled.
+DESKTOP_MARK = 'bollard.desktop-open'
+MOBILE_REQUEST = 'bollard.mobile-open'
+DESKTOP_POSITION = 'bollard.desktop-position'
+
+def window_alive(home):
+ try:
+  with socket.socket(socket.AF_UNIX) as client:
+   client.settimeout(.3)
+   client.connect(str(home/'herdr-app.sock'))
+  return True
+ except OSError:return False
+
+def lane_positions(home,shared):
+ # Use the layout tree's visual order. A top-level split stays together when
+ # several nested desktop lanes have to share one mobile accordion.
+ displayed=shared.get('repo.portrait.displayed') or {}
+ name=shared.get('layout','')
+ tree=load(home/'layouts'/(name+'.json'),{}) if name and Path(name).name==name else {}
+ root=find(tree or {},'portrait-streams') or {}
+ positions={}
+ def visit(node,section):
+  ident=node.get('id','')
+  if ident.endswith('-lane') and ident[:-5] in displayed:
+   positions[ident[:-5]]=section
+   return
+  for child in node.get('children',[]):visit(child,section)
+ # Desktop can wrap a split in a single child after moving/removing a lane.
+ # Descend to the first actual split before assigning its child groups.
+ while len(root.get('children',[]))==1 and not root.get('id','').endswith('-lane'):
+  root=root['children'][0]
+ if root.get('id','').endswith('-lane'):visit(root,0)
+ else:
+  for index,node in enumerate(root.get('children',[])):visit(node,index)
+ for lane in displayed:
+  if lane not in positions:positions[lane]=len(positions)
+ return positions
+
+def stream_views(origin):
+ views={}
+ window=0
+ for home in [origin,*sorted((origin/'screens').glob('*'))]:
+  if not home.is_dir() or home.is_symlink():continue
+  if home!=origin and (load(home/'repo-window.json',{}) or {}).get('origin')!=str(origin):continue
+  if not window_alive(home):continue
+  shared=load(home/'shared.json',{}) or {}
+  displayed=shared.get('repo.portrait.displayed') or {}
+  count=0
+  for lane,section in lane_positions(home,shared).items():
+   c=displayed[lane]
+   if not isinstance(c,dict):continue
+   a=c.get('terminal')
+   if valid_address(a) and c.get('role') in ('studio','work') and c.get('cwd') and c.get('stream'):
+    if a not in views:
+     views[a]=[c['cwd'],c['stream'],c['role'],c.get('created'),[window,section,count]]
+     count+=1
+  if count:window+=1
+ return views
+
+def valid_address(a):
+ return isinstance(a,str) and bool(re.fullmatch(r'(?:[\w.@:-]+/)?t[0-9a-z]+',a))
+
+def core(*args):
+ command=shutil.which('hc') or str(Path.home()/'.local/bin/hc')
+ result=sp.run([command,'--json',*args],capture_output=True,text=True,timeout=10)
+ if result.returncode:
+  try:error=json.loads(result.stdout or result.stderr).get('error',{})
+  except ValueError:error={}
+  if args[0]=='get' and error.get('kind')=='not_found':return {}
+  raise RuntimeError('Could not reach the workstream host.')
+ return json.loads(result.stdout) if args[0]=='get' else None
+
+def stream_identity(row):
+ labels=row.get('labels') or {}
+ if row.get('state')=='live' and not row.get('parent') and type(row.get('created_ms')) is int:
+  return [labels.get('repo-tools.checkout'),labels.get('repo-tools.stream'),labels.get('repo-tools.role')]
+
+def sync_desktop(source,action,request):
+ origin=Path((load(source/'repo-window.json',{}) or {}).get('origin',str(source))).resolve()
+ path=origin/'bollard-mobile-views.json'
+ with (origin/'bollard-mobile-views.lock').open('a') as guard:
+  fcntl.flock(guard,fcntl.LOCK_EX)
+  views=stream_views(origin)
+  state=load(path,{}) or {}
+  original=copy.deepcopy(state)
+  pending=False
+  known=state.setdefault('published',{})
+  if action=='publish-views':
+   # Only contact a terminal when it enters/leaves the union of live windows.
+   for address in sorted(set(known)|set(views)):
+    if address in views and known.get(address,{}).get('view')==views[address]:continue
+    try:
+     row=core('get',address)
+     stamp=str(row.get('created_ms'))
+     labels=row.get('labels') or {}
+     if address in views and stream_identity(row)==views[address][:3] and (views[address][3] is None or views[address][3]==row.get('created_ms')):
+      args=[DESKTOP_MARK+'='+stamp,DESKTOP_POSITION+'='+':'.join(map(str,[stamp,*views[address][4]]))]
+      if labels.get(MOBILE_REQUEST):args.append(MOBILE_REQUEST+'=')
+      core('label',address,*args)
+      known[address]=dict(view=views[address],created=stamp)
+     elif address in known:
+      if labels.get(DESKTOP_MARK)==known[address]['created']==stamp:core('label',address,DESKTOP_MARK+'=',DESKTOP_POSITION+'=')
+      del known[address]
+    except (TimeoutError,sp.TimeoutExpired,RuntimeError,OSError):
+     # Keep this entry unchanged so the next refresh retries the failed host.
+     pending=True
+  else:
+   address,token=request.get('address'),request.get('token','')
+   if not valid_address(address) or not re.fullmatch(r'[0-9]+:[a-fA-F0-9-]{36}',token):
+    raise ValueError('Invalid placement request.')
+   row=core('get',address); labels=row.get('labels') or {}; identity=stream_identity(row)
+   if (not identity or not all(identity) or identity[2] not in ('studio','work') or
+       labels.get(MOBILE_REQUEST)!=token or str(row.get('created_ms'))!=token.split(':')[0]):
+    raise ValueError('The placement request has changed. Check the stream again.')
+   if action=='claim-view' and (views.get(address) or [])[:3]!=identity:
+    claim=state.get('claim',{}).get(address,{})
+    if claim.get('token')==token and time.time()-claim.get('at',0)<30:
+     raise ValueError('This request is already being placed in another window.')
+    state.setdefault('claim',{})[address]=dict(at=time.time(),token=token)
+   else:
+    core('label',address,MOBILE_REQUEST+'=')
+    return {'place':False}
+  state['claim']={k:v for k,v in state.get('claim',{}).items() if time.time()-v['at']<30}
+  if state!=original:
+   temp=path.with_suffix('.tmp');save(temp,state);temp.replace(path)
+  if pending:raise RuntimeError('Some workstream hosts could not be synced. Desktop will retry.')
+  return {'place':action=='claim-view'}
+
+
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('action',choices=['open','focus-agent','list-windows','move-view']);p.add_argument('--source',type=Path,required=True);p.add_argument('--lane');p.add_argument('--context',type=json.loads);a=p.parse_args()
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('action',choices=['open','focus-agent','list-windows','move-view','publish-views','claim-view','dismiss-view']);p.add_argument('--source',type=Path,required=True);p.add_argument('--lane');p.add_argument('--context',type=json.loads);a=p.parse_args()
  if a.action=='open' and not a.lane:p.error('--lane is required for open')
  source=a.source.resolve()
- if a.action=='list-windows':result=list_windows(source)
+ if a.action in ('publish-views','claim-view','dismiss-view'):result=sync_desktop(source,a.action,a.context or {})
+ elif a.action=='list-windows':result=list_windows(source)
  elif a.action=='move-view':result=move_view(source,a.lane,a.context or {})
  elif a.action=='focus-agent':result=focus_agent(source,a.context or {})
  else:result=open_window(source,a.lane,a.context)

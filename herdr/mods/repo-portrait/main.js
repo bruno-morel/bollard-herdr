@@ -1,3 +1,4 @@
+import {mobileRequests,publishViews,placeMobile} from './mobile-sync.js';
 import Move, {receiveMove} from './move.js';
 import {streamStatus} from './activity.js';
 import {attentionRows,focusAttention,requestAttention} from './attention.js';
@@ -204,6 +205,7 @@ export default class Portrait extends View {
     this.error = '';
     this.seen = new Set();
     this.polling = false;
+    this.placementToken=props()?.token;
     this.agentStates = {};
     this.splitAxis = null;
     this.separateWindow = false;
@@ -435,6 +437,8 @@ export default class Portrait extends View {
     cx.spawn(async cx => {
       try {
         this.closeFinishedStreams(cx);
+        try { await publishViews(this,shared('repo.portrait.displayed')||{}); this.syncError=''; }
+        catch(e) { this.syncError=String(e); }
         await refreshStatuses(shared(KEY) || {});
         this.closeFinishedStreams(cx);
       } finally {
@@ -470,7 +474,7 @@ export default class Portrait extends View {
     // after restarting a conversation. Other windows use this for navigation.
     const displayed = Object.fromEntries(laneIds(current).map(lane => {
       const c=laneConfig(lane), lead=leadFor(terminals(),c);
-      return [lane,{...c,terminal:lead?.address||null}];
+      return [lane,{...c,terminal:lead?.address||null,created:lead?.created_ms??null}];
     }));
     if(JSON.stringify(shared('repo.portrait.displayed'))!==JSON.stringify(displayed))
       setShared('repo.portrait.displayed',displayed);
@@ -610,6 +614,30 @@ export default class Portrait extends View {
         })))
         .child(div().text_size(11).text_color(t.muted).child('Stage reports show activity. Only verification confirms the saved checkpoint.'));
     }
+    if (this.kind === 'mobile-placement') {
+      const pending=mobileRequests(terminals());
+      const request=pending.find(r=>r.token===this.placementToken);
+      let el=v_flex().p(12).gap(6).bg(t.surface).text_color(t.foreground)
+        .child(div().font_semibold().child(request?'Where should '+request.name+' open?':'Streams opened on mobile'));
+      const place=(choice,target,cx)=>{
+        if(this.busy)return;
+        this.busy=true;this.error='';cx.notify();
+        cx.spawn(async cx=>{try{await placeMobile(request,choice,target,p.overlay);}
+          catch(e){this.error=String(e);}finally{this.busy=false;cx.notify();}});
+      };
+      if(!request)el=el.children(pending.map(r=>control('mobile-'+r.address,r.name+' · '+r.role,(_e,cx)=>{this.placementToken=r.token;cx.notify();})))
+        .when(!pending.length,e=>e.child('No streams waiting for placement.'));
+      else {
+        el=el.child(control('mobile-window','In a new window',(_e,cx)=>place('window',null,cx)));
+        for(const id of laneIds(layout())){
+          const name=laneConfig(id)?.stream || 'empty stream';
+          for(const [axis,label] of [['row','Beside '],['column','Below ']])
+            el=el.child(control('mobile-'+id+axis,label+name,(_e,cx)=>place(axis,id,cx)));
+        }
+        el=el.child(control('mobile-dismiss','Keep on mobile only',(_e,cx)=>place('dismiss',null,cx)));
+      }
+      return el.when(!!this.error,e=>e.child(div().text_color(t.blocked).child(this.error)));
+    }
     if (this.kind === 'attention') {
       const waiting=attentionRows(terminals());
       return v_flex().p(10).gap(5).bg(t.background).text_color(t.foreground)
@@ -621,9 +649,12 @@ export default class Portrait extends View {
     }
     if (this.kind === 'manager') {
       this.sync();
-      const waiting=attentionRows(terminals());
+      const waiting=attentionRows(terminals()), placements=mobileRequests(terminals());
       return h_flex().size_full().pl(85).pr(10).gap(8).items_center().bg(t.chrome)
         .child(div().flex_1().text_size(13).font_semibold().text_color(t.foreground).child(this.error || p.windowTitle || 'Studio / Work · Portrait'))
+        .when(!!placements.length,e=>e.child(control('portrait-mobile',placements.length===1?'Place '+placements[0].name:placements.length+' mobile streams to place',
+          ()=>openOverlay({mod:'repo-portrait',kind:'popup',width:390,props:{kind:'mobile-placement',token:placements.length===1?placements[0].token:null}}),{icon:'columns',dropdown:true})))
+        .when(!!this.syncError,e=>e.child(div().text_size(11).tooltip(this.syncError).child('Stream sync unavailable')))
         .child(control('portrait-attention',waiting.length ? waiting.length+' agent'+(waiting.length===1?' needs':'s need')+' you' : 'All caught up',()=>{
           if(waiting.length===1)requestAttention(waiting[0]);
           else openOverlay({mod:'repo-portrait',kind:'popup',width:430,props:{kind:'attention'}});
@@ -1149,7 +1180,7 @@ export default class Portrait extends View {
       run('layout.set', {
         layout: tree
       });
-      for (const key of [KEY, VIEWS, INFO, 'repo.portrait.shutdown', 'repo.portrait.browser', 'repo.portrait.questions']) {
+      for (const key of [KEY, VIEWS, INFO, 'repo.portrait.displayed', 'repo.portrait.shutdown', 'repo.portrait.browser', 'repo.portrait.questions']) {
         setShared(key, withoutLaneState(shared(key), id));
       }
       setShared('repo.portrait.unsaved', withoutLaneState(shared('repo.portrait.unsaved'), id, true));

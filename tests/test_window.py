@@ -9,6 +9,88 @@ from unittest.mock import patch, Mock
 import window_helper as W
 
 class Windows(unittest.TestCase):
+    def test_mobile_membership_unions_live_windows_and_never_sends_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve(); child=root/'screens/second'; dead=root/'screens/closed'
+            context=dict(terminal='box/t1',cwd='/one',stream='sample',role='work')
+            for home in (root,child,dead):
+                W.save(home/'shared.json',{'repo.portrait.displayed':{'top':dict(context,terminal='box/t2') if home==dead else context}})
+                if home!=root:W.save(home/'repo-window.json',{'origin':str(root)})
+            (root/'screens'/'second.lock').touch()
+            labels={'repo-tools.checkout':'/one','repo-tools.stream':'sample','repo-tools.role':'work'}
+            row={'address':'box/t1','state':'live','created_ms':12,'labels':labels}
+            def core(cmd,address,*args):
+                self.assertEqual(address,'box/t1')
+                if cmd=='get':return row
+                self.assertEqual(cmd,'label')
+                for change in args:
+                    key,val=change.split('=',1)
+                    if val:labels[key]=val
+                    else:labels.pop(key,None)
+            with patch.object(W,'window_alive',side_effect=lambda p:p!=dead),patch.object(W,'core',side_effect=core) as api:
+                W.sync_desktop(root,'publish-views',{})
+                self.assertEqual(labels[W.DESKTOP_MARK],'12')
+                self.assertEqual(labels[W.DESKTOP_POSITION],'12:0:0:0')
+                W.save(root/'shared.json',{'repo.portrait.displayed':{}})
+                count=api.call_count
+                W.sync_desktop(child,'publish-views',{})
+                self.assertEqual(api.call_count,count)
+                W.save(child/'shared.json',{'repo.portrait.displayed':{}})
+                W.sync_desktop(root,'publish-views',{})
+                self.assertNotIn(W.DESKTOP_MARK,labels)
+                self.assertEqual(api.call_count-count,2)
+
+    def test_mobile_positions_use_window_and_nested_lane_order_once_per_stream(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); child=root/'screens/second'
+            def lane(name):
+                return {'id':name+'-lane'}
+            for home,pairs in [(root,[('b','t2'),('c','t3'),('a','t1')]),(child,[('same','t1'),('d','t4')])]:
+                W.save(home/'shared.json',{'layout':'demo','repo.portrait.displayed':{
+                    key:dict(terminal=address,cwd='/repo',stream=key,role='work',created=1) for key,address in pairs}})
+            W.save(child/'repo-window.json',{'origin':str(root)})
+            W.save(root/'layouts/demo.json',{'id':'portrait-streams','children':[{'children':[
+                {'children':[lane('a'),lane('b')]},lane('c')]}]})
+            with patch.object(W,'window_alive',return_value=True):
+                views=W.stream_views(root)
+            self.assertEqual([(a,v[4]) for a,v in views.items()],[
+                ('t1',[0,0,0]),('t2',[0,0,1]),('t3',[0,1,2]),('t4',[1,1,0])])
+
+    def test_mobile_sync_keeps_progress_when_another_host_is_offline(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            view=['/demo','demo','studio',12,[0,0,0]]
+            views={'a/t1':view,'z/t2':view}
+            row={'state':'live','created_ms':12,'labels':{'repo-tools.role':'studio',
+                 'repo-tools.stream':'demo','repo-tools.checkout':'/demo'}}
+            def core(action,address,*args):
+                if address=='a/t1':raise RuntimeError('host offline')
+                if action=='get':return row
+            with patch.object(W,'stream_views',return_value=views),patch.object(W,'core',side_effect=core) as api:
+                with self.assertRaisesRegex(RuntimeError,'will retry'):W.sync_desktop(root,'publish-views',{})
+                self.assertEqual(set(W.load(root/'bollard-mobile-views.json')['published']),{'z/t2'})
+                api.reset_mock();api.side_effect=None;api.return_value=row
+                W.sync_desktop(root,'publish-views',{})
+                self.assertEqual([c.args[1] for c in api.call_args_list],['a/t1','a/t1'])
+                self.assertEqual(set(W.load(root/'bollard-mobile-views.json')['published']),set(views))
+
+    def test_mobile_placement_checks_live_incarnation_and_serializes_window_choices(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); token='12:4a54a93b-9cd4-46d3-88d7-d0021b9494ac'
+            req={'address':'box/t1','token':token}
+            row={'state':'live','created_ms':12,'labels':{'repo-tools.role':'studio',
+                 'repo-tools.stream':'sample','repo-tools.checkout':'/demo',W.MOBILE_REQUEST:token}}
+            with patch.object(W,'stream_views',return_value={}) as views,patch.object(W,'core',return_value=row) as api:
+                self.assertTrue(W.sync_desktop(root,'claim-view',req)['place'])
+                with self.assertRaisesRegex(ValueError,'another window'):W.sync_desktop(root,'claim-view',req)
+                row['created_ms']=13
+                with self.assertRaisesRegex(ValueError,'changed'):W.sync_desktop(root,'dismiss-view',req)
+                row['created_ms']=12
+                views.return_value={'box/t1':['/demo','sample','studio']}
+                self.assertFalse(W.sync_desktop(root,'claim-view',req)['place'])
+                self.assertEqual(api.call_args.args,('label','box/t1',W.MOBILE_REQUEST+'='))
+                self.assertFalse(W.sync_desktop(root,'dismiss-view',req)['place'])
+
     def test_long_stream_names_use_short_socket_safe_profile(self):
         with tempfile.TemporaryDirectory(dir='/tmp') as d:
             root=Path(d)
