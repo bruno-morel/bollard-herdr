@@ -1,4 +1,5 @@
-import {AttachmentStrip, PictureViewer} from './attachments.js';
+import Transcript from './transcript.js';
+import {AttachmentStrip, PictureViewer, inlineChat} from './attachments.js';
 import {mobileRequests,publishViews,placeMobile} from './mobile-sync.js';
 import Move, {receiveMove} from './move.js';
 import {streamStatus} from './activity.js';
@@ -22,6 +23,7 @@ import {
   laneIds,
   findNode,
   ensureConversation,
+  setInlineConversation,
   fillInfoColumn,
   bindQuestion
 } from './stream-tree.js';
@@ -214,6 +216,7 @@ export default class Portrait extends View {
     this.separateWindow = false;
     const panel = {
       picture: PictureViewer,
+      transcript: Transcript,
       move: Move,
       docker: Docker,
       tests: Tests,
@@ -510,6 +513,7 @@ export default class Portrait extends View {
         body.content = content;
         changed = true;
       }
+      if(setInlineConversation(copy,lane,inlineChat(lane,c,lead)))changed=true;
       const dock = find(copy, lane + '-views'),
         stack = dock,
         hide = !selected[lane];

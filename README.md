@@ -97,12 +97,15 @@ text-based PDFs open in Docs. Word, OpenDocument and PDF previews are
 read-only text. Source files and raster images open in Files. Web links use
 your default browser. Relative links inside Markdown resolve from that document.
 
-Recent pictures from a live Codex or Claude chat appear as thumbnails in the
-stream header. Click one for a larger preview, or use **Conversation → Refresh
-conversation images** to check the recent history again. The terminal itself
-continues to show its original output. Previews use the clicked stream's host
-and worktree, including private Heeler photo uploads referenced by that chat.
-No model calls or additional polling are needed. Up to six unique images from
-the most recent 12 MiB of chat history are available, with three thumbnails
-in the header. Raster decoding and PDF text previews currently require macOS
-on the agent host.
+In a live Codex or Claude stream with pictures, the conversation shows each
+supported picture with its message. Click a picture to enlarge it. **Actual
+size** opens the original at full resolution so you can scroll through the details.
+The terminal below the messages stays available for typing and approvals.
+Drag the divider to resize it, or choose **Conversation → Use full terminal**.
+
+The header keeps three thumbnails for quick access. The Conversation menu lists
+up to six recent pictures and can refresh them. **Earlier messages** pages back
+through the conversation. Previews use the stream’s host and worktree, including
+private Heeler photo uploads referenced by that chat. Updates follow agent state
+changes. Raster decoding and PDF text previews currently require macOS on the
+agent host.

@@ -9,13 +9,15 @@ import re
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple, Union
+from urllib.parse import unquote
 
 import repo_reboot
 from repo_file_io import root, safe
 
 EXT = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic', '.heif', '.tiff', '.tif', '.bmp'}
 MAX_BYTES = 16 * 1024 * 1024
-HISTORY = 12 * 1024 * 1024
+HISTORY = 24 * 1024 * 1024  # One complete supported base64 image plus message framing.
 MAX_ITEMS = 6
 
 
@@ -56,61 +58,141 @@ def attached_file(folder, name):
         raise ValueError('Not a worktree or verified mobile attachment')
 
 
-def entries(record, folder):
-    """Prefer attachment fields. Markdown images may refer only to this checkout."""
+class Picture(NamedTuple):
+    name: str
+    source: Union[str, Path]
+
+
+# Only user-visible message fields are rendered. Tool arguments, reasoning,
+# system/developer messages and provider metadata never become chat text.
+def message(record, folder):
+    if not isinstance(record, dict):
+        return None
+    kind = record.get('type')
     payload = record.get('payload') or {}
-    items = []
-    def file(name):
-        if isinstance(name, str):
-            try:
-                p = attached_file(folder, name)
-                items.append((p.name, p))
-            except (ValueError, OSError, RuntimeError):
-                pass
+    blocks = []
+    def text(value):
+        if isinstance(value, str) and value:
+            blocks.append(value)
 
-    def markdown(text):
-        if not isinstance(text,str) or '![' not in text:
+    def file(name, staged=False):
+        try:
+            path = (attached_file if staged else workspace_file)(folder, name)
+        except (ValueError, OSError, RuntimeError, TypeError):
+            return False
+        blocks.append(Picture(path.name, path))
+        return True
+
+    def markdown(value):
+        if not isinstance(value, str):
             return
-        from urllib.parse import unquote
-        for match in re.finditer(r'!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^()\s]+))\s*\)',text):
-            name=unquote(match[1] or match[2])
-            try:
-                p=workspace_file(folder,name)
-                items.append((p.name,p))
-            except (ValueError,OSError,RuntimeError):
-                pass
+        start = 0
+        for match in IMAGE_MARKDOWN.finditer(value):
+            text(value[start:match.start()])
+            if not file(unquote(match[1] or match[2])):
+                text(match[0])
+            start = match.end()
+        text(value[start:])
 
-    def embedded(data):
-        if isinstance(data, str) and re.match(r'^data:image/(?:png|jpeg|gif|webp|heic|heif);base64,', data, re.I):
-            items.append(('Attached image', data))
+    def embedded(value):
+        if (isinstance(value, str) and len(value) <= MAX_BYTES * 4 // 3 + 64
+                and re.match(r'^data:image/(?:png|jpeg|gif|webp|heic|heif);base64,', value, re.I)):
+            blocks.append(Picture('Attached image', value))
 
-    if record.get('type') == 'event_msg' and payload.get('type') == 'user_message':
-        for name in payload.get('local_images') or []:
-            file(name)
-        for data in payload.get('images') or []:
-            embedded(data)
-    if record.get('type') == 'event_msg' and payload.get('type') == 'agent_message':
-        markdown(payload.get('message'))
-    if record.get('type') == 'response_item':
-        if payload.get('type') == 'message' and payload.get('role') == 'assistant':
-            for part in payload.get('content') or []:
-                if isinstance(part,dict) and part.get('type')=='output_text':
+    def claude_image(part):
+        src = part.get('source') or {}
+        if src.get('type') == 'base64' and isinstance(src.get('data'), str):
+            embedded('data:' + str(src.get('media_type')) + ';base64,' + src['data'])
+
+    role = None
+    if kind == 'event_msg' and payload.get('type') == 'item_completed':
+        item = payload.get('item') or {}
+        item_type = item.get('type')
+        role = {'UserMessage': 'You', 'AgentMessage': 'Agent', 'ImageView': 'Viewed image',
+                'ImageGeneration': 'Generated image'}.get(item_type)
+        if item_type in ('UserMessage', 'AgentMessage'):
+            for part in item.get('content') or []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get('type') in ('text', 'output_text', 'Text'):
                     markdown(part.get('text'))
-        if payload.get('type') == 'message' and payload.get('role') == 'user':
-            for part in payload.get('content') or []:
-                if isinstance(part, dict) and part.get('type') == 'input_image':
+                elif part.get('type') == 'local_image':
+                    file(part.get('path'), staged=True)
+                elif part.get('type') == 'image':
                     embedded(part.get('image_url'))
-        if payload.get('type') == 'function_call' and payload.get('name','').split('.')[-1] == 'view_image':
-            args = json.loads(payload.get('arguments') or '{}')
-            file(args.get('path'))
-    if record.get('type') == 'user':
-        parts = (record.get('message') or {}).get('content')
-        for part in parts if isinstance(parts,list) else []:
-            if isinstance(part,dict) and part.get('type') == 'image':
-                source = part.get('source') or {}
-                if source.get('type') == 'base64':
-                    embedded('data:'+str(source.get('media_type'))+';base64,'+str(source.get('data')))
-    return items
+        elif item_type == 'ImageView':
+            file(item.get('path'), staged=True)
+        elif item_type == 'ImageGeneration':
+            file(item.get('saved_path') or item.get('savedPath'))
+    elif kind == 'event_msg' and payload.get('type') == 'user_message':
+        role = 'You'
+        markdown(payload.get('message'))
+        for name in payload.get('local_images') or []:
+            file(name, staged=True)
+        for value in payload.get('images') or []:
+            embedded(value)
+    elif kind == 'event_msg' and payload.get('type') == 'agent_message':
+        role = 'Agent'
+        markdown(payload.get('message'))
+    elif kind == 'response_item' and payload.get('type') == 'message':
+        role = {'user': 'You', 'assistant': 'Agent'}.get(payload.get('role'))
+        if not role:
+            return None
+        for part in payload.get('content') or []:
+            if not isinstance(part, dict):
+                continue
+            if role == 'Agent' and part.get('type') == 'output_text':
+                markdown(part.get('text'))
+            elif role == 'You' and part.get('type') == 'input_image':
+                embedded(part.get('image_url'))
+            elif role == 'You' and part.get('type') == 'input_text':
+                markdown(part.get('text'))
+    elif kind == 'response_item' and payload.get('type') == 'function_call' and payload.get('name', '').split('.')[-1] == 'view_image':
+        role = 'Viewed image'
+        args = json.loads(payload.get('arguments') or '{}')
+        file(args.get('path'), staged=True)
+    elif kind == 'response_item' and payload.get('type') == 'function_call_output':
+        role = 'Tool result'
+        output = payload.get('output')
+        for part in output if isinstance(output, list) else []:
+            if isinstance(part, dict) and part.get('type') == 'input_image':
+                embedded(part.get('image_url'))
+    elif kind == 'event_msg' and payload.get('type') == 'image_generation_end':
+        role = 'Generated image'
+        file(payload.get('saved_path'))
+    elif kind in ('assistant', 'user') and not record.get('isMeta'):
+        role = 'Agent' if kind == 'assistant' else 'You'
+        content = (record.get('message') or {}).get('content')
+        if isinstance(content, str):
+            markdown(content)
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get('type') == 'text':
+                    markdown(part.get('text'))
+                elif part.get('type') == 'image':
+                    claude_image(part)
+                elif part.get('type') == 'tool_result':
+                    for child in part.get('content') or []:
+                        if isinstance(child, dict) and child.get('type') == 'image':
+                            claude_image(child)
+                            role = 'Tool result'
+    if not role or not blocks:
+        return None
+    if role == 'You' and isinstance(blocks[0], str) and blocks[0].lstrip().startswith(CONTEXT_PREFIXES):
+        return None
+    return role, blocks
+
+
+IMAGE_MARKDOWN = re.compile(r'!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^()\s]+(?:\([^()\n]*\)[^()\s]*)*))\s*\)')
+CONTEXT_PREFIXES = ('<environment_context>', '<user_instructions>', '# AGENTS.md instructions', '<system-reminder>')
+PAGE_ROWS = 32
+
+
+def entries(record, folder):
+    row = message(record, folder)
+    return [block for block in row[1] if isinstance(block, Picture)] if row else []
 
 
 def live_history(folder, address):
@@ -130,37 +212,107 @@ def live_history(folder, address):
 
 def parse(line, folder):
     try:
-        if not any(token in line for token in (b'![', b'local_images', b'input_image', b'view_image', b'"images"', b'"base64"')):
+        if not any(token in line for token in (b'![', b'local_images', b'input_image', b'view_image', b'"images"', b'"base64"', b'image_generation_end', b'ImageView', b'ImageGeneration', b'local_image', b'image_url')):
             return []
         return entries(json.loads(line), folder)
     except (ValueError, AttributeError, KeyError, TypeError):
         return []
 
 
-def recent(history, folder):
+def history_window(history, before=None):
     with history.open('rb') as f:
-        start = max(0, f.seek(0, 2) - HISTORY)
-        if start:
-            f.seek(start-1)
+        end = f.seek(0, 2)
+        if before is not None:
+            if not re.fullmatch(r'[0-9]{1,18}', before) or not 0 < int(before) <= end:
+                raise ValueError('Invalid history position')
+            end = int(before)
+            f.seek(end - 1)
             if f.read(1) != b'\n':
-                f.readline(HISTORY)
-            start = f.tell()
-        else:
-            f.seek(0)
-        lines = f.read(HISTORY).splitlines(keepends=True)
-        offset = f.tell()
-        result, seen = [], set()
-        for line in reversed(lines):
-            offset -= len(line)
-            for i, (name, value) in reversed(list(enumerate(parse(line, folder)))):
-                key = str(value) if isinstance(value,Path) else hashlib.sha256(value.encode()).hexdigest()
-                if key in seen:
-                    continue
-                seen.add(key)
-                result.append((dict(name=name, ref=f'{offset}-{i}'),value))
-                if len(result) >= MAX_ITEMS:
-                    return result
-        return result
+                raise ValueError('Conversation history has changed.')
+        start = max(0, end - HISTORY)
+        f.seek(start)
+        data = f.read(end - start)
+        if start:
+            f.seek(start - 1)
+            if f.read(1) != b'\n':
+                first = data.find(b'\n')
+                if first == -1:
+                    # Find the beginning of the oversized record without buffering it.
+                    while start:
+                        count = min(start, 65536)
+                        start -= count
+                        f.seek(start)
+                        index = f.read(count).rfind(b'\n')
+                        if index >= 0:
+                            return [], start + index + 1
+                    return [], 0
+                start += first + 1
+                data = data[first + 1:]
+        return data.splitlines(keepends=True), start
+
+
+def recent(history, folder):
+    lines, start = history_window(history)
+    offset = start + sum(map(len, lines))
+    result, seen = [], set()
+    for line in reversed(lines):
+        offset -= len(line)
+        for i, (name, value) in reversed(list(enumerate(parse(line, folder)))):
+            key = str(value) if isinstance(value,Path) else hashlib.sha256(value.encode()).hexdigest()
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append((dict(name=name, ref=f'{offset}-{i}'),value))
+            if len(result) >= MAX_ITEMS:
+                return result
+    return result
+
+
+def messages(history, folder, before=None):
+    lines, start = history_window(history, before)
+    offset = start + sum(map(len, lines))
+    rows = []
+    previous = None
+    cursor = start
+    for line in reversed(lines):
+        offset -= len(line)
+        if not line.endswith(b'\n'):
+            continue
+        try:
+            record = json.loads(line)
+            parsed = message(record, folder)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            continue
+        if not parsed:
+            continue
+        role, parts = parsed
+        blocks, index = [], 0
+        for part in parts:
+            if isinstance(part, Picture):
+                blocks.append(dict(ref=f'{offset}-{index}', name=part.name))
+                index += 1
+            elif part.strip() and not re.fullmatch(r'\s*(?:</?image[^>]*>|<<ImageDisplayed>>)\s*', part):
+                blocks.append(dict(text=part[:32000] + ('…' if len(part) > 32000 else '')))
+        if not blocks:
+            continue
+        row = dict(id=str(offset), role=role, blocks=blocks)
+        signature = (role, [b['text'].strip() for b in blocks if 'text' in b])
+        payload = record.get('payload') or {}
+        kind = payload.get('type') if record['type']=='event_msg' else record['type']
+        codex = {'item_completed', 'user_message', 'agent_message', 'response_item'}
+        # Codex writes both an event and a response item for the same message.
+        # Merge only adjacent opposite representations, keeping original image refs.
+        if previous and kind in codex and previous[0].issubset(codex) and kind not in previous[0] and signature == previous[1]:
+            if index > previous[2]:
+                rows[-1] = row
+            previous = previous[0] | {kind}, signature, max(index, previous[2])
+            continue
+        if len(rows) == PAGE_ROWS:
+            cursor = offset + len(line)
+            break
+        rows.append(row)
+        previous = {kind}, signature, index
+    return dict(rows=list(reversed(rows)), before=str(cursor) if cursor else None)
 
 
 def get_item(history, folder, ref):
@@ -180,7 +332,7 @@ def get_item(history, folder, ref):
 
 
 def preview(value, size):
-    if size not in ('thumb','large'):
+    if size not in ('thumb','inline','large','original'):
         raise ValueError('Invalid preview size')
     with tempfile.TemporaryDirectory() as d:
         p = Path(d)/'source'
@@ -206,8 +358,10 @@ def preview(value, size):
         w,h = int(prop('pixelWidth')),int(prop('pixelHeight'))
         if min(w,h) <= 0 or w*h > 50_000_000:
             raise ValueError('Image dimensions exceed preview limits.')
+        if size == 'original':
+            return raw, prop('format'), w, h
         out = Path(d)/'preview.jpg'
-        sips('-Z',str(min(max(w,h),128 if size=='thumb' else 1920)),'-s','format','jpeg',
+        sips('-Z',str(min(max(w,h),{'thumb':128,'inline':480,'large':1920}[size])),'-s','format','jpeg',
              '-s','formatOptions','80',str(p),'--out',str(out))
         if out.stat().st_size > 3*1024*1024:
             raise ValueError('Preview exceeds the display limit.')
@@ -217,9 +371,27 @@ def preview(value, size):
 
 def main(args):
     folder = root()
-    if len(args)==3 and args[0]=='file':
+    if len(args)==3 and args[0]=='file' and args[2] in ('thumb','large'):
         return preview(workspace_file(folder,args[1]),args[2])
-    if (len(args)==2 and args[0]=='list') or (len(args)==3 and args[0]=='attached-path') or (len(args)==5 and args[0]=='item'):
+    if args and args[0] == 'messages' and len(args) in (3, 4):
+        chat, history = live_history(folder, args[1])
+        if chat != args[2]:
+            raise ValueError('This terminal has changed conversations.')
+        return messages(history, folder, args[3] if len(args) == 4 else None)
+    if args and args[0] == 'original' and len(args) == 5:
+        chat, history = live_history(folder, args[1])
+        if chat != args[2]:
+            raise ValueError('This terminal has changed conversations.')
+        if not re.fullmatch(r'[0-9]{1,8}', args[4]):
+            raise ValueError('Invalid image position')
+        offset = int(args[4])
+        raw, fmt, width, height = preview(get_item(history, folder, args[3]), 'original')
+        if offset >= len(raw):
+            raise ValueError('Invalid image position')
+        chunk = raw[offset:offset + 1024*1024]
+        return dict(digest=hashlib.sha256(raw).hexdigest(), format=fmt, width=width, height=height, size=len(raw),
+                    data=base64.b64encode(chunk).decode())
+    if (len(args)==2 and args[0]=='list') or (len(args)==3 and args[0]=='attached-path') or (len(args)==5 and args[0]=='item' and args[4] in ('thumb','inline','large')):
         chat,history = live_history(folder,args[1])
         if args[0]=='attached-path':
             # A link outside the repo must identify a *recent actual attachment*
@@ -230,6 +402,7 @@ def main(args):
                     return dict(chat=chat,item=item)
             raise ValueError('This image is not a recent attachment of this chat.')
         if args[0]=='list':
+            revision = str(history.stat().st_size)
             items=[]
             for item,value in recent(history,folder):
                 if len(items)<3:
@@ -238,7 +411,7 @@ def main(args):
                     except (ValueError, OSError, subprocess.SubprocessError):
                         pass
                 items.append(item)
-            return dict(chat=chat,items=items)
+            return dict(chat=chat,items=items,revision=revision)
         if args[2] != chat:
             raise ValueError('This terminal has changed conversations.')
         return preview(get_item(history,folder,args[3]),args[4])

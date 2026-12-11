@@ -65,3 +65,64 @@ class PicturesTest(unittest.TestCase):
         out=P.preview(URI,'thumb');data=base64.b64decode(out['data'],validate=True)
         self.assertTrue(data.startswith(b'\xff\xd8'))
         self.assertEqual(hashlib.sha256(data).hexdigest(),out['digest'])
+
+class MessagePicturesTest(unittest.TestCase):
+    def test_order_repetition_current_codex_and_claude(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            (folder/'diagram.png').write_bytes(base64.b64decode(PNG))
+            def item(kind, content):
+                return dict(type='event_msg',payload=dict(type='item_completed',item=dict(type=kind,content=content)))
+            records=[
+                item('UserMessage',[dict(type='text',text='First upload'),dict(type='image',image_url=URI)]),
+                dict(type='response_item',payload=dict(type='message',role='developer',content=[dict(type='input_text',text='hidden')])),
+                item('AgentMessage',[dict(type='Text',text='Before ![diagram](diagram.png) after')]),
+                dict(type='assistant',message=dict(content=[dict(type='thinking',thinking='hidden'),
+                     dict(type='text',text='Again'),dict(type='image',source=dict(type='base64',media_type='image/png',data=PNG))]))]
+            history=folder/'chat.jsonl'
+            history.write_text(''.join(json.dumps(r)+'\n' for r in records)+'{"partial"')
+            page=P.messages(history,folder)
+            self.assertIsNone(page['before'])
+            rows=page['rows']
+            self.assertEqual([r['role'] for r in rows],['You','Agent','Agent'])
+            blocks=rows[1]['blocks']
+            self.assertEqual([blocks[0]['text'],blocks[1]['name'],blocks[2]['text']],['Before ','diagram.png',' after'])
+            refs=[b['ref'] for r in rows for b in r['blocks'] if 'ref' in b]
+            self.assertEqual(len(set(refs)),3)
+            self.assertEqual([P.get_item(history,folder,r) for r in refs],[URI,folder/'diagram.png',URI])
+            self.assertNotIn('hidden',json.dumps(rows))
+
+    def test_page_boundary_and_codex_mirror_events(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            history=folder/'chat.jsonl'
+            records=[]
+            for word in ['same','same','last']:
+                records.extend([dict(type='response_item',payload=dict(type='message',role='user',content=[
+                    dict(type='input_text',text=word),dict(type='input_image',image_url=URI)])),
+                    dict(type='event_msg',payload=dict(type='user_message',message=word,images=[URI]))])
+            history.write_text(''.join(json.dumps(r)+'\n' for r in records))
+            with patch.object(P,'PAGE_ROWS',1):
+                rows=[];page=P.messages(history,folder)
+                while True:
+                    rows.extend(page['rows'])
+                    if not page['before']:break
+                    page=P.messages(history,folder,page['before'])
+            self.assertEqual([r['blocks'][0]['text'] for r in rows],['last','same','same'])
+            self.assertEqual(len(set(r['blocks'][1]['ref'] for r in rows)),3)
+            with self.assertRaises(ValueError):P.messages(history,folder,'2')
+
+    def test_full_size_transfer_uses_exact_original_and_refuses_changed_chat(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d);history=folder/'chat.jsonl'
+            raw=base64.b64decode(PNG)+b'\x00'*(1024*1024)
+            (folder/'original.png').write_bytes(raw)
+            history.write_text(json.dumps(dict(type='event_msg',payload=dict(type='user_message',local_images=['original.png'])))+'\n')
+            with patch.object(P,'root',return_value=folder),patch.object(P,'live_history',return_value=('chat',history)):
+                result=[P.main(['original','t1','chat','0-0',str(offset)]) for offset in (0,1024*1024)]
+                self.assertEqual(b''.join(base64.b64decode(r['data']) for r in result),raw)
+                self.assertEqual({r['digest'] for r in result},{hashlib.sha256(raw).hexdigest()})
+                for args in [['messages','t1','wrong'],['original','t1','wrong','0-0','0']]:
+                    with self.assertRaises(ValueError):P.main(args)
