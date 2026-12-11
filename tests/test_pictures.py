@@ -92,6 +92,24 @@ class MessagePicturesTest(unittest.TestCase):
             self.assertEqual([P.get_item(history,folder,r) for r in refs],[URI,folder/'diagram.png',URI])
             self.assertNotIn('hidden',json.dumps(rows))
 
+    def test_clickable_local_image_link_and_external_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d);img=folder/'result.png';img.touch()
+            record=dict(type='event_msg',payload=dict(type='agent_message',message=
+                '[Result](result.png) then ![Result](./result.png) [original](./result.png) ![Outside](https://example.org/a.png)'))
+            role,blocks=P.message(record,folder)
+            self.assertEqual(role,'Agent')
+            self.assertEqual([p.source for p in blocks if isinstance(p,P.Picture)],[img,img])
+            self.assertIn('[Outside](https://example.org/a.png)',blocks)
+            self.assertEqual(P.parse(json.dumps(record).encode(),folder),P.entries(record,folder))
+
+    def test_image_syntax_in_code_examples_stays_text(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);(root/'one.png').touch()
+            text='Inline `![demo](one.png)` and a fenced example:\n```md\n![demo](one.png)\n```\n![real](one.png)'
+            record=dict(type='event_msg',payload=dict(type='agent_message',message=text))
+            self.assertEqual(P.entries(record,root),[P.Picture('one.png',root/'one.png')])
+
     def test_page_boundary_and_codex_mirror_events(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as d:
@@ -124,5 +142,41 @@ class MessagePicturesTest(unittest.TestCase):
                 result=[P.main(['original','t1','chat','0-0',str(offset)]) for offset in (0,1024*1024)]
                 self.assertEqual(b''.join(base64.b64decode(r['data']) for r in result),raw)
                 self.assertEqual({r['digest'] for r in result},{hashlib.sha256(raw).hexdigest()})
+                source=P.main(['original-file','original.png','0'])
+                self.assertEqual(source,result[0])
+                for args in [['original-file','../outside.png','0'],['original-file','original.png','-1']]:
+                    with self.assertRaises((RuntimeError,ValueError)):P.main(args)
                 for args in [['messages','t1','wrong'],['original','t1','wrong','0-0','0']]:
                     with self.assertRaises(ValueError):P.main(args)
+
+class RichChatTest(unittest.TestCase):
+    def test_send_is_guarded_by_live_chat_foreground_and_checkout(self):
+        from unittest.mock import patch
+        loader=SourceFileLoader('rich_chat',str(Path(__file__).with_name('repo-chat')))
+        module=importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name,loader))
+        loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d); row={'foreground':{'name':'codex'},'status':{'state':'idle'}}
+            owner={'created':123,'root':folder,'provider':'codex'}
+            with (patch.object(module,'live_history',return_value=('chat',None)),
+                  patch.object(module.repo_reboot,'terminal',return_value=row),
+                  patch.object(module.repo_reboot,'identity',return_value=owner),
+                  patch.object(module.subprocess,'run') as send):
+                send.return_value.returncode=0
+                module.send(folder,'t1','123','chat','--example\nsecond line')
+                self.assertEqual(send.call_args.args[0],['hc','send','--if','idle','--','t1','--example\nsecond line'])
+                for created,chat,program,state in [('123','other','codex','idle'),('124','chat','codex','idle'),
+                                                   ('123','chat','zsh','idle'),('123','chat','codex','blocked')]:
+                    row.update(foreground={'name':program},status={'state':state})
+                    with self.assertRaises(ValueError):module.send(folder,'t1',created,chat,'hello')
+                self.assertEqual(send.call_count,1)
+
+    @unittest.skipUnless(hasattr(P.select,'kqueue'),'macOS/BSD file events')
+    def test_watch_handles_existing_and_subsequent_appends(self):
+        from threading import Timer
+        with tempfile.TemporaryDirectory() as d:
+            log=Path(d)/'history';log.write_bytes(b'text')
+            self.assertTrue(P.wait_for_change(log,'0')['changed'])
+            timer=Timer(.08,lambda:log.write_bytes(b'more text'));timer.start()
+            try:self.assertTrue(P.wait_for_change(log,'4')['changed'])
+            finally:timer.join()

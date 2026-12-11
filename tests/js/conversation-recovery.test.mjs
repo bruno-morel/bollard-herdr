@@ -40,24 +40,39 @@ test('information column fills its weighted split without changing the user divi
  assert.equal(fillInfoColumn(tree,'absent'),false);
 });
 
-test('inline messages stay with their lane while the original terminal survives wrapping and recovery',async()=>{
- const {setInlineConversation,makeLane}=await import('../../desktop/shared/stream-tree.js');
- const terminal={id:'top-conversation',type:'block',size:{weight:9},min:240,content:{terminal:'remote/t12'}};
- const info={id:'top-info',size:{weight:3}}, parent={id:'top-body',children:[terminal,info]};
- const tree={id:'top-lane',children:[parent]};
- assert.equal(setInlineConversation(tree,'top','chat1'),true);
- const column=parent.children[0];
- assert.equal(column.size.weight,9);
- assert.equal(column.children[1],terminal);
- assert.deepEqual(terminal.content,{terminal:'remote/t12'});
- assert.equal(setInlineConversation(tree,'top','chat1'),false);
- assert.equal(setInlineConversation(tree,'top','chat2'),true);
- assert.deepEqual(column.children[0].content.props,{kind:'transcript',lane:'top',chat:'chat2'});
- assert.equal(findNode(makeLane(tree,'other'),'other-transcript'),null);
- column.children.pop();const restored=ensureConversation(tree,'top');
- assert.equal(column.children[1],restored);
- column.size.weight=7;
- assert.equal(setInlineConversation(tree,'top',null),true);
- assert.deepEqual(parent.children,[restored,info]);
- assert.equal(restored.size.weight,7);assert.equal(restored.min,240);
+test('existing picture splits collapse back to one live conversation with its original width',async()=>{
+ const {restoreConversation,makeLane}=await import('../../desktop/shared/stream-tree.js');
+ for(const present of [false,true]){
+  const terminal={id:'top-conversation',type:'block',content:{terminal:'remote/t12'},size:{weight:1},min:64};
+  const transcript={id:'top-transcript',content:{mod:'repo-portrait',props:{kind:'transcript',lane:'top'}}};
+  const column={id:'top-chat',type:'column',size:{weight:7},min:240,children:present?[transcript,terminal]:[transcript]};
+  const info={id:'top-info',size:{weight:3}};
+  const parent={id:'top-body',children:[column,info]}, tree={id:'top-lane',children:[parent]};
+  assert.equal(findNode(makeLane(tree,'new'),'new-transcript'),null);
+  assert.equal(restoreConversation(tree,'top'),true);
+  const restored=parent.children[0];
+  if(present)assert.equal(restored,terminal);
+  else assert.equal(restored.content.props.kind,'empty');
+  assert.equal(restored.id,'top-conversation');
+  assert.deepEqual(parent.children,[restored,info]);
+  assert.deepEqual(restored.size,{weight:7});assert.equal(restored.min,240);
+  assert.equal(restoreConversation(tree,'top'),false);
+ }
+});
+
+test('one surface for pictures, typing, and native controls across stream changes',async()=>{
+ const {setChatView,makeLane}=await import('../../desktop/shared/stream-tree.js');
+ const terminal={id:'top-conversation',type:'block',content:{terminal:'server/t9'},size:{weight:8},min:240,max:1200};
+ const info={id:'top-info',size:{weight:2}};
+ const body={id:'top-body',children:[terminal,info]},tree={id:'top-lane',children:[body]};
+ assert.equal(setChatView(tree,'top','chat-a'),true);
+ const stack=body.children[0];assert.equal(stack.type,'stack');assert.equal(stack.active,'top-rich-chat');
+ assert.equal(findNode(tree,'top-conversation'),terminal);assert.equal(body.children[1],info);
+ assert.equal(setChatView(tree,'top','chat-a'),false);
+ assert.equal(setChatView(tree,'top','chat-a',true),true);assert.equal(stack.active,terminal.id);
+ assert.equal(setChatView(tree,'top','chat-b'),true);
+ assert.equal(findNode(tree,'top-rich-chat').content.props.chat,'chat-b');
+ const newLane=makeLane(tree,'next');assert.equal(findNode(newLane,'next-chat-view'),null);
+ stack.size={weight:3};setChatView(tree,'top',null);
+ assert.deepEqual(body.children,[terminal,info]);assert.equal(terminal.size.weight,3);
 });

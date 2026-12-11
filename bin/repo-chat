@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Submit one explicit desktop message to the verified foreground conversation."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from repo_chat_session import live_history
+from repo_file_io import root
+import repo_reboot
+
+
+def send(folder, terminal, created, chat, text):
+    if (not text.strip() or len(text.encode()) > 60000
+            or re.search(r'[\x00-\x09\x0b-\x1f\x7f]', text)):
+        raise ValueError('Enter a message up to 60 KB without terminal control characters.')
+    current, _ = live_history(folder, terminal)
+    row = repo_reboot.terminal(terminal)
+    owner = repo_reboot.identity(row)
+    foreground = row.get('foreground') or {}
+    status = row.get('status') or {}
+    state = status.get('state') if isinstance(status, dict) else status
+    if (current != chat or not owner or str(owner['created']) != created
+            or not os.path.samefile(folder, owner['root'])
+            or Path(foreground.get('name') or '').name != owner['provider']):
+        raise ValueError('The foreground conversation changed. Check the terminal before sending.')
+    if state not in ('idle', 'done', 'working'):
+        raise ValueError('Open Terminal controls to answer the current prompt.')
+    # Core protects blocking prompts itself. Never force a send or retry a send.
+    guard = ['--if', state] if state in ('idle','working') else []
+    result = subprocess.run(['hc','send',*guard,'--',terminal,text], capture_output=True, text=True, timeout=18)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or 'Check the conversation before sending again.')
+
+
+if __name__ == '__main__':
+    try:
+        if len(sys.argv) != 5:
+            raise ValueError('Expected terminal, creation time, chat and message.')
+        send(root(), *sys.argv[1:])
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

@@ -37,8 +37,7 @@ export async function cachePicture({digest,data}) {
 
 // A fit-to-window thumbnail can lose fine detail. Transfer the verified source
 // in bounded chunks for a scrollable 1:1 view, including distant SSH hosts.
-export async function originalPicture(options, terminal, chat, ref) {
-  const args=['original',terminal,chat,ref];
+export async function originalPicture(options, args) {
   let data, digest, name, width, height;
   const dir=appHome()+'/'+folder;
   await (setup ||= cacheDir(dir).catch(e=>{setup=null;throw e;}));

@@ -94,18 +94,20 @@ supported. This is an independent project, not an official Herdr product.
 In a Bollard desktop stream, **Command-click** a worktree path such as
 `./docs/brief.md` to open it in that stream. Markdown, text, DOCX, ODT and
 text-based PDFs open in Docs. Word, OpenDocument and PDF previews are
-read-only text. Source files and raster images open in Files. Web links use
+read-only text. Source files open in Files. Image links open the picture viewer. Web links use
 your default browser. Relative links inside Markdown resolve from that document.
 
-In a live Codex or Claude stream with pictures, the conversation shows each
-supported picture with its message. Click a picture to enlarge it. **Actual
-size** opens the original at full resolution so you can scroll through the details.
-The terminal below the messages stays available for typing and approvals.
-Drag the divider to resize it, or choose **Conversation → Use full terminal**.
+Desktop shows managed Codex and Claude chats as a single conversation. Pictures
+you sent and pictures in agent replies appear with their messages. Click a
+picture to enlarge it, then **Actual size** for the original. The header keeps
+three recent thumbnails for quick access. Earlier messages load as you request
+them. The chat reads the history on the agent's host, including private Heeler
+uploads referenced by that chat.
 
-The header keeps three thumbnails for quick access. The Conversation menu lists
-up to six recent pictures and can refresh them. **Earlier messages** pages back
-through the conversation. Previews use the stream’s host and worktree, including
-private Heeler photo uploads referenced by that chat. Updates follow agent state
-changes. Raster decoding and PDF text previews currently require macOS on the
+Type in **Message agent** to send to the existing chat. **Terminal controls**
+shows the original terminal in the same space for keyboard shortcuts, pasting
+attachments, and provider-specific controls. **Conversation → Conversation**
+returns to the rich view. Approval prompts appear in the native terminal.
+Chats without a readable live history use the original terminal.
+Raster decoding and PDF text previews currently require macOS on the
 agent host.

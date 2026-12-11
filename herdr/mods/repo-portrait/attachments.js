@@ -14,19 +14,21 @@ const options=t=>({cwd:t.cwd,on:t.on});
 export function openPicture(t,chat,item) {
   openOverlay({mod:'repo-portrait',kind:'dialog',width:920,height:640,props:{kind:'picture',target:t,chat,item}});
 }
-const inlineKey=lane=>'repo.portrait.inline-pictures.'+lane;
-export function inlineChat(lane,context,lead) {
-  const t=pictureTarget(context,lead), saved=shared(inlineKey(lane));
-  return t && saved?.identity===JSON.stringify(t) && saved.enabled!==false ? saved.chat : null;
+// Publish only the chat identity and revision. The messages and drafts stay in memory.
+const sessionKey=lane=>'repo.portrait.rich-session.'+lane;
+export function richSession(lane,context,lead) {
+  const target=pictureTarget(context,lead), saved=shared(sessionKey(lane));
+  return target && saved?.identity===JSON.stringify(target) ? saved : null;
 }
-export const transcriptRevision=lane=>shared(inlineKey(lane))?.revision;
-function publish(lane,identity,chat,hasPictures,revision) {
+export function chooseTerminal(lane,session,native) {
+  if(session)setShared(sessionKey(lane),{...session,native});
+}
+function publishSession(lane,identity,chat,revision) {
   if(!lane)return;
-  const key=inlineKey(lane), old=shared(key);
-  const sameChat=old?.identity===identity && old.chat===chat;
-  if(sameChat && old.revision===revision)return;
-  const value=hasPictures || sameChat ? {identity,chat,revision,enabled:sameChat?old.enabled:true} : null;
-  if(old || value)setShared(key,value);
+  const key=sessionKey(lane), prior=shared(key);
+  if(!chat){if(prior?.identity===identity)setShared(key,null);return;}
+  if(prior?.identity===identity && prior.chat===chat && prior.revision===revision)return;
+  setShared(key,{identity,chat,revision,native:prior?.identity===identity && prior.chat===chat && !!prior.native});
 }
 export class PictureViewer {
   init(_p,cx) {
@@ -35,7 +37,7 @@ export class PictureViewer {
     cx.spawn(async cx=>{
       try {
         if(!terminals().some(row=>same(t,row)))throw Error('This conversation has closed.');
-        this.asset=await picture(options(t),['item',t.terminal,chat,item.ref,'large']);
+        this.asset=await picture(options(t),item.path?['file',item.path,'large']:['item',t.terminal,chat,item.ref,'large']);
       } catch(e){this.error=String(e);}
       cx.notify();
     });
@@ -52,7 +54,7 @@ export class PictureViewer {
             const {target,chat,item}=props();
             this.opening=true;this.originalError=null;cx.notify();
             cx.spawn(async cx=>{
-              try{this.original=await originalPicture(options(target),target.terminal,chat,item.ref);this.zoomed=true;}
+              try{this.original=await originalPicture(options(target),item.path?['original-file',item.path]:['original',target.terminal,chat,item.ref]);this.zoomed=true;}
               catch(e){this.originalError=String(e);}
               finally{this.opening=false;cx.notify();}
             });
@@ -72,7 +74,7 @@ export class AttachmentStrip {
       this.identity=identity;this.chat=null;this.state=null;this.items=[];this.more=[];this.error=null;this.seq=(this.seq||0)+1;
     }
     if(!t || checking())return;
-    const state=lead.status?.state || lead.status || 'unknown';
+    const state=JSON.stringify([lead.status?.state||lead.status,lead.turn,lead.foreground?.pid]);
     if(!force && this.state===state)return;
     this.state=state;
     // Once a turn starts it can attach another image. Refresh again when it settles.
@@ -81,14 +83,17 @@ export class AttachmentStrip {
       try {
         const r=await exec('repo-picture',['list',t.terminal],options(t));
         if(this.seq!==seq)return;
-        if(r.code)throw Error(r.stderr.trim()||'Conversation images are unavailable.');
+        if(r.code){
+          if(/no open (?:chat|image) history|no longer owns/i.test(r.stderr))publishSession(lane,identity,null);
+          throw Error(r.stderr.trim()||'Conversation images are unavailable.');
+        }
         const {chat,items,revision}=JSON.parse(r.stdout);
+        publishSession(lane,identity,chat,revision);
         const next=await Promise.all(items.slice(0,3).map(async item=>{
           let asset;try{if(item.preview)asset=await cachePicture(item.preview);}catch{}
           return {ref:item.ref,name:item.name,asset};
         }));
         if(this.seq!==seq)return;
-        publish(lane,identity,chat,items.length>0,revision);
         this.items=next;this.chat=chat;this.more=items.slice(3);this.error=null;
       }catch(e){if(this.seq!==seq)return;this.error=String(e);this.items=[];this.more=[];}
       cx.notify();
@@ -110,11 +115,6 @@ export class AttachmentStrip {
     if(!t)return div();
     const items=[...(this.items||[]),...(this.more||[])];
     return v_flex().gap(2)
-      .when(!!this.chat,e=>e.child(
-        div().id('toggle-inline-pictures').px(8).py(6).cursor_pointer().on_click(()=>{
-          const key=inlineKey(props()?.lane), enabled=!inlineChat(props()?.lane,context,lead);
-          setShared(key,{...shared(key),identity:JSON.stringify(t),chat:this.chat,enabled});
-        }).child(inlineChat(props()?.lane,context,lead)?'Use full terminal':'Show messages with pictures')))
       .child(div().id('refresh-images').px(8).py(6).cursor_pointer().text_color(color.accent)
         .on_click((_e,cx)=>this.update(context,lead,cx,true)).child('Refresh conversation images'))
       .children(items.map((item,i)=>div().id('open-image-'+i).px(8).py(4).truncate().cursor_pointer()

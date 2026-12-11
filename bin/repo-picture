@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Display bounded raster previews from one checkout or one live chat. Read-only."""
+from contextlib import closing
 import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,7 @@ from typing import NamedTuple, Union
 from urllib.parse import unquote
 
 import repo_reboot
+from repo_chat_session import live_history
 from repo_file_io import root, safe
 
 EXT = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic', '.heif', '.tiff', '.tif', '.bmp'}
@@ -23,6 +26,8 @@ MAX_ITEMS = 6
 
 def workspace_file(folder, name):
     path = Path(name)
+    if path.suffix.lower() not in EXT:
+        raise ValueError('Unsupported image extension.')
     rel = str(path.relative_to(folder)) if path.is_absolute() else name
     p = safe(folder, rel)
     if p.suffix.lower() not in EXT or not p.is_file() or p.stat().st_size > MAX_BYTES:
@@ -87,10 +92,20 @@ def message(record, folder):
         if not isinstance(value, str):
             return
         start = 0
-        for match in IMAGE_MARKDOWN.finditer(value):
+        for match in MESSAGE_MARKUP.finditer(value):
+            if match['code']:
+                continue
             text(value[start:match.start()])
-            if not file(unquote(match[1] or match[2])):
-                text(match[0])
+            name = unquote(match['angle'] or match['plain'])
+            if not file(name):
+                # Never ask the Markdown renderer to fetch an external image or
+                # resolve an unreadable path on the desktop machine.
+                text(match[0][1:] if match[0].startswith('!') else match[0])
+            elif not match[0].startswith('!') and len(blocks) >= 3:
+                # A native-friendly reply may embed a preview and link the
+                # same filename immediately after it. One thumbnail suffices.
+                if isinstance(blocks[-2], str) and not blocks[-2].strip() and blocks[-3] == blocks[-1]:
+                    blocks.pop()
             start = match.end()
         text(value[start:])
 
@@ -185,7 +200,7 @@ def message(record, folder):
     return role, blocks
 
 
-IMAGE_MARKDOWN = re.compile(r'!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^()\s]+(?:\([^()\n]*\)[^()\s]*)*))\s*\)')
+MESSAGE_MARKUP = re.compile(r'(?P<code>^`{3,}[^\n]*\n[\s\S]*?^`{3,}[^\n]*(?=\n|$)|`+[^`\n]*`+)|!?\[[^\]\n]*\]\(\s*(?:<(?P<angle>[^>\n]+)>|(?P<plain>[^()\s]+(?:\([^()\n]*\)[^()\s]*)*))\s*\)', re.M)
 CONTEXT_PREFIXES = ('<environment_context>', '<user_instructions>', '# AGENTS.md instructions', '<system-reminder>')
 PAGE_ROWS = 32
 
@@ -195,24 +210,9 @@ def entries(record, folder):
     return [block for block in row[1] if isinstance(block, Picture)] if row else []
 
 
-def live_history(folder, address):
-    if not re.fullmatch('t[0-9a-z]+', address):
-        raise ValueError('Invalid terminal')
-    row = repo_reboot.terminal(address)
-    identity = repo_reboot.identity(row)
-    if not identity or not os.path.samefile(identity['root'], folder):
-        raise ValueError('The terminal no longer owns this worktree.')
-    processes = {int(p): (int(parent), Path(cmd).name) for p, parent, cmd in
-                 (line.split(None, 2) for line in repo_reboot.output('ps', '-axo', 'pid=,ppid=,comm=').splitlines())}
-    session = repo_reboot.conversation(row, identity, processes)
-    if not session or not session.get('history'):
-        raise ValueError('No open image history for this conversation.')
-    return session['chat'], Path(session['history'])
-
-
 def parse(line, folder):
     try:
-        if not any(token in line for token in (b'![', b'local_images', b'input_image', b'view_image', b'"images"', b'"base64"', b'image_generation_end', b'ImageView', b'ImageGeneration', b'local_image', b'image_url')):
+        if not any(token in line for token in (b'](', b'local_images', b'input_image', b'view_image', b'"images"', b'"base64"', b'image_generation_end', b'ImageView', b'ImageGeneration', b'local_image', b'image_url')):
             return []
         return entries(json.loads(line), folder)
     except (ValueError, AttributeError, KeyError, TypeError):
@@ -244,15 +244,15 @@ def history_window(history, before=None):
                         f.seek(start)
                         index = f.read(count).rfind(b'\n')
                         if index >= 0:
-                            return [], start + index + 1
-                    return [], 0
+                            return [], start + index + 1, end
+                    return [], 0, end
                 start += first + 1
                 data = data[first + 1:]
-        return data.splitlines(keepends=True), start
+        return data.splitlines(keepends=True), start, end
 
 
 def recent(history, folder):
-    lines, start = history_window(history)
+    lines, start, _ = history_window(history)
     offset = start + sum(map(len, lines))
     result, seen = [], set()
     for line in reversed(lines):
@@ -269,8 +269,9 @@ def recent(history, folder):
 
 
 def messages(history, folder, before=None):
-    lines, start = history_window(history, before)
+    lines, start, end = history_window(history, before)
     offset = start + sum(map(len, lines))
+    revision = str(end)
     rows = []
     previous = None
     cursor = start
@@ -312,7 +313,25 @@ def messages(history, folder, before=None):
             break
         rows.append(row)
         previous = {kind}, signature, index
-    return dict(rows=list(reversed(rows)), before=str(cursor) if cursor else None)
+    return dict(rows=list(reversed(rows)), before=str(cursor) if cursor else None, revision=revision)
+
+
+def wait_for_change(history, revision):
+    if not re.fullmatch(r'[0-9]{1,18}', revision):
+        raise ValueError('Invalid history revision')
+    # Register before stat to avoid missing a write between reading the page
+    # and subscribing. One bounded passive wait follows only this history.
+    if not hasattr(select, 'kqueue'):
+        return dict(watch=False)
+    flags = select.KQ_NOTE_WRITE | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE
+    with history.open('rb') as file, closing(select.kqueue()) as queue:
+        event = select.kevent(file, filter=select.KQ_FILTER_VNODE,
+                              flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR, fflags=flags)
+        queue.control([event], 0, 0)
+        changed = str(os.fstat(file.fileno()).st_size) != revision
+        if not changed:
+            changed = bool(queue.control([], 1, 45))
+    return dict(watch=True, changed=changed)
 
 
 def get_item(history, folder, ref):
@@ -373,19 +392,25 @@ def main(args):
     folder = root()
     if len(args)==3 and args[0]=='file' and args[2] in ('thumb','large'):
         return preview(workspace_file(folder,args[1]),args[2])
-    if args and args[0] == 'messages' and len(args) in (3, 4):
+    if (args and args[0] == 'messages' and len(args) in (3, 4)) or (len(args)==4 and args[0]=='watch'):
         chat, history = live_history(folder, args[1])
         if chat != args[2]:
             raise ValueError('This terminal has changed conversations.')
+        if args[0]=='watch':
+            return wait_for_change(history,args[3])
         return messages(history, folder, args[3] if len(args) == 4 else None)
-    if args and args[0] == 'original' and len(args) == 5:
-        chat, history = live_history(folder, args[1])
-        if chat != args[2]:
-            raise ValueError('This terminal has changed conversations.')
-        if not re.fullmatch(r'[0-9]{1,8}', args[4]):
+    if (len(args) == 5 and args[0] == 'original') or (len(args) == 3 and args[0] == 'original-file'):
+        if not re.fullmatch(r'[0-9]{1,8}', args[-1]):
             raise ValueError('Invalid image position')
-        offset = int(args[4])
-        raw, fmt, width, height = preview(get_item(history, folder, args[3]), 'original')
+        offset = int(args[-1])
+        if args[0] == 'original-file':
+            value = workspace_file(folder, args[1])
+        else:
+            chat, history = live_history(folder, args[1])
+            if chat != args[2]:
+                raise ValueError('This terminal has changed conversations.')
+            value = get_item(history, folder, args[3])
+        raw, fmt, width, height = preview(value, 'original')
         if offset >= len(raw):
             raise ValueError('Invalid image position')
         chunk = raw[offset:offset + 1024*1024]
