@@ -42,10 +42,10 @@ test('information column fills its weighted split without changing the user divi
 
 test('existing picture splits collapse back to one live conversation with its original width',async()=>{
  const {restoreConversation,makeLane}=await import('../../desktop/shared/stream-tree.js');
- for(const present of [false,true]){
+ for(const present of [false,true])for(const wrapper of ['chat','chat-view']){
   const terminal={id:'top-conversation',type:'block',content:{terminal:'remote/t12'},size:{weight:1},min:64};
   const transcript={id:'top-transcript',content:{mod:'repo-portrait',props:{kind:'transcript',lane:'top'}}};
-  const column={id:'top-chat',type:'column',size:{weight:7},min:240,children:present?[transcript,terminal]:[transcript]};
+  const column={id:'top-'+wrapper,type:wrapper==='chat'?'column':'stack',size:{weight:7},min:240,children:present?[transcript,terminal]:[transcript]};
   const info={id:'top-info',size:{weight:3}};
   const parent={id:'top-body',children:[column,info]}, tree={id:'top-lane',children:[parent]};
   assert.equal(findNode(makeLane(tree,'new'),'new-transcript'),null);
@@ -58,21 +58,4 @@ test('existing picture splits collapse back to one live conversation with its or
   assert.deepEqual(restored.size,{weight:7});assert.equal(restored.min,240);
   assert.equal(restoreConversation(tree,'top'),false);
  }
-});
-
-test('one surface for pictures, typing, and native controls across stream changes',async()=>{
- const {setChatView,makeLane}=await import('../../desktop/shared/stream-tree.js');
- const terminal={id:'top-conversation',type:'block',content:{terminal:'server/t9'},size:{weight:8},min:240,max:1200};
- const info={id:'top-info',size:{weight:2}};
- const body={id:'top-body',children:[terminal,info]},tree={id:'top-lane',children:[body]};
- assert.equal(setChatView(tree,'top','chat-a'),true);
- const stack=body.children[0];assert.equal(stack.type,'stack');assert.equal(stack.active,'top-rich-chat');
- assert.equal(findNode(tree,'top-conversation'),terminal);assert.equal(body.children[1],info);
- assert.equal(setChatView(tree,'top','chat-a'),false);
- assert.equal(setChatView(tree,'top','chat-a',true),true);assert.equal(stack.active,terminal.id);
- assert.equal(setChatView(tree,'top','chat-b'),true);
- assert.equal(findNode(tree,'top-rich-chat').content.props.chat,'chat-b');
- const newLane=makeLane(tree,'next');assert.equal(findNode(newLane,'next-chat-view'),null);
- stack.size={weight:3};setChatView(tree,'top',null);
- assert.deepEqual(body.children,[terminal,info]);assert.equal(terminal.size.weight,3);
 });

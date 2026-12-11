@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
 """Display bounded raster previews from one checkout or one live chat. Read-only."""
-from contextlib import closing
 import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import select
 import subprocess
 import sys
 import tempfile
 from typing import NamedTuple, Union
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import repo_reboot
-from repo_chat_session import live_history
 from repo_file_io import root, safe
 
 EXT = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic', '.heif', '.tiff', '.tif', '.bmp'}
@@ -91,6 +88,7 @@ def message(record, folder):
     def markdown(value):
         if not isinstance(value, str):
             return
+        value = NATIVE_THUMBNAIL.sub(lambda m: '![Preview](' + m[1] + ')',value)
         start = 0
         for match in MESSAGE_MARKUP.finditer(value):
             if match['code']:
@@ -200,14 +198,29 @@ def message(record, folder):
     return role, blocks
 
 
+NATIVE_THUMBNAIL = re.compile(r'!\[Preview\]\(\./scratch/\.bollard-thumbnails/[0-9a-f]{64}\.jpg\) \[Open original\]\((\./[^\s()]+)\)')
 MESSAGE_MARKUP = re.compile(r'(?P<code>^`{3,}[^\n]*\n[\s\S]*?^`{3,}[^\n]*(?=\n|$)|`+[^`\n]*`+)|!?\[[^\]\n]*\]\(\s*(?:<(?P<angle>[^>\n]+)>|(?P<plain>[^()\s]+(?:\([^()\n]*\)[^()\s]*)*))\s*\)', re.M)
 CONTEXT_PREFIXES = ('<environment_context>', '<user_instructions>', '# AGENTS.md instructions', '<system-reminder>')
-PAGE_ROWS = 32
 
 
 def entries(record, folder):
     row = message(record, folder)
     return [block for block in row[1] if isinstance(block, Picture)] if row else []
+
+
+def live_history(folder, address):
+    if not re.fullmatch('t[0-9a-z]+', address):
+        raise ValueError('Invalid terminal')
+    row = repo_reboot.terminal(address)
+    identity = repo_reboot.identity(row)
+    if not identity or not os.path.samefile(identity['root'], folder):
+        raise ValueError('The terminal no longer owns this worktree.')
+    processes = {int(p): (int(parent), Path(cmd).name) for p, parent, cmd in
+                 (line.split(None, 2) for line in repo_reboot.output('ps', '-axo', 'pid=,ppid=,comm=').splitlines())}
+    session = repo_reboot.conversation(row, identity, processes)
+    if not session or not session.get('history'):
+        raise ValueError('No open image history for this conversation.')
+    return session['chat'], Path(session['history'])
 
 
 def parse(line, folder):
@@ -268,72 +281,6 @@ def recent(history, folder):
     return result
 
 
-def messages(history, folder, before=None):
-    lines, start, end = history_window(history, before)
-    offset = start + sum(map(len, lines))
-    revision = str(end)
-    rows = []
-    previous = None
-    cursor = start
-    for line in reversed(lines):
-        offset -= len(line)
-        if not line.endswith(b'\n'):
-            continue
-        try:
-            record = json.loads(line)
-            parsed = message(record, folder)
-        except (ValueError, TypeError, AttributeError, KeyError):
-            continue
-        if not parsed:
-            continue
-        role, parts = parsed
-        blocks, index = [], 0
-        for part in parts:
-            if isinstance(part, Picture):
-                blocks.append(dict(ref=f'{offset}-{index}', name=part.name))
-                index += 1
-            elif part.strip() and not re.fullmatch(r'\s*(?:</?image[^>]*>|<<ImageDisplayed>>)\s*', part):
-                blocks.append(dict(text=part[:32000] + ('…' if len(part) > 32000 else '')))
-        if not blocks:
-            continue
-        row = dict(id=str(offset), role=role, blocks=blocks)
-        signature = (role, [b['text'].strip() for b in blocks if 'text' in b])
-        payload = record.get('payload') or {}
-        kind = payload.get('type') if record['type']=='event_msg' else record['type']
-        codex = {'item_completed', 'user_message', 'agent_message', 'response_item'}
-        # Codex writes both an event and a response item for the same message.
-        # Merge only adjacent opposite representations, keeping original image refs.
-        if previous and kind in codex and previous[0].issubset(codex) and kind not in previous[0] and signature == previous[1]:
-            if index > previous[2]:
-                rows[-1] = row
-            previous = previous[0] | {kind}, signature, max(index, previous[2])
-            continue
-        if len(rows) == PAGE_ROWS:
-            cursor = offset + len(line)
-            break
-        rows.append(row)
-        previous = {kind}, signature, index
-    return dict(rows=list(reversed(rows)), before=str(cursor) if cursor else None, revision=revision)
-
-
-def wait_for_change(history, revision):
-    if not re.fullmatch(r'[0-9]{1,18}', revision):
-        raise ValueError('Invalid history revision')
-    # Register before stat to avoid missing a write between reading the page
-    # and subscribing. One bounded passive wait follows only this history.
-    if not hasattr(select, 'kqueue'):
-        return dict(watch=False)
-    flags = select.KQ_NOTE_WRITE | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE
-    with history.open('rb') as file, closing(select.kqueue()) as queue:
-        event = select.kevent(file, filter=select.KQ_FILTER_VNODE,
-                              flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR, fflags=flags)
-        queue.control([event], 0, 0)
-        changed = str(os.fstat(file.fileno()).st_size) != revision
-        if not changed:
-            changed = bool(queue.control([], 1, 45))
-    return dict(watch=True, changed=changed)
-
-
 def get_item(history, folder, ref):
     match = re.fullmatch(r'(\d{1,18})-(\d{1,4})',ref)
     if not match:
@@ -358,6 +305,8 @@ def preview(value, size):
         if isinstance(value,Path):
             with value.open('rb') as f:
                 raw = f.read(MAX_BYTES+1)
+        elif isinstance(value,bytes):
+            raw = value
         else:
             raw = base64.b64decode(value.split(',',1)[1],validate=True)
         if len(raw) > MAX_BYTES:
@@ -388,17 +337,41 @@ def preview(value, size):
         return dict(digest=hashlib.sha256(data).hexdigest(), data=base64.b64encode(data).decode())
 
 
+def inline_markdown(folder, name):
+    """Produce a small native Markdown preview and a link to the unmodified source."""
+    source = workspace_file(folder, name)
+    relative = source.relative_to(folder).as_posix()
+    with source.open('rb') as file:
+        raw = file.read(MAX_BYTES+1)
+    if len(raw)>MAX_BYTES:
+        raise ValueError('Image exceeds the preview limit.')
+    digest = hashlib.sha256(raw).hexdigest()
+    output = safe(folder, f'scratch/.bollard-thumbnails/{digest}.jpg')
+    # Personal streams already ignore scratch/. Never dirty an unrelated repo.
+    ignored = subprocess.run(['git','-C',str(folder),'check-ignore','-q','--',str(output)])
+    if ignored.returncode:
+        raise ValueError('Inline thumbnail cache requires git-ignored scratch/.')
+    output.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if not output.exists():
+        thumbnail = preview(raw,'thumb')
+        with tempfile.NamedTemporaryFile(dir=output.parent,delete=False) as temp:
+            staging = Path(temp.name)
+        try:
+            staging.write_bytes(base64.b64decode(thumbnail['data'],validate=True))
+            os.replace(staging,output)
+        finally:
+            staging.unlink(missing_ok=True)
+    thumb = quote(output.relative_to(folder).as_posix())
+    link = quote(relative)
+    return f'![Preview](./{thumb}) [Open original](./{link})'
+
+
 def main(args):
     folder = root()
     if len(args)==3 and args[0]=='file' and args[2] in ('thumb','large'):
         return preview(workspace_file(folder,args[1]),args[2])
-    if (args and args[0] == 'messages' and len(args) in (3, 4)) or (len(args)==4 and args[0]=='watch'):
-        chat, history = live_history(folder, args[1])
-        if chat != args[2]:
-            raise ValueError('This terminal has changed conversations.')
-        if args[0]=='watch':
-            return wait_for_change(history,args[3])
-        return messages(history, folder, args[3] if len(args) == 4 else None)
+    if len(args)==2 and args[0]=='inline':
+        return inline_markdown(folder,args[1])
     if (len(args) == 5 and args[0] == 'original') or (len(args) == 3 and args[0] == 'original-file'):
         if not re.fullmatch(r'[0-9]{1,8}', args[-1]):
             raise ValueError('Invalid image position')
@@ -445,6 +418,7 @@ def main(args):
 
 if __name__ == '__main__':
     try:
-        print(json.dumps(main(sys.argv[1:])))
+        result = main(sys.argv[1:])
+        print(result if isinstance(result,str) else json.dumps(result))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
         sys.exit(str(e))

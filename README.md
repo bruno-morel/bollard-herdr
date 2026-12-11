@@ -97,17 +97,13 @@ text-based PDFs open in Docs. Word, OpenDocument and PDF previews are
 read-only text. Source files open in Files. Image links open the picture viewer. Web links use
 your default browser. Relative links inside Markdown resolve from that document.
 
-Desktop shows managed Codex and Claude chats as a single conversation. Pictures
-you sent and pictures in agent replies appear with their messages. Click a
-picture to enlarge it, then **Actual size** for the original. The header keeps
-three recent thumbnails for quick access. Earlier messages load as you request
-them. The chat reads the history on the agent's host, including private Heeler
-uploads referenced by that chat.
-
-Type in **Message agent** to send to the existing chat. **Terminal controls**
-shows the original terminal in the same space for keyboard shortcuts, pasting
-attachments, and provider-specific controls. **Conversation → Conversation**
-returns to the rich view. Approval prompts appear in the native terminal.
-Chats without a readable live history use the original terminal.
+The conversation uses the agent’s original terminal and composer. Codex can
+show a small local thumbnail within a reply. For a worktree image,
+`repo-picture inline ./path/to/image.png` emits the Markdown and caches a
+128-pixel preview in ignored scratch/. Command-click **Open original**
+to open the picture, then choose **Actual size** for the original. Sent uploads
+that Codex represents with text markers are available in the header gallery.
+The gallery keeps three clickable thumbnails and the Conversation menu lists
+up to six recent pictures from this chat, including verified Heeler uploads.
 Raster decoding and PDF text previews currently require macOS on the
 agent host.

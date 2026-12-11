@@ -5,7 +5,7 @@ export function laneIds(tree){const out=[];function walk(n){if(!n)return;const p
 export function makeLane(template,id){
  const n=clone(template),old=n.id.slice(0,-5);
  function walk(x){if(!x)return;if(x.id?.startsWith(old+'-'))x.id=id+x.id.slice(old.length);if(x.active?.startsWith(old+'-'))x.active=id+x.active.slice(old.length);if(x.content?.props?.lane===old){x.content.props.lane=id;delete x.content.props.context;}for(const c of x.children||[])walk(c);}
- walk(n);restoreConversation(n,id);setChatView(n,id,null);n.size={weight:1};n.min=200;
+ walk(n);restoreConversation(n,id);n.size={weight:1};n.min=200;
  const tools=findNode(n,id+'-views');if(tools){tools.hidden=true;tools.active=id+'-read';tools.size={weight:.48};}
  const body=findNode(n,id+'-conversation');if(body)body.content={mod:'repo-portrait',props:{kind:'empty',lane:id}};
  const info=findNode(n,id+'-info');if(info)info.hidden=true;return n;
@@ -108,7 +108,7 @@ export function bindQuestion(tree,lane,terminal){
 // terminal and the horizontal space the user allocated to the conversation.
 export function restoreConversation(tree,lane) {
  const parent=findNode(tree,lane+'-body');
- const index=parent?.children?.findIndex(child=>child.id===lane+'-chat')??-1;
+ const index=parent?.children?.findIndex(child=>child.id===lane+'-chat'||child.id===lane+'-chat-view')??-1;
  if(index<0)return false;
  const column=parent.children[index];
  const terminal=ensureConversation(tree,lane);
@@ -116,38 +116,5 @@ export function restoreConversation(tree,lane) {
   if(column[key]===undefined)delete terminal[key];else terminal[key]=column[key];
  }
  parent.children[index]=terminal;
- return true;
-}
-
-// A stack presents one surface. Keep the original terminal block addressable
-// for approvals, recovery, window placement and the user's terminal preference.
-export function setChatView(tree,lane,chat,terminalMode=false) {
- const parent=findNode(tree,lane+'-body');
- if(!parent)return false;
- const terminal=ensureConversation(tree,lane);
- let stack=findNode(parent,lane+'-chat-view');
- if(!chat){
-  if(!stack)return false;
-  for(const key of ['size','min','max']){
-   if(stack[key]===undefined)delete terminal[key];else terminal[key]=stack[key];
-  }
-  parent.children[parent.children.indexOf(stack)]=terminal;
-  return true;
- }
- const id=lane+'-rich-chat', active=terminalMode?terminal.id:id;
- const content={mod:'repo-portrait',props:{kind:'rich-chat',lane,chat}};
- if(stack){
-  const rich=findNode(stack,id);
-  if(rich && rich.content.props.chat===chat && stack.active===active)return false;
-  if(rich)rich.content=content;
-  else stack.children.unshift({id,type:'block',content});
-  stack.active=active;
- }else{
-  stack={id:lane+'-chat-view',type:'stack',active,children:[{id,type:'block',content},terminal]};
-  for(const key of ['size','min','max']){
-   if(terminal[key]!==undefined){stack[key]=terminal[key];delete terminal[key];}
-  }
-  parent.children[parent.children.indexOf(terminal)]=stack;
- }
  return true;
 }

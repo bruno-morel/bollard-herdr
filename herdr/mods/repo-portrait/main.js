@@ -1,5 +1,4 @@
-import RichConversation from './transcript.js';
-import {AttachmentStrip, PictureViewer,richSession,chooseTerminal} from './attachments.js';
+import {AttachmentStrip, PictureViewer} from './attachments.js';
 import {mobileRequests,publishViews,placeMobile} from './mobile-sync.js';
 import Move, {receiveMove} from './move.js';
 import {streamStatus} from './activity.js';
@@ -24,7 +23,6 @@ import {
   findNode,
   ensureConversation,
   restoreConversation,
-  setChatView,
   fillInfoColumn,
   bindQuestion
 } from './stream-tree.js';
@@ -169,9 +167,9 @@ async function focusConversation(lane) {
     };
     delete done[lead.address];
     setShared(COMPLETE, done);
-    const session=richSession(lane,c,lead);
-    if(session)chooseTerminal(lane,session,false);
-    if(!session || agentState(lead)==='blocked')run('pane.focus',{terminal:lead.address});
+    run('pane.focus', {
+      terminal: lead.address
+    });
   } else try {
     await openExisting(c.cwd, c.stream, c.role, c.on, lane);
   }
@@ -217,7 +215,6 @@ export default class Portrait extends View {
     this.separateWindow = false;
     const panel = {
       picture: PictureViewer,
-      'rich-chat': RichConversation,
       move: Move,
       docker: Docker,
       tests: Tests,
@@ -488,14 +485,8 @@ export default class Portrait extends View {
       setShared('repo.portrait.displayed',displayed);
     const pendingFocus=shared('repo.portrait.focus-pending');
     if(pendingFocus && find(current,pendingFocus.node||pendingFocus.lane+'-conversation')?.content?.terminal===pendingFocus.terminal){
-      const lane=pendingFocus.lane, c=laneConfig(lane), lead=leadFor(terminals(),c);
-      const session=richSession(lane,c,lead), stack=find(current,lane+'-chat-view');
-      const awaitingNative=pendingFocus.node===lane+'-conversation' && stack && stack.active!==pendingFocus.node;
-      if(!awaitingNative){
-        setShared('repo.portrait.focus-pending',null);
-        if(pendingFocus.node || !session || agentState(lead)==='blocked')run('pane.focus',{terminal:pendingFocus.terminal});
-        else chooseTerminal(lane,session,false);
-      }
+      setShared('repo.portrait.focus-pending',null);
+      run('pane.focus',{terminal:pendingFocus.terminal});
     }
     const copy = JSON.parse(JSON.stringify(current));
     let changed = false;
@@ -521,8 +512,6 @@ export default class Portrait extends View {
         changed = true;
       }
       if(restoreConversation(copy,lane))changed=true;
-      const session=richSession(lane,c,lead);
-      if(setChatView(copy,lane,session?.chat,session?.native || agentState(lead)==='blocked'))changed=true;
       const dock = find(copy, lane + '-views'),
         stack = dock,
         hide = !selected[lane];
@@ -847,11 +836,6 @@ export default class Portrait extends View {
           icon: 'message',
           tone: tone === 'ready' ? 'ready' : tone === 'error' ? 'error' : null
         }).w_full())
-        .when(!!richSession(lane,c,lead),e=>e.child(control('native-conversation','Terminal controls',()=>{
-          chooseTerminal(lane,richSession(lane,c,lead),true);
-          view(lane,null);closeOverlay(p.overlay);
-          setShared('repo.portrait.focus-pending',{lane,terminal:lead.address,node:lane+'-conversation'});
-        },{icon:'rows'}).w_full()))
         .child(control('interaction-questions', 'Questions' + ((rows.some(r => agentState(r) === 'blocked') || flow?.state === 'needs-you') ? ' · needs you' : ''), () => {
           setShared('repo.portrait.questions',{...(shared('repo.portrait.questions')||{}),[lane]:null});
           view(lane, 'questions');
