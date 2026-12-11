@@ -4,7 +4,7 @@ import {KEY, machineOf, requestFile} from './scope.js';
 import {terminalPath,picturePath} from './conversation-links.js';
 
 export async function handleLink({link,source}) {
-  if (link.kind !== 'file') return 'pass';
+  if (!['file','conversation-image'].includes(link.kind)) return 'pass';
   const tree = layout(), pins = shared(KEY) || {};
   const ids = laneIds(tree).filter(id => ['-conversation','-questions'].some(s =>
     findNode(tree,id+s)?.content?.terminal === source.terminal));
@@ -14,7 +14,14 @@ export async function handleLink({link,source}) {
   const path = context && terminalPath(link, context.cwd, source.cwd || row?.cwd || context.cwd);
   const owned = ids.length === 1 && row && context?.on === machineOf(row.address) &&
     (row.labels?.['repo-tools.checkout'] || row.cwd) === context.cwd;
-  if (owned && path && picturePath(path)) {
+  if (link.kind === 'conversation-image') {
+    if (owned && row.created_ms===link.created && typeof link.chat==='string' && /^[0-9a-f]{64}$/.test(link.digest) && /^\d{1,18}-\d{1,4}$/.test(link.ref)) {
+      const target={cwd:context.cwd,on:context.on,address:row.address,created:row.created_ms,terminal:row.address.split('/').pop()};
+      openOverlay({mod:'repo-portrait',kind:'dialog',width:920,height:640,props:{
+        kind:'picture',target,chat:link.chat,item:{name:link.name,ref:link.ref,digest:link.digest},actual:true
+      }});
+    }
+  } else if (owned && path && picturePath(path)) {
     openOverlay({mod:'repo-portrait',kind:'dialog',width:920,height:640,props:{
       kind:'picture',target:{cwd:context.cwd,on:context.on,address:row.address,created:row.created_ms},
       item:{name:path.split('/').pop(),path}

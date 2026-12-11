@@ -2,6 +2,7 @@
 """Display bounded raster previews from one checkout or one live chat. Read-only."""
 import base64
 import hashlib
+import html
 import json
 import os
 from pathlib import Path
@@ -60,6 +61,32 @@ def attached_file(folder, name):
         raise ValueError('Not a worktree or verified mobile attachment')
 
 
+def upload_dir(terminal):
+    state = Path(os.environ.get('XDG_STATE_HOME', Path.home()/'.local/state'))
+    return state/'herdr-core'/'default'/'files'/terminal
+
+
+def conversation_file(folder, name, terminal, chat, staged, generated):
+    if not isinstance(name, str):
+        raise ValueError('Missing image path')
+    path = Path(name)
+    if terminal and re.fullmatch(r't[0-9a-z]+', terminal) and path.is_absolute():
+        private = []
+        if staged:
+            private.append(upload_dir(terminal))
+            if re.fullmatch(r'codex-clipboard-[a-zA-Z0-9_-]+\.png', path.name):
+                private.append(Path(tempfile.gettempdir()).resolve())
+        if generated and chat and re.fullmatch(repo_reboot.UUID, chat):
+            private.append(Path(os.environ.get('CODEX_HOME', Path.home()/'.codex'))/'generated_images'/chat)
+        for base in private:
+            # macOS reports both /var and /private/var for the process temp dir.
+            if path.parent.resolve() == base.resolve() and not path.is_symlink():
+                candidate = workspace_file(base.resolve(), path.name)
+                if candidate.stat().st_uid == os.getuid():
+                    return candidate
+    return (attached_file if staged else workspace_file)(folder, name)
+
+
 class Picture(NamedTuple):
     name: str
     source: Union[str, Path]
@@ -67,7 +94,7 @@ class Picture(NamedTuple):
 
 # Only user-visible message fields are rendered. Tool arguments, reasoning,
 # system/developer messages and provider metadata never become chat text.
-def message(record, folder):
+def message(record, folder, terminal=None, chat=None):
     if not isinstance(record, dict):
         return None
     kind = record.get('type')
@@ -77,9 +104,9 @@ def message(record, folder):
         if isinstance(value, str) and value:
             blocks.append(value)
 
-    def file(name, staged=False):
+    def file(name, staged=False, generated=False):
         try:
-            path = (attached_file if staged else workspace_file)(folder, name)
+            path = conversation_file(folder, name, terminal, chat, staged, generated)
         except (ValueError, OSError, RuntimeError, TypeError):
             return False
         blocks.append(Picture(path.name, path))
@@ -87,6 +114,9 @@ def message(record, folder):
 
     def markdown(value):
         if not isinstance(value, str):
+            return
+        if '](' not in value:
+            text(value)
             return
         value = NATIVE_THUMBNAIL.sub(lambda m: '![Preview](' + m[1] + ')',value)
         start = 0
@@ -136,7 +166,7 @@ def message(record, folder):
         elif item_type == 'ImageView':
             file(item.get('path'), staged=True)
         elif item_type == 'ImageGeneration':
-            file(item.get('saved_path') or item.get('savedPath'))
+            file(item.get('saved_path') or item.get('savedPath'), generated=True)
     elif kind == 'event_msg' and payload.get('type') == 'user_message':
         role = 'You'
         markdown(payload.get('message'))
@@ -160,6 +190,12 @@ def message(record, folder):
                 embedded(part.get('image_url'))
             elif role == 'You' and part.get('type') == 'input_text':
                 markdown(part.get('text'))
+    elif kind == 'response_item' and payload.get('type') == 'image_generation_call':
+        role = 'Generated image'
+        if not file(payload.get('saved_path'), generated=True):
+            result = payload.get('result')
+            if isinstance(result, str) and result:
+                embedded('data:image/png;base64,' + result)
     elif kind == 'response_item' and payload.get('type') == 'function_call' and payload.get('name', '').split('.')[-1] == 'view_image':
         role = 'Viewed image'
         args = json.loads(payload.get('arguments') or '{}')
@@ -172,7 +208,7 @@ def message(record, folder):
                 embedded(part.get('image_url'))
     elif kind == 'event_msg' and payload.get('type') == 'image_generation_end':
         role = 'Generated image'
-        file(payload.get('saved_path'))
+        file(payload.get('saved_path') or payload.get('savedPath'), generated=True)
     elif kind in ('assistant', 'user') and not record.get('isMeta'):
         role = 'Agent' if kind == 'assistant' else 'You'
         content = (record.get('message') or {}).get('content')
@@ -195,6 +231,14 @@ def message(record, folder):
         return None
     if role == 'You' and isinstance(blocks[0], str) and blocks[0].lstrip().startswith(CONTEXT_PREFIXES):
         return None
+    # hc put pastes a quoted path as text. Import only uploads from this terminal.
+    if role == 'You' and terminal:
+        prefix = str(upload_dir(terminal)) + '/'
+        for part in tuple(blocks):
+            if isinstance(part, str) and prefix in part:
+                for m in re.finditer(re.escape(prefix) + r"""[^\n'"<>]+?\.(?:png|jpe?g|gif|webp|heic|heif|tiff?|bmp)(?=[\s'"<>]|$)""", part, re.I):
+                    if not any(isinstance(p, Picture) and str(p.source) == m[0] for p in blocks):
+                        file(m[0], staged=True)
     return role, blocks
 
 
@@ -203,8 +247,8 @@ MESSAGE_MARKUP = re.compile(r'(?P<code>^`{3,}[^\n]*\n[\s\S]*?^`{3,}[^\n]*(?=\n|$
 CONTEXT_PREFIXES = ('<environment_context>', '<user_instructions>', '# AGENTS.md instructions', '<system-reminder>')
 
 
-def entries(record, folder):
-    row = message(record, folder)
+def entries(record, folder, terminal=None, chat=None):
+    row = message(record, folder, terminal, chat)
     return [block for block in row[1] if isinstance(block, Picture)] if row else []
 
 
@@ -223,11 +267,11 @@ def live_history(folder, address):
     return session['chat'], Path(session['history'])
 
 
-def parse(line, folder):
+def parse(line, folder, terminal=None, chat=None):
     try:
-        if not any(token in line for token in (b'](', b'local_images', b'input_image', b'view_image', b'"images"', b'"base64"', b'image_generation_end', b'ImageView', b'ImageGeneration', b'local_image', b'image_url')):
+        if not any(token in line for token in (b'](', b'local_images', b'input_image', b'view_image', b'"images"', b'"base64"', b'image_generation_', b'ImageView', b'ImageGeneration', b'local_image', b'image_url')):
             return []
-        return entries(json.loads(line), folder)
+        return entries(json.loads(line), folder, terminal, chat)
     except (ValueError, AttributeError, KeyError, TypeError):
         return []
 
@@ -264,13 +308,13 @@ def history_window(history, before=None):
         return data.splitlines(keepends=True), start, end
 
 
-def recent(history, folder):
+def recent(history, folder, terminal=None, chat=None):
     lines, start, _ = history_window(history)
     offset = start + sum(map(len, lines))
     result, seen = [], set()
     for line in reversed(lines):
         offset -= len(line)
-        for i, (name, value) in reversed(list(enumerate(parse(line, folder)))):
+        for i, (name, value) in reversed(list(enumerate(parse(line, folder, terminal, chat)))):
             key = str(value) if isinstance(value,Path) else hashlib.sha256(value.encode()).hexdigest()
             if key in seen:
                 continue
@@ -281,7 +325,7 @@ def recent(history, folder):
     return result
 
 
-def get_item(history, folder, ref):
+def get_item(history, folder, ref, terminal=None, chat=None):
     match = re.fullmatch(r'(\d{1,18})-(\d{1,4})',ref)
     if not match:
         raise ValueError('Invalid image reference')
@@ -291,7 +335,7 @@ def get_item(history, folder, ref):
         if offset and f.read(1) != b'\n':
             raise ValueError('Image reference has changed.')
         line = f.readline(HISTORY + 1)
-    items = parse(line,folder) if len(line) <= HISTORY else []
+    items = parse(line,folder,terminal,chat) if len(line) <= HISTORY else []
     if i >= len(items):
         raise ValueError('Image is no longer available in this conversation.')
     return items[i][1]
@@ -366,8 +410,124 @@ def inline_markdown(folder, name):
     return f'![Preview](./{thumb}) [Open original](./{link})'
 
 
+def anchor_keys(role, blocks, index, picture, folder):
+    if role == 'You':
+        # Provider wrappers describe the image; Codex paints only the marker.
+        plain = ' '.join(b for b in blocks if isinstance(b, str) and
+                         not re.fullmatch(r'\s*(?:<image\b[^>]*>|</image>)\s*', b))
+        plain = re.sub(r'\[Image #\d+\]', '', plain)
+        prefix = ''.join(plain.split())[:48]
+        yield 'user:' + hashlib.sha256(prefix.encode()).hexdigest() + ':' + str(index + 1)
+    if isinstance(picture.source, Path):
+        path = picture.source
+        yield 'path:' + str(path)
+        if path.is_relative_to(folder):
+            yield 'path:' + path.relative_to(folder).as_posix()
+        if role in ('Viewed image', 'Generated image'):
+            yield 'name:' + path.name
+
+
+def indexed_pictures(folder, terminal, chat, history, keys):
+    """Incrementally index one verified log. Store only hashed anchors and byte offsets."""
+    import sqlite3
+    directory = repo_reboot.STATE/'picture-index'
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ident = hashlib.sha256(str(history.resolve()).encode()).hexdigest()
+    def hashed(value):
+        return hashlib.sha256(value.encode()).hexdigest()
+    db = sqlite3.connect(directory/(ident+'.sqlite'), timeout=6)
+    try:
+        with db:
+            db.execute('CREATE TABLE IF NOT EXISTS cursor (identity TEXT, pos INTEGER)')
+            db.execute('CREATE TABLE IF NOT EXISTS matches (anchor TEXT, digest TEXT, ref TEXT, priority INTEGER, PRIMARY KEY(anchor,digest))')
+            db.execute('BEGIN IMMEDIATE')
+            with history.open('rb') as f:
+                st = os.fstat(f.fileno())
+                identity = f'v2:{st.st_dev}:{st.st_ino}:{chat}'
+                previous = db.execute('SELECT identity,pos FROM cursor').fetchone()
+                start = previous[1] if previous and previous[0] == identity and previous[1] <= st.st_size else 0
+                if not start:
+                    db.execute('DELETE FROM matches')
+                f.seek(start)
+                while f.tell() < st.st_size:
+                    offset = f.tell()
+                    line = f.readline(HISTORY+1)
+                    if len(line) > HISTORY:
+                        while line and not line.endswith(b'\n'):
+                            line = f.readline(65536)
+                        if not line:
+                            f.seek(offset)
+                            break
+                        continue
+                    if not line.endswith(b'\n'):
+                        f.seek(offset)
+                        break
+                    if not any(t in line for t in (b'input_image', b'local_image', b'image_url', b'view_image', b'ImageGeneration', b'ImageView', b'image_generation_', b'base64', b'](', b'/files/', b'"images"')):
+                        continue
+                    try:
+                        record = json.loads(line)
+                        parsed = message(record, folder, terminal, chat)
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                    if not parsed:
+                        continue
+                    role, blocks = parsed
+                    for i, image in enumerate(p for p in blocks if isinstance(p, Picture)):
+                        # A response often mirrors a local paste as embedded bytes.
+                        # Prefer that durable copy for user markers, even after the temp file expires.
+                        embedded = isinstance(image.source, str)
+                        source_identity = str(image.source)
+                        if embedded and role == 'You' and record.get('type')=='response_item':
+                            # The Codex wire and UI records identify the same upload by
+                            # its source path. The wire copy survives temp file cleanup.
+                            parts = (record.get('payload') or {}).get('content') or []
+                            wrappers = [m[1] for part in parts if isinstance(part,dict)
+                                        for m in [re.fullmatch(r'<image\b[^>]*? path="([^"]+)">',part.get('text',''))] if m]
+                            if i < len(wrappers):
+                                source_identity = html.unescape(wrappers[i])
+                                # Match the verified file's canonical spelling without
+                                # resolving arbitrary paths supplied by chat metadata.
+                                if sys.platform == 'darwin':
+                                    for alias in ('/var/', '/tmp/'):
+                                        if source_identity.startswith(alias):
+                                            source_identity = '/private' + source_identity
+                                            break
+                        digest = hashed(source_identity)
+                        for key in anchor_keys(role, blocks, i, image, folder):
+                            db.execute('INSERT INTO matches VALUES (?,?,?,?) ON CONFLICT(anchor,digest) DO UPDATE SET ref=excluded.ref, priority=excluded.priority WHERE excluded.priority >= priority',
+                                       (hashed(key),digest,f'{offset}-{i}',int(embedded)))
+                db.execute('DELETE FROM cursor')
+                db.execute('INSERT INTO cursor VALUES (?,?)', (identity,f.tell()))
+        result = []
+        assets = {}
+        for key in keys:
+            rows = db.execute('SELECT ref,priority FROM matches WHERE anchor=? ORDER BY priority DESC LIMIT 2', (hashed(key),)).fetchall()
+            if len(rows) != 1:
+                continue
+            ref = rows[0][0]
+            try:
+                value = get_item(history,folder,ref,terminal,chat)
+                if ref not in assets:
+                    raw = value.read_bytes() if isinstance(value,Path) else base64.b64decode(value.split(',',1)[1],validate=True)
+                    assets[ref] = preview(raw,'thumb')
+                    assets[ref]['original'] = hashlib.sha256(raw).hexdigest()
+                result.append(dict(key=key,ref=ref,name=value.name if isinstance(value,Path) else 'Attached image'))
+            except (ValueError,OSError,subprocess.SubprocessError):
+                continue
+        return dict(chat=chat,items=result,assets=assets)
+    finally:
+        db.close()
+
+
 def main(args):
     folder = root()
+    if len(args)==3 and args[0]=='lookup':
+        keys = json.loads(args[2])
+        if not isinstance(keys,list) or not 1 <= len(keys) <= 32 or not all(
+                isinstance(k,str) and len(k)<=4096 and k.startswith(('user:', 'path:', 'name:')) for k in keys):
+            raise ValueError('Invalid thumbnail anchors')
+        chat,history = live_history(folder,args[1])
+        return indexed_pictures(folder,args[1],chat,history,keys)
     if len(args)==3 and args[0]=='file' and args[2] in ('thumb','large'):
         return preview(workspace_file(folder,args[1]),args[2])
     if len(args)==2 and args[0]=='inline':
@@ -382,7 +542,7 @@ def main(args):
             chat, history = live_history(folder, args[1])
             if chat != args[2]:
                 raise ValueError('This terminal has changed conversations.')
-            value = get_item(history, folder, args[3])
+            value = get_item(history, folder, args[3], args[1], chat)
         raw, fmt, width, height = preview(value, 'original')
         if offset >= len(raw):
             raise ValueError('Invalid image position')
@@ -395,14 +555,14 @@ def main(args):
             # A link outside the repo must identify a *recent actual attachment*
             # of this terminal, in Heeler's private staging area.
             path=attached_file(folder,args[2])
-            for item,value in recent(history,folder):
+            for item,value in recent(history,folder,args[1],chat):
                 if isinstance(value,Path) and value==path:
                     return dict(chat=chat,item=item)
             raise ValueError('This image is not a recent attachment of this chat.')
         if args[0]=='list':
             revision = str(history.stat().st_size)
             items=[]
-            for item,value in recent(history,folder):
+            for item,value in recent(history,folder,args[1],chat):
                 if len(items)<3:
                     try:
                         item['preview']=preview(value,'thumb')
@@ -412,7 +572,7 @@ def main(args):
             return dict(chat=chat,items=items,revision=revision)
         if args[2] != chat:
             raise ValueError('This terminal has changed conversations.')
-        return preview(get_item(history,folder,args[3]),args[4])
+        return preview(get_item(history,folder,args[3],args[1],chat),args[4])
     raise ValueError('Invalid image request')
 
 

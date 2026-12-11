@@ -102,7 +102,7 @@ def open_window(source,lane,context=None):
   return launch_window(destination,context)
 
 def launch_window(destination,context):
- executable=shutil.which('herdr-app')
+ executable=os.environ.get('BOLLARD_HERDR_DESKTOP') or shutil.which('herdr-app')
  if not executable:raise RuntimeError('The Herdr desktop launcher is unavailable on this computer.')
  env=dict(os.environ,HERDR_APP_HOME=str(destination))
  # Reuse an existing display. An unacknowledged live launch must not be replayed.
@@ -191,7 +191,7 @@ def raise_process(pid):
 def focus_agent(source,context):
  terminal=context.get('terminal')
  if not isinstance(terminal,str) or not terminal:raise RuntimeError('Choose an agent to show.')
- executable=shutil.which('herdr-app')
+ executable=os.environ.get('BOLLARD_HERDR_DESKTOP') or shutil.which('herdr-app')
  if not executable:raise RuntimeError('Herdr desktop launcher is unavailable.')
  for _,home,lane,exact in agent_windows(source,context):
   env=dict(os.environ,HERDR_APP_HOME=str(home))
@@ -212,7 +212,7 @@ def focus_agent(source,context):
 def list_windows(source):
  origin=Path((load(source/'repo-window.json',{}) or {}).get('origin',str(source))).resolve()
  result=[]
- executable=shutil.which('herdr-app')
+ executable=os.environ.get('BOLLARD_HERDR_DESKTOP') or shutil.which('herdr-app')
  if not executable:raise RuntimeError('Herdr desktop launcher is unavailable.')
  for home in [origin,*sorted((origin/'screens').glob('*'))]:
   if home==source or not home.is_dir() or not (home/'herdr-app.sock').is_socket():continue
@@ -243,7 +243,7 @@ def move_view(source,lane,packet):
   if not match:raise RuntimeError('Destination window is closed; original view preserved.')
   if packet.get('placement',{}).get('target') not in [r['id'] for r in match['lanes']]:raise RuntimeError('Destination stream has changed; original view preserved.')
   destination=Path(match['home'])
- executable=shutil.which('herdr-app')
+ executable=os.environ.get('BOLLARD_HERDR_DESKTOP') or shutil.which('herdr-app')
  env=dict(os.environ,HERDR_APP_HOME=str(destination))
  command='repo-portrait.receive-move:'+quote(json.dumps(packet),safe='')
  sent=sp.run([executable,'do',command],env=env,capture_output=True,text=True,timeout=5)

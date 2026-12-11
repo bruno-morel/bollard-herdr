@@ -4,6 +4,7 @@ from importlib.machinery import SourceFileLoader
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
@@ -121,3 +122,59 @@ class MessagePicturesTest(unittest.TestCase):
             self.assertEqual(P.entries(dict(type='event_msg',payload=dict(type='agent_message',message=markup)),folder),
                              [P.Picture(image.name,image)])
             self.assertTrue(previews[0].read_bytes().startswith(b'\xff\xd8'))
+
+class IndexedPicturesTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'darwin','macOS temp path aliases')
+    def test_wire_paste_and_local_mirror_resolve_to_a_single_original(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as d:
+            folder=Path(d); image=folder/'photo.png'; image.write_bytes(base64.b64decode(PNG))
+            alias=str(image).removeprefix('/private')
+            parts=[dict(type='input_text',text=f'<image name=[Image #1] path="{alias}">'),
+                   dict(type='input_image',image_url=URI),dict(type='input_text',text='</image>'),
+                   dict(type='input_text',text='Look')]
+            wire=dict(type='response_item',payload=dict(type='message',role='user',content=parts))
+            mirror=dict(type='event_msg',payload=dict(type='user_message',message='Look',local_images=[str(image)]))
+            log=folder/'sample.jsonl'
+            log.write_text(json.dumps(wire)+'\n'+json.dumps(mirror)+'\n')
+            key='user:'+hashlib.sha256(b'Look').hexdigest()+':1'
+            with patch.object(P.repo_reboot,'STATE',folder/'state'):
+                result=P.indexed_pictures(folder,'t1','sample',log,[key])
+                self.assertEqual([item['ref'] for item in result['items']],['0-0'])
+
+    def test_history_distinguishes_reused_markers_and_reads_partial_appends(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            history=root/'history.jsonl'
+            def record(text, uri):
+                parts=[dict(type='input_text',text='<image name=[Image #1] path="/gone/picture.png">'),
+                       dict(type='input_image',image_url=uri),dict(type='input_text',text='</image>'),
+                       dict(type='input_text',text=text)]
+                return json.dumps(dict(type='response_item',payload=dict(type='message',role='user',content=parts)))
+            def key(text):
+                return 'user:'+hashlib.sha256(''.join(text.split())[:48].encode()).hexdigest()+':1'
+            first,second=key('First paste'),key('Second paste')
+            history.write_text(record('First paste',URI)+'\n'+record('Second paste',URI))
+            with patch.object(P.repo_reboot,'STATE',root/'state'):
+                lookup=lambda: P.indexed_pictures(root,'t1','sample',history,[first,second])
+                self.assertEqual([i['key'] for i in lookup()['items']],[first])
+                with history.open('a') as f:f.write('\n')
+                result=lookup()
+                self.assertEqual([i['key'] for i in result['items']],[first,second])
+                ref=result['items'][0]['ref']
+                self.assertEqual(P.get_item(history,root,ref,'t1','sample'),URI)
+                self.assertEqual(result['assets'][ref]['original'],hashlib.sha256(base64.b64decode(PNG)).hexdigest())
+                with history.open('a') as f:f.write(record('First paste',URI).replace('/gone/picture.png','/gone/other.png')+'\n')
+                self.assertEqual([i['key'] for i in lookup()['items']],[second])
+
+    def test_saved_generated_picture_and_assistant_link_match_exact_file(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d);img=folder/'output.png';img.write_bytes(base64.b64decode(PNG))
+            chat=folder/'chat.jsonl'
+            chat.write_text(json.dumps(dict(type='event_msg',payload=dict(type='image_generation_end',saved_path=str(img))))+'\n')
+            with patch.object(P.repo_reboot,'STATE',folder/'state'):
+                result=P.indexed_pictures(folder,'t1','sample',chat,['path:output.png','name:output.png','path:elsewhere.png'])
+                self.assertEqual([i['key'] for i in result['items']],['path:output.png','name:output.png'])
+                self.assertEqual(len(result['assets']),1)

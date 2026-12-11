@@ -17,10 +17,16 @@ function openPicture(t,chat,item) {
 export class PictureViewer {
   init(_p,cx) {
     if(checking())return;
-    const {target:t,chat,item}=props();
+    const {target:t,chat,item,actual}=props();
     cx.spawn(async cx=>{
       try {
         if(!terminals().some(row=>same(t,row)))throw Error('This conversation has closed.');
+        if(actual){
+          this.original=await originalPicture(options(t),item.path?['original-file',item.path]:['original',t.terminal,chat,item.ref],item.digest);
+          this.asset=this.original.asset;
+          this.zoomed=true;
+          cx.notify();return;
+        }
         this.asset=await picture(options(t),item.path?['file',item.path,'large']:['item',t.terminal,chat,item.ref,'large']);
       } catch(e){this.error=String(e);}
       cx.notify();

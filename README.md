@@ -101,8 +101,11 @@ The conversation uses the agent’s original terminal and composer. Codex can
 show a small local thumbnail within a reply. For a worktree image,
 `repo-picture inline ./path/to/image.png` emits the Markdown and caches a
 128-pixel preview in ignored scratch/. Command-click **Open original**
-to open the picture, then choose **Actual size** for the original. Sent uploads
-that Codex represents with text markers are available in the header gallery.
+to open the picture, then choose **Actual size** for the original. The Bollard native desktop build also turns a sent image marker, or a verified image
+link from the agent, into a clickable thumbnail in those same terminal cells.
+A plain click opens the original at actual size. Matching happens against the
+owning chat on its host, including after a scroll or resume. Ambiguous markers
+stay as text. The stock Herdr app exposes sent uploads in the header gallery.
 The gallery keeps three clickable thumbnails and the Conversation menu lists
 up to six recent pictures from this chat, including verified Heeler uploads.
 Raster decoding and PDF text previews currently require macOS on the

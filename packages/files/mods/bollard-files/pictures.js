@@ -38,7 +38,7 @@ export async function cachePicture({digest,data}) {
 
 // A fit-to-window thumbnail can lose fine detail. Transfer the verified source
 // in bounded chunks for a scrollable 1:1 view, including distant SSH hosts.
-export async function originalPicture(options, args) {
+export async function originalPicture(options, args, expectedDigest) {
   let data, digest, name, width, height;
   const dir=appHome()+'/'+folder;
   await (setup ||= cacheDir(dir).catch(e=>{setup=null;throw e;}));
@@ -48,6 +48,7 @@ export async function originalPicture(options, args) {
     const part=JSON.parse(r.stdout);
     if(!/^[a-f0-9]{64}$/.test(part.digest) || !['png','jpeg','gif','webp','heic','heif','tiff','bmp'].includes(part.format)
         || !Number.isInteger(part.size) || part.size<1 || part.size>16*1024*1024)throw Error('Invalid image');
+    if(expectedDigest && part.digest!==expectedDigest)throw Error('This picture changed. Reopen it from the conversation.');
     if(!data){
       width=part.width;height=part.height;
       if(!Number.isInteger(width)||!Number.isInteger(height)||Math.min(width,height)<1||width*height>50000000)throw Error('Invalid image dimensions');
