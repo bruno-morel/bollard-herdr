@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import shlex
 import repo_stream_hc as hc
+import repo_helper_retire as retirement
 import repo_stream_shell as shell
 import repo_auto_confirm as policy
 import repo_stream_download as downloads
@@ -235,6 +236,103 @@ class AutoConfirm(unittest.TestCase):
             with self.assertRaises(ValueError):
                 policy.run(self.tree, "demo", ["hc", "exec", "anything"])
             execute.assert_not_called()
+
+    def research_helper(self):
+        self.switch("on")
+        stream = policy.Stream(self.tree, "demo")
+        token, parent, address = "abcdef0123", "t1", "t2"
+        name = f"helper-{stream.repo_key[:8]}-{token}"
+        hc_path = self.base.resolve() / ".local/bin/hc"
+        job = self.base.resolve() / ".local/state/repo-tools/agents" / stream.repo_key / "demo/workflow" / f"helper-{token}.json"
+        job.parent.mkdir(parents=True)
+        job.write_text(json.dumps(dict(kind="research", agent="codex", root=str(self.tree), branch="codex/demo",
+                                       parent=parent, from_lead=True)))
+        labels = {"repo-tools.repo": stream.repo_key, "repo-tools.stream": "demo", "repo-tools.checkout": str(self.tree)}
+        lead = dict(address=parent, cwd=str(self.tree), labels={**labels, "repo-tools.role": "work"})
+        argv = ["codex", "--no-daemon", "--cd", str(self.tree), "--sandbox", "read-only", "--ask-for-approval", "never"]
+        row = dict(address=address, name=name, created_ms=123, parent=parent, cwd=str(self.tree), state="live",
+                   reported=True, turn=1, pid=123, rm=False, status_ms=15, status=dict(app="codex", state="idle"),
+                   foreground=dict(name="codex", pid=123, argv=argv),
+                   argv=["python3", str(hc_path.with_name("repo-flow.py")), "_helper", str(job)],
+                   labels={**labels, "repo-tools.role": "helper", "repo-tools.parent-checkout": str(self.tree)})
+        active = []
+        actions = []
+
+        def command(argv, cwd, **_):
+            self.assertEqual(argv[0], str(hc_path))
+            args = argv[1:]
+            if args[0] == "get":
+                return json.dumps(lead if args[1] == parent else row)
+            if args == ["ls", "--json"]:
+                return json.dumps(dict(terminals=active))
+            actions.append(args)
+            if args == ["send", "--if", "idle", address, "/exit"]:
+                row.update(state="finished", reason="exited", pid=None, foreground=None)
+            elif args == ["rm", address]:
+                self.assertEqual(row["state"], "finished")
+            else:
+                self.fail(str(args))
+            return "{}"
+
+        for module in (hc, retirement):
+            self.enter_patch(patch.object(module, "HC", str(hc_path)))
+        self.enter_patch(patch.object(shell, "bounded", side_effect=command))
+        self.enter_patch(patch.object(shell, "tickets", return_value=self.base))
+        event = dict(hook_event_name="PreToolUse", tool_name="Bash", cwd=str(self.tree),
+                     tool_input={"command": f"hc kill {name}; hc rm {name}"})
+        env = dict(HC_TERMINAL_ID=parent, BOLLARD_AUTO_CONFIRM_ROOT=str(self.tree), BOLLARD_AUTO_CONFIRM_STREAM="demo")
+        return event, env, row, active, actions, job
+
+    def enter_patch(self, patcher):
+        value = patcher.start()
+        self.addCleanup(patcher.stop)
+        return value
+
+    def test_retire_only_named_completed_research_helper(self):
+        event, env, row, active, actions, job = self.research_helper()
+        make_ticket = lambda: shlex.split(shell.intercept(event, env)["hookSpecificOutput"]["updatedInput"]["command"])[2]
+        token = make_ticket()
+        self.assertEqual(actions, [])
+        self.assertIn(row["name"], shell.consume(token, self.tree))
+        self.assertEqual(actions, [["send", "--if", "idle", "t2", "/exit"], ["rm", "t2"]])
+        with self.assertRaises(FileNotFoundError):
+            shell.consume(token, self.tree)
+        actions.clear()
+        shell.consume(make_ticket(), self.tree)
+        self.assertEqual(actions, [["rm", "t2"]])
+
+    def test_retirement_refuses_unsafe_targets_and_stale_tickets(self):
+        event, env, row, active, actions, job = self.research_helper()
+        def preview():
+            return shlex.split(shell.intercept(event, env)["hookSpecificOutput"]["updatedInput"]["command"])[2]
+        for overrides in (dict(turn=0), dict(reported=False), dict(status={"app": "codex", "state": "working"}),
+                          dict(status={"app": "codex", "state": "blocked"}), dict(parent="t3"), dict(cwd=str(self.other))):
+            with self.subTest(overrides=overrides), patch.dict(row, overrides), self.assertRaises(ValueError):
+                preview()
+        with patch.dict(env, HC_TERMINAL_ID="t3"), self.assertRaises(ValueError):
+            preview()
+        active.append(dict(address="t3", parent="t2"))
+        with self.assertRaises(ValueError):
+            preview()
+        active.clear()
+        for overrides in (dict(turn=2), dict(created_ms=124), dict(status_ms=16)):
+            token = preview()
+            with patch.dict(row, overrides), self.assertRaises(ValueError):
+                shell.consume(token, self.tree)
+        token = preview()
+        self.switch("off")
+        with self.assertRaises(ValueError):
+            shell.consume(token, self.tree)
+        self.switch("on")
+        job.write_text(json.dumps({**json.loads(job.read_text()), "kind": "code"}))
+        with self.assertRaises(ValueError):
+            preview()
+        name = row["name"]
+        for bad in (f"hc kill {name}", f"hc kill {name}; hc rm t3", f"hc kill t2; hc rm t2",
+                    f"hc kill {name}; hc rm {name}; ps", f"hc kill {name} | hc rm {name}"):
+            with self.assertRaises(ValueError):
+                shell.parse(bad)
+        self.assertEqual(actions, [])
 
     def test_commons_redirects_are_revalidated(self):
         redirect = downloads.CommonsRedirect()

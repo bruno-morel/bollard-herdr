@@ -46,6 +46,7 @@ class Stream:
         # Git removes the grant with this worktree, even if its name is reused.
         self.marker = admin / "bollard-auto-confirm"
         key = hashlib.sha256(os.fsencode(common)).hexdigest()[:16]
+        self.repo_key = key
         self.project = f"work-{key}-{name}"
 
     def enabled(self):

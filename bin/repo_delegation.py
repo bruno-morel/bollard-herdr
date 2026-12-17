@@ -13,7 +13,7 @@ def guidance(role, stream, *, herdr):
             "Read hc --skill once for waiting and reading reports by the returned helper name. "
             "Use --kind code only for authorized edits in a clean, isolated helper worktree. "
             "If isolation is unavailable, keep the edits with the lead and delegate read-only work. "
-            "Collect the report and verify and integrate any changes before retiring your own finished child. Remove its isolated worktree only once its work is safely integrated; preserve unresolved changes."
+            "Collect the report and verify and integrate any changes before retiring your own finished child. For a completed research helper use hc kill HELPER; hc rm HELPER with the same returned name, after collecting its result. Remove its isolated worktree only once its work is safely integrated; preserve unresolved changes."
         )
     else:
         mechanism = (

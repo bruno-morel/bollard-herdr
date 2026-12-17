@@ -39,7 +39,7 @@ def metadata(target, cwd, bounded):
     return row
 
 
-def helper_identity(stream, target, bounded):
+def owned_helper(stream, target, bounded):
     row = metadata(target, stream.root, bounded)
     labels = row.get("labels") or {}
     parent = row.get("parent")
@@ -54,7 +54,12 @@ def helper_identity(stream, target, bounded):
             or not stream.root.samefile(labels.get("repo-tools.checkout") or "/")
             or not stream.root.samefile(lead.get("cwd") or "/")):
         raise ValueError("Helper parent does not belong to this worktree")
-    return row["address"], row["created_ms"], parent
+    return row
+
+
+def helper_identity(stream, target, bounded):
+    row = owned_helper(stream, target, bounded)
+    return row["address"], row["created_ms"], row["parent"]
 
 
 def read(stream, args, bounded, *, check_only):
