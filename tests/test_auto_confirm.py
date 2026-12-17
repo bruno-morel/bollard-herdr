@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import shlex
+import repo_stream_hc as hc
 import repo_stream_shell as shell
 import repo_auto_confirm as policy
 import repo_stream_download as downloads
@@ -182,6 +183,58 @@ class AutoConfirm(unittest.TestCase):
             self.assertEqual(shell.consume(shlex.split(rewritten)[2], self.tree), "second\n")
             with self.assertRaises(policy.Manual):
                 shell.intercept(dict(event, tool_input={"command": "sed -i '2d' example"}), env)
+
+    def test_helper_read_and_skill_pipeline_runs_without_executing_quoted_commands(self):
+        self.switch("on")
+        helper = "helper-01234567-0123456789"
+        command = (f"hc read --lines 110 {helper} | grep -iE 'milot|parc de kent|commons|[.][Jj][Pp][Gg]|license' "
+                   "| cut -c1-200 | tail -14; hc --skill | grep -E '(retire|hc kill|hc stop|hc rm)' | head -12")
+        event = dict(hook_event_name="PreToolUse", tool_name="Bash", cwd=str(self.tree), tool_input={"command": command})
+        env = dict(BOLLARD_AUTO_CONFIRM_ROOT=str(self.tree), BOLLARD_AUTO_CONFIRM_STREAM="demo")
+        helper_row = dict(address="ta", name=helper, parent="tb", created_ms=1, labels={
+            "repo-tools.role": "helper", "repo-tools.stream": "demo", "repo-tools.parent-checkout": str(self.tree)})
+        parent_row = dict(address="tb", cwd=str(self.tree), labels={
+            "repo-tools.role": "work", "repo-tools.stream": "demo", "repo-tools.checkout": str(self.tree)})
+        def execute(argv, cwd, **kwargs):
+            self.assertEqual(argv[0], hc.HC)
+            if argv[1] == "get":
+                return json.dumps(parent_row if argv[2] == "tb" else helper_row)
+            if argv[1:] == ["read", "--lines", "110", "ta"]:
+                return "skip\nMILOT\nparc de kent\n"
+            if argv[1:] == ["--skill"]:
+                return "skip\nuse hc kill or hc rm to retire a helper\n"
+            self.fail("Unexpected Herdr operation " + str(argv))
+        with patch.object(shell, "tickets", return_value=self.base), patch.object(policy, "bounded", side_effect=execute) as calls:
+            updated = shell.intercept(event, env)["hookSpecificOutput"]["updatedInput"]["command"]
+            self.assertTrue(all(call.args[0][1] == "get" for call in calls.call_args_list))
+            self.assertEqual(shell.consume(shlex.split(updated)[2], self.tree),
+                             "MILOT\nparc de kent\nuse hc kill or hc rm to retire a helper\n")
+            parent_row["labels"]["repo-tools.checkout"] = str(self.other)
+            with self.assertRaises(ValueError):
+                shell.intercept(event, env)
+            parent_row["labels"]["repo-tools.checkout"] = str(self.tree)
+            token = shlex.split(shell.intercept(event, env)["hookSpecificOutput"]["updatedInput"]["command"])[2]
+            helper_row["labels"]["repo-tools.parent-checkout"] = str(self.other)
+            calls.reset_mock()
+            with self.assertRaises(ValueError):
+                shell.consume(token, self.tree)
+            self.assertFalse(any(call.args[0][1] == "read" for call in calls.call_args_list))
+
+    def test_only_bounded_local_helper_reads_and_stdin_filters_are_eligible(self):
+        for cmd in ("hc --skill | grep -E 'hc kill'", "hc read ta --lines 500 | head -n 2"):
+            shell.parse(cmd)
+        for bad in ("hc rm ta", "hc read", "hc read --lines 501 ta", "hc read --lines 1 remote/ta",
+                    "hc read --lines 20 --all", "hc --skill | grep -E x /etc/passwd", "hc --skill | grep -f /etc/passwd",
+                    "hc --skill | cut -c1-4 /etc/passwd", "hc --skill | head -2 /etc/passwd",
+                    "hc --skill | sh", "hc --skill; hc kill ta", "hc --skill | grep $(pwd)",
+                    "hc --skill | grep x > out", "hc --skill; hc --skill;", "hc --skill || hc rm ta"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                shell.parse(bad)
+        self.switch("on")
+        with patch.object(policy, "bounded") as execute:
+            with self.assertRaises(ValueError):
+                policy.run(self.tree, "demo", ["hc", "exec", "anything"])
+            execute.assert_not_called()
 
     def test_commons_redirects_are_revalidated(self):
         redirect = downloads.CommonsRedirect()

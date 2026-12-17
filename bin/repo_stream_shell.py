@@ -10,7 +10,8 @@ import stat
 import subprocess
 import time
 
-from repo_auto_confirm import Manual, Stream, run
+import repo_stream_hc
+from repo_auto_confirm import Manual, Stream, host_env, run
 from repo_stream_download import download_args
 
 ERRORS = (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError)
@@ -49,6 +50,8 @@ def parse(command):
             separated = False
 
     first = stages[0]
+    if first[:1] == ["hc"]:
+        return first, repo_stream_hc.pipelines(stages, joins)
     if not first or first[0] not in ("ls", "pwd", "ps", "wc", "head", "tail", "grep", "sed", "curl", "docker"):
         raise Manual("Unsupported command")
     if not joins:
@@ -99,14 +102,16 @@ def intercept(event, env):
     if event.get("hook_event_name") != "PreToolUse" or event.get("tool_name") != "Bash":
         return {}
     command = event["tool_input"]["command"]
-    args, _ = parse(command)
+    args, plan = parse(command)
     name = env["BOLLARD_AUTO_CONFIRM_STREAM"]
     root = Path(env["BOLLARD_AUTO_CONFIRM_ROOT"]).resolve(strict=True)
     cwd = Path(event["cwd"]).resolve(strict=True)
     if not Stream(cwd, name).root.samefile(root):
         return {}
     directory = os.path.relpath(cwd, root)
-    run(root, name, args, directory, check_only=True)
+    sources = [pipe.source for pipe in plan] if args[0] == "hc" else [args]
+    for source in sources:
+        run(root, name, source, directory, check_only=True)
     token = issue(dict(root=str(root), stream=name, cwd=str(cwd), command=command))
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
             "updatedInput": {"command": shlex.join([str(EXECUTOR), "exec", token])}}}
@@ -126,8 +131,18 @@ def consume(token, cwd):
         raise Manual("Expired command ticket or wrong working directory")
     root = Path(record["root"])
     args, filter_spec = parse(record["command"])
+    directory = os.path.relpath(cwd, root)
+    if args[0] == "hc":
+        output = []
+        for pipe in filter_spec:
+            text = run(root, record["stream"], pipe.source, directory)
+            text, status = repo_stream_hc.filter_text(text, pipe.filters, cwd, host_env())
+            output.append(text)
+        if status:
+            raise Manual("".join(output) or "No matching lines")
+        return "".join(output)[:65536]
     data = bytearray() if filter_spec else None
-    output = run(root, record["stream"], args, os.path.relpath(cwd, root), capture=data)
+    output = run(root, record["stream"], args, directory, capture=data)
     if filter_spec:
         if filter_spec[0] == "bytes":
             return f"{len(data):8d} {download_args(args[1:])[1]}\n"

@@ -8,7 +8,7 @@ import subprocess
 from repo_auto_confirm import Manual, Stream, run
 from repo_state import write_json
 
-DESCRIPTION = ("Use this tool first for ls, pwd, ps, grep, head, tail, sed -n ranges, local health checks, public Wikimedia Commons category, file-page or media downloads to ignored scratch (-o), "
+DESCRIPTION = ("Use this tool first for ls, pwd, ps, grep, head, tail, sed -n ranges, hc --skill, hc read for this stream's helpers, local health checks, public Wikimedia Commons category, file-page or media downloads to ignored scratch (-o), "
                "or disposable stream Docker operations when auto-confirm is enabled. Pass literal argv. "
                "For an unsupported operation or disabled stream, use the ordinary shell and its approvals.")
 TOOL = {"name": "stream_command", "description": DESCRIPTION,

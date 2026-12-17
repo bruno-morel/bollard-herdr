@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import time
 
 from repo_stream_download import download
+import repo_stream_hc
 
 
 class Manual(ValueError):
@@ -59,7 +60,7 @@ class Stream:
         return str(path)
 
 
-def bounded(argv, cwd, seconds=30):
+def bounded(argv, cwd, seconds=30, *, max_bytes=65536, require_complete=False):
     with subprocess.Popen(argv, cwd=cwd, env=host_env(), stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True) as proc:
         end = time.monotonic() + seconds
@@ -74,8 +75,10 @@ def bounded(argv, cwd, seconds=30):
                     if not data:
                         break
                     chunks.extend(data)
-                    if len(chunks) > 65536:
-                        return bytes(chunks[:65536]).decode(errors="replace") + "\n[output limit reached]"
+                    if len(chunks) > max_bytes:
+                        if require_complete:
+                            raise Manual("Helper report exceeds the read limit; request fewer lines")
+                        return bytes(chunks[:max_bytes]).decode(errors="replace") + "\n[output limit reached]"
             if proc.wait(timeout=max(0.01, end - time.monotonic())):
                 raise Manual(chunks.decode(errors="replace")[:4000] or "Command failed")
             return chunks.decode(errors="replace")
@@ -215,6 +218,8 @@ def run(cwd, name, arguments, directory=".", *, check_only=False, capture=None):
     work = Path(stream.file(stream.root, directory, directory=True))
     if not work.is_dir():
         raise Manual("Working directory must be a stream directory")
+    if arguments[0] == "hc":
+        return repo_stream_hc.read(stream, arguments[1:], bounded, check_only=check_only)
     if arguments[0] == "curl" and len(arguments) >= 2:
         if any(arg.startswith("https://") for arg in arguments[1:]):
             try:
