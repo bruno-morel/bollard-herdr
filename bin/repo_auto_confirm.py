@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import time
 
 from repo_stream_download import download
+import repo_stream_git
 import repo_stream_hc
 import repo_stream_compose as compose
 
@@ -39,12 +40,14 @@ class Stream:
         self.name = name
         self.root = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
         common = (self.root / git(self.root, "rev-parse", "--git-common-dir")).resolve()
+        self.common = common
         admin = Path(git(self.root, "rev-parse", "--absolute-git-dir")).resolve()
         if (git(self.root, "symbolic-ref", "--short", "HEAD") != "codex/" + name
                 or not admin.parent.samefile(common / "worktrees")
                 or not Path((admin / "gitdir").read_text().strip()).samefile(self.root / ".git")):
             raise Manual("This checkout is not the selected linked stream")
         # Git removes the grant with this worktree, even if its name is reused.
+        self.admin = admin
         self.marker = admin / "bollard-auto-confirm"
         key = hashlib.sha256(os.fsencode(common)).hexdigest()[:16]
         self.repo_key = key
@@ -86,14 +89,20 @@ def bounded(argv, cwd, seconds=30, *, max_bytes=65536, require_complete=False, e
                     chunks.extend(data)
                     if len(chunks) > max_bytes:
                         if require_complete:
-                            raise Manual("Helper report exceeds the read limit; request fewer lines")
+                            raise Manual("Command exceeds the read limit; request fewer lines")
                         return bytes(chunks[:max_bytes]).decode(errors="replace") + "\n[output limit reached]"
             if proc.wait(timeout=max(0.01, end - time.monotonic())):
                 raise Manual(chunks.decode(errors="replace")[:4000] or "Command failed")
             return chunks.decode(errors="replace")
         finally:
             if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    # macOS can refuse a group signal after sandbox-exec starts.
+                    proc.kill()
 
 
 def parts(args, valid):
@@ -250,7 +259,7 @@ def docker_command(stream, cwd, args, execute, *, check_only=False):
     raise Manual("Use the normal approval flow for this Docker command")
 
 
-def run(cwd, name, arguments, directory=".", *, check_only=False, capture=None):
+def run(cwd, name, arguments, directory=".", *, check_only=False, capture=None, git_pipe_limit=None):
     stream = Stream(cwd, name)
     if not stream.enabled():
         raise Manual("Auto-confirm is off for this stream")
@@ -260,6 +269,8 @@ def run(cwd, name, arguments, directory=".", *, check_only=False, capture=None):
     work = Path(stream.file(stream.root, directory, directory=True))
     if not work.is_dir():
         raise Manual("Working directory must be a stream directory")
+    if arguments[0] == "git":
+        return repo_stream_git.read(stream, work, arguments[1:], git, bounded, check_only, git_pipe_limit)
     if arguments[0] == "hc":
         return repo_stream_hc.read(stream, arguments[1:], bounded, check_only=check_only)
     if arguments[0] == "curl" and len(arguments) >= 2:

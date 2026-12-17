@@ -14,8 +14,8 @@ from repo_auto_confirm import Manual, host_env, run
 from repo_stream_download import download_args, scratch_destination
 from repo_stream_hc import HELPER, text_filter
 
-TOKEN = re.compile(r"""[ \t]+|\n|&&|\|\||[;|]|'([^'\r\n]*)'|"\$(\w+)"|"([^"\\$`!\r\n]*)"|([A-Za-z0-9_./:=,+%@?*-]+)""")
-SOURCES = {"ls", "pwd", "ps", "wc", "head", "tail", "grep", "rg", "sed", "sort", "cut", "curl", "docker", "hc"}
+TOKEN = re.compile(r"""[ \t]+|\n|&&|\|\||[;|]|'([^'\r\n]*)'|"\$(\w+)"|"([^"\\$`!\r\n]*)"|([A-Za-z0-9_./:=,+%@?*~^-]+)""")
+SOURCES = {"ls", "pwd", "ps", "wc", "head", "tail", "grep", "rg", "sed", "sort", "cut", "curl", "docker", "hc", "git"}
 MAX_DATA = 32 * 1024 * 1024
 
 
@@ -234,7 +234,7 @@ def evaluate(plan, stream, cwd, *, check_only, retirement=None):
     count = 0
     deadline = time.monotonic() + 90
 
-    def source(args):
+    def source(args, piped):
         if args[0] == "curl" and any(x.startswith("https://") for x in args[1:]):
             _, dest, _, _ = download_args(args[1:])
             path = stream.root / scratch_destination(stream, cwd, dest)
@@ -271,7 +271,8 @@ def evaluate(plan, stream, cwd, *, check_only, retirement=None):
             if args[0] == "wc":
                 data = f"{int(data):8d} {args[-1]}\n".encode()
             return data, status
-        result = run(stream.root, stream.name, args, directory, check_only=check_only)
+        result = run(stream.root, stream.name, args, directory, check_only=check_only,
+                     git_pipe_limit=MAX_DATA if piped and args[0] == "git" else None)
         return (result or "").encode(), 0
 
     def sequence(groups, variables):
@@ -298,7 +299,7 @@ def evaluate(plan, stream, cwd, *, check_only, retirement=None):
             args = expand(group.stages[0], stream, cwd, pending, variables)
             if not stream.enabled():
                 raise Manual("Auto-confirm was turned off")
-            data, status = source(args)
+            data, status = source(args, len(group.stages) > 1)
             for stage in group.stages[1:]:
                 argv = filter_argv(stage)
                 if not check_only:

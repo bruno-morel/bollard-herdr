@@ -249,6 +249,60 @@ class AutoConfirm(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.preflight(bad)
 
+    def test_git_read_hook_runs_the_whole_checked_chain(self):
+        self.switch("on")
+        subprocess.run(["git", "add", "example"], cwd=self.tree, check=True)
+        command = "git --no-pager log -n 1 --oneline | head -1; git ls; git status --short"
+        env = dict(BOLLARD_AUTO_CONFIRM_ROOT=str(self.tree), BOLLARD_AUTO_CONFIRM_STREAM="demo")
+        event = dict(hook_event_name="PreToolUse", tool_name="Bash", cwd=str(self.tree), tool_input={"command": command})
+        with patch.object(shell, "tickets", return_value=self.base):
+            decision = shell.intercept(event, env)["hookSpecificOutput"]
+            self.assertEqual(decision["permissionDecision"], "allow")
+            output = shell.consume(shlex.split(decision["updatedInput"]["command"])[2], self.tree)
+        self.assertIn("base\nexample\nA  example", output)
+        for args in (["diff", "--cached", "--stat"], ["branch", "--show-current"],
+                     ["show", "--no-patch", "--oneline", "HEAD"], ["ls-tree", "--name-only", "HEAD"],
+                     ["rev-parse", "--short", "HEAD"], ["ls-files", "--stage", "--", "example"]):
+            expected = subprocess.check_output(["git", *args], cwd=self.tree, text=True)
+            self.assertEqual(policy.run(self.tree, "demo", ["git", *args]), expected)
+
+    def test_large_git_listing_filters_the_whole_result(self):
+        self.switch("on")
+        for n in range(800):
+            (self.tree / (f"file-{n:04d}-" + "a" * 88)).touch()
+        subprocess.run(["git", "add", "--all"], cwd=self.tree, check=True)
+        stream = policy.Stream(self.tree, "demo")
+        plan = pipeline.parse("git ls | wc -l")
+        self.assertEqual(pipeline.evaluate(plan, stream, self.tree, check_only=False).strip(), "801")
+        self.assertTrue(policy.run(self.tree, "demo", ["git", "ls"]).endswith("[output limit reached]"))
+
+    def test_git_reads_keep_the_subdirectory_and_stream_identity(self):
+        self.switch("on")
+        folder = self.tree / "docs"
+        folder.mkdir()
+        (folder / "guide.md").touch()
+        subprocess.run(["git", "add", "docs/guide.md"], cwd=self.tree, check=True)
+        self.assertEqual(policy.run(self.tree, "demo", ["git", "ls-files"], "docs"), "guide.md\n")
+        nested = self.tree / "nested"
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        with self.assertRaises(ValueError):
+            policy.run(self.tree, "demo", ["git", "log"], "nested", check_only=True)
+        self.switch("off")
+        with self.assertRaises(ValueError):
+            self.preflight("git log")
+
+    def test_git_reads_reject_writes_configuration_and_unchecked_aliases(self):
+        self.switch("on")
+        for command in ("git log --output=example", "git ls-files --recurse-submodules", "git branch new",
+                        "git diff --no-index /etc/hosts example", "git log --ext-diff", "git status -- ../repo",
+                        "git -c color.ui=always log", "git -C ../repo log", "git show HEAD:example",
+                        "git log --oneline && git reset --hard", "git fetch", "git push", "git clean -fd"):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                self.preflight(command)
+        subprocess.run(["git", "config", "alias.ls", "status --short"], cwd=self.tree, check=True)
+        with self.assertRaises(ValueError):
+            self.preflight("git ls")
+
     def test_ordinary_safe_read_uses_stream_executor(self):
         self.switch("on")
         event = dict(hook_event_name="PreToolUse", tool_name="Bash", cwd=str(self.tree),
