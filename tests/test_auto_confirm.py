@@ -217,6 +217,18 @@ class AutoConfirm(unittest.TestCase):
                 "https://creativecommons.org/by", "https://live.staticflickr.com/p/2.jpg"])
             self.assertEqual(opener.return_value.open.call_count, 2)
 
+    def test_hook_handles_checkout_path_with_different_case(self):
+        alias = self.tree.with_name(self.tree.name.swapcase())
+        if not alias.exists() or not alias.samefile(self.tree):
+            self.skipTest("Requires a case-insensitive volume")
+        self.switch("on")
+        folder = self.tree / "nested"
+        folder.mkdir()
+        (folder / "data").write_text("test\n")
+        stream = policy.Stream(alias, "demo")
+        plan = pipeline.parse("head -1 data | sort -u")
+        self.assertEqual(pipeline.evaluate(plan, stream, alias / "nested", check_only=False), "test\n")
+
     def test_safe_commands_compose_and_unsafe_short_circuited_branches_still_decline(self):
         self.switch("on")
         stream = policy.Stream(self.tree, "demo")

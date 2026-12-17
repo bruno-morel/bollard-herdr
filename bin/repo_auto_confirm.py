@@ -52,6 +52,13 @@ class Stream:
     def enabled(self):
         return not self.marker.is_symlink() and self.marker.is_file() and self.marker.read_bytes() == b"1\n"
 
+    def directory(self, cwd):
+        current = Path(cwd).resolve(strict=True)
+        for parent in (current, *current.parents):
+            if parent.samefile(self.root):
+                return str(current.relative_to(parent))
+        raise Manual("Working directory outside this stream")
+
     def file(self, cwd, text, directory=False):
         path = (cwd / text).resolve(strict=True)
         if path != self.root and self.root not in path.parents:

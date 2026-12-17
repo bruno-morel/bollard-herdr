@@ -226,8 +226,10 @@ def local_input(stream, path):
 def evaluate(plan, stream, cwd, *, check_only, retirement=None):
     if not stream.enabled():
         raise Manual("Auto-confirm is off for this stream")
-    cwd = cwd.resolve(strict=True)
-    directory = os.path.relpath(cwd, stream.root)
+    # macOS preserves the spelling passed to realpath even on a case-insensitive
+    # volume. Anchor the Git-relative cwd in Git's own spelling of the root.
+    directory = stream.directory(cwd)
+    cwd = stream.root / directory
     pending, output = {}, bytearray()
     count = 0
     deadline = time.monotonic() + 90
