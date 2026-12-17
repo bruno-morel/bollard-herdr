@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import repo_auto_confirm as policy
+import repo_stream_download as downloads
 
 CLI = Path(policy.__file__).with_name("repo-auto-confirm")
 
@@ -83,6 +85,52 @@ class AutoConfirm(unittest.TestCase):
                 policy.run(self.tree, "demo", args)
         with self.assertRaises(policy.Manual):
             policy.run(self.tree, "demo", ["pwd"], "..")
+
+    def test_commons_download_uses_ignored_scratch_and_reports_size(self):
+        self.switch("on")
+        (self.tree / ".gitignore").write_text("/scratch/\n")
+        scratch = self.tree / "scratch" / "parks"
+        scratch.mkdir(parents=True)
+        dest = scratch / "start.html"
+        url = "https://commons.wikimedia.org/wiki/File:Parc_La_Fontaine_59.jpg"
+        argv = ["curl", "-fsSL", "--max-time", "18", url, "-o", "scratch/parks/start.html"]
+        def response(data):
+            result = io.BytesIO(data)
+            result.status = 200
+            return result
+        with patch.object(downloads, "build_opener") as opener:
+            opener.return_value.open.return_value = response(b"park")
+            self.assertEqual(policy.run(self.tree, "demo", argv), "4 bytes saved to scratch/parks/start.html")
+            self.assertEqual(dest.read_bytes(), b"park")
+            self.assertEqual(policy.run(self.tree, "demo", ["wc", "-c", "scratch/parks/start.html"]).split()[0], "4")
+            opener.return_value.open.return_value = response(b"too big")
+            with patch.object(downloads, "LIMIT", 3), self.assertRaises(ValueError):
+                policy.run(self.tree, "demo", argv)
+            self.assertEqual(dest.read_bytes(), b"park")
+            self.assertEqual(list(scratch.iterdir()), [dest])
+            opener.reset_mock()
+            for extra in (["--data", "x"], ["-H", "Authorization: x"], ["-k"], ["--config", "file"]):
+                with self.assertRaises(ValueError):
+                    policy.run(self.tree, "demo", argv + extra)
+            (self.tree / "scratch" / "escape").symlink_to(self.main, target_is_directory=True)
+            for bad in ("out.html", "scratch/parks/../start.html", "scratch/escape/out.png",
+                        "scratch/parks/post-commit", "scratch/parks/.gitconfig"):
+                with self.assertRaises((ValueError, OSError, subprocess.SubprocessError)):
+                    policy.run(self.tree, "demo", argv[:-1] + [bad])
+            subprocess.run(["git", "add", "-f", "scratch/parks/start.html"], cwd=self.tree, check=True)
+            with self.assertRaises(subprocess.CalledProcessError):
+                policy.run(self.tree, "demo", argv)
+            opener.return_value.open.assert_not_called()
+
+    def test_commons_redirects_are_revalidated(self):
+        redirect = downloads.CommonsRedirect()
+        for bad in ("http://commons.wikimedia.org/wiki/File:test", "https://127.0.0.1/private",
+                    "https://upload.wikimedia.org/wikipedia/commons/%2e%2e/private",
+                    "https://commons.wikimedia.org/wiki/File:test?secret=x",
+                    "https://commons.wikimedia.org.evil.test/wiki/File:test"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                redirect.redirect_request(None, None, 302, "", {}, bad)
+        downloads.check_url("https://upload.wikimedia.org/wikipedia/commons/4/4d/Example.jpg")
 
     def test_docker_uses_local_socket_and_project_only(self):
         stream = policy.Stream(self.tree, "demo")

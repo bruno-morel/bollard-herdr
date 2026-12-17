@@ -198,7 +198,9 @@ Stream: {stream}
 Read AGENTS.md, CLAUDE.md, and applicable instructions for any files you edit.
 Read docs/REPO-WORKFLOW.md if present. Keep existing repository conventions.
 When the Bollard stream_command tool is available, use it for eligible local reads
-and stream Docker commands. If auto-confirm is off or the command is outside its
+and stream Docker commands. For public Commons file pages or media, pass curl and
+its arguments directly with -o under ignored scratch/. The tool reports byte count.
+If auto-confirm is off or the command is outside its
 scope, use the ordinary approval flow. A failed operation is not permission to retry it.
 Your role is {role.upper()}: {rules}
 

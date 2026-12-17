@@ -10,6 +10,8 @@ import tempfile
 from urllib.parse import urlsplit
 import time
 
+from repo_stream_download import download
+
 
 class Manual(ValueError):
     """Leave this operation to the usual command approval path."""
@@ -89,6 +91,8 @@ def parts(args, valid):
 def read_command(stream, cwd, name, args):
     def files(values, directory=False):
         return [stream.file(cwd, value, directory) for value in values]
+    if name == "wc" and args[:1] == ["-c"] and len(args) == 2:
+        return ["/usr/bin/wc", "-c", *files(args[1:])]
     if name == "ps" and args in ([], ["aux"], ["-ax"], ["-ef"], ["-A"]):
         return ["/bin/ps", *args]
     if name == "pwd" and not args:
@@ -202,6 +206,11 @@ def run(cwd, name, arguments, directory="."):
     if not work.is_dir():
         raise Manual("Working directory must be a stream directory")
     if arguments[0] == "curl" and len(arguments) >= 2:
+        if any(arg.startswith("https://") for arg in arguments[1:]):
+            try:
+                return download(stream, work, arguments[1:], git)
+            except ValueError as exc:
+                raise Manual(str(exc)) from exc
         url = urlsplit(arguments[-1])
         if (url.scheme != "http" or url.hostname not in ("localhost", "127.0.0.1")
                 or url.username or url.password or not url.port or url.query or url.fragment
