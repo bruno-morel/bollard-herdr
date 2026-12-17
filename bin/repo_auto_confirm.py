@@ -12,6 +12,7 @@ import time
 
 from repo_stream_download import download
 import repo_stream_hc
+import repo_stream_compose as compose
 
 
 class Manual(ValueError):
@@ -68,8 +69,8 @@ class Stream:
         return str(path)
 
 
-def bounded(argv, cwd, seconds=30, *, max_bytes=65536, require_complete=False):
-    with subprocess.Popen(argv, cwd=cwd, env=host_env(), stdin=subprocess.DEVNULL,
+def bounded(argv, cwd, seconds=30, *, max_bytes=65536, require_complete=False, env=None):
+    with subprocess.Popen(argv, cwd=cwd, env=host_env() if env is None else env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True) as proc:
         end = time.monotonic() + seconds
         chunks = bytearray()
@@ -133,6 +134,13 @@ def read_command(stream, cwd, name, args):
 
 
 def docker_command(stream, cwd, args, execute, *, check_only=False):
+    if args[:1] == ["compose"]:
+        try:
+            result = compose.config(stream, cwd, args[1:], execute, check_only)
+        except ValueError as exc:
+            raise Manual(str(exc)) from exc
+        if result is not NotImplemented:
+            return result
     docker = next((p for p in ("/usr/local/bin/docker", "/opt/homebrew/bin/docker", "/usr/bin/docker")
                    if os.access(p, os.X_OK)), None)
     if not docker:
@@ -147,8 +155,15 @@ def docker_command(stream, cwd, args, execute, *, check_only=False):
         return execute([docker, "--host", "unix://" + str(socket), *items], cwd)
     project = stream.project
     label = "label=com.docker.compose.project=" + project
-    def containers(all_states):
-        listed = invoke("ps", *(["-a"] if all_states else []), "--no-trunc", "--filter", label, "--format", "{{.ID}}")
+    def containers(all_states, service=None, lifecycle=None):
+        filters = ["--filter", "label=com.docker.compose.service=" + service] if service else []
+        if lifecycle:
+            filters.extend(["--filter", "label=com.docker.compose.oneoff=False"])
+            states = {"start": ("created", "exited"), "stop": ("running", "paused", "restarting"),
+                      "pause": ("running",), "unpause": ("paused",), "kill": ("running", "paused")}
+            for state in states.get(lifecycle, ()):
+                filters.extend(["--filter", "status=" + state])
+        listed = invoke("ps", *(["-a"] if all_states else []), "--no-trunc", "--filter", label, *filters, "--format", "{{.ID}}")
         ids = listed.split()
         if not parts(ids, r"[0-9a-f]{64}"):
             raise Manual("Unexpected container ID")
@@ -164,11 +179,30 @@ def docker_command(stream, cwd, args, execute, *, check_only=False):
             return
         return execute(["/usr/bin/curl", "-q", "--noproxy", "*", "--max-time", "5",
                         *args[2:]], cwd)
-    if args in (["ps"], ["ps", "-a"], ["compose", "ps"]):
+    if args in (["ps"], ["ps", "-a"]):
         if check_only:
             return
         return invoke("ps", *(["-a"] if "-a" in args else []), "--filter", label)
-    if args in (["compose", "down"], ["compose", "rm"], ["compose", "rm", "-f"]):
+    if args[:1] == ["compose"] and len(args) >= 2:
+        verb, tail = args[1], args[2:]
+        if verb in compose.READ_FLAGS:
+            try:
+                return compose.inspect_project(verb, tail, project, invoke, check_only)
+            except ValueError as exc:
+                raise Manual(str(exc)) from exc
+        if verb == "version" and tail in ([], ["--short"], ["--format", "json"]):
+            return None if check_only else invoke("compose", "version", *tail)
+        if verb in ("start", "stop", "restart", "pause", "unpause", "kill") and parts(tail, compose.NAME):
+            if check_only:
+                return
+            # Operate only on existing stream containers. Compose files cannot
+            # change the selected IDs, run host hooks or create new containers.
+            targets = []
+            for service in dict.fromkeys(tail or [None]):
+                targets.extend(containers(True, service, verb))
+            return invoke(verb, *targets) if targets else ""
+    if args in (["compose", "down"], ["compose", "down", "--remove-orphans"],
+                ["compose", "rm"], ["compose", "rm", "-f"], ["compose", "rm", "--force"]):
         # Use project-labelled immutable IDs. Repo-defined Compose lifecycle
         # hooks, external providers and volumes must never run during auto-confirm.
         if check_only:

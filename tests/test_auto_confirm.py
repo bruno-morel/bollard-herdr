@@ -421,6 +421,53 @@ class AutoConfirm(unittest.TestCase):
                 redirect.redirect_request(None, None, 302, "", {}, bad)
         downloads.check_url("https://upload.wikimedia.org/wikipedia/commons/4/4d/Example.jpg")
 
+    def test_compose_profile_service_list_uses_stream_hook_and_isolated_config(self):
+        self.switch("on")
+        for file in ("compose.yaml", "compose.override.yaml"):
+            (self.tree / file).write_text("services: {}")
+        command = "docker compose --profile deployment config --services"
+        env = dict(BOLLARD_AUTO_CONFIRM_ROOT=str(self.tree), BOLLARD_AUTO_CONFIRM_STREAM="demo")
+        event = dict(hook_event_name="PreToolUse", tool_name="Bash", cwd=str(self.tree), tool_input={"command": command})
+        with patch.object(os, "access", return_value=True), patch.object(shell, "tickets", return_value=self.base), \
+             patch.object(policy, "bounded", return_value="demo-deploy\n") as execute:
+            decision = shell.intercept(event, env)["hookSpecificOutput"]
+            self.assertEqual(decision["permissionDecision"], "allow")
+            execute.assert_not_called()
+            self.assertEqual(shell.consume(shlex.split(decision["updatedInput"]["command"])[2], self.tree), "demo-deploy\n")
+            argv = execute.call_args.args[0]
+            self.assertEqual(argv[0], "/usr/bin/sandbox-exec")
+            self.assertEqual(argv[-8:], ["-f", str(self.tree.resolve() / "compose.yaml"), "-f",
+                str(self.tree.resolve() / "compose.override.yaml"), "--profile", "deployment", "config", "--services"])
+            self.assertEqual(execute.call_args.kwargs["env"]["HOME"], "/var/empty")
+            for bad in ("docker compose -p another ps", "docker compose config --output example",
+                        "docker compose -f ../repo/.git/config config", command + "; docker compose exec demo sh"):
+                with self.subTest(command=bad), self.assertRaises(ValueError):
+                    self.preflight(bad)
+
+    def test_compose_inspection_and_existing_service_lifecycle(self):
+        stream = policy.Stream(self.tree, "demo")
+        calls = []
+        container = "a" * 64
+        def execute(argv, cwd):
+            args = argv[3:]
+            calls.append(args)
+            if args[0] == "ps":
+                self.assertIn("label=com.docker.compose.project=" + stream.project, args)
+                return "web\n" if "Label" in args[-1] else container
+            if args[0] == "compose":
+                self.assertEqual(args[args.index("-p") + 1], stream.project)
+                model = json.loads(Path(args[args.index("-f") + 1]).read_text())
+                self.assertEqual(model["services"], {"web": {"image": "scratch"}})
+            return ""
+        with patch.object(os, "access", return_value=True), patch.object(Path, "is_socket", return_value=True):
+            for args in (["logs", "--tail=20", "web"], ["ps", "--format", "json"], ["port", "web", "80"]):
+                policy.docker_command(stream, self.tree, ["compose", *args], execute)
+                self.assertIn(args[0], calls[-1])
+            policy.docker_command(stream, self.tree, ["compose", "pause", "web"], execute)
+            self.assertIn("label=com.docker.compose.service=web", calls[-2])
+            self.assertIn("status=running", calls[-2])
+            self.assertEqual(calls[-1], ["pause", container])
+
     def test_docker_uses_local_socket_and_project_only(self):
         stream = policy.Stream(self.tree, "demo")
         calls = []
