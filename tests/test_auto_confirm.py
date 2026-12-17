@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import shlex
+import repo_stream_pipeline as pipeline
 import repo_stream_hc as hc
 import repo_helper_retire as retirement
 import repo_stream_shell as shell
@@ -38,6 +39,10 @@ class AutoConfirm(unittest.TestCase):
 
     def switch(self, action):
         return json.loads(subprocess.check_output([str(CLI), action, "demo"], cwd=self.tree))["enabled"]
+
+    def preflight(self, command):
+        plan = pipeline.parse(command)
+        return pipeline.evaluate(plan, policy.Stream(self.tree, "demo"), self.tree, check_only=True)
 
     def test_setting_is_shared_live_and_expires_with_worktree(self):
         self.assertFalse(self.switch("status"))
@@ -131,8 +136,9 @@ class AutoConfirm(unittest.TestCase):
         (self.tree / ".gitignore").write_text("/scratch/\n")
         (self.tree / "scratch").mkdir()
         url = "https://commons.wikimedia.org/wiki/Category:Parc_des_Faubourgs"
+        commons_links = 'href="/wiki/File:[^"]+'
         cmd = (f"curl -fsSL --max-time 18 '{url}' -o scratch/park.html; "
-               f"rg -o '{shell.LINK_PATTERN}' scratch/park.html | sort -u | head -27")
+               f"rg -o '{commons_links}' scratch/park.html | sort -u | head -27")
         event = dict(hook_event_name="PreToolUse", tool_name="Bash", cwd=str(self.tree),
                      tool_input={"command": cmd})
         env = dict(BOLLARD_AUTO_CONFIRM_ROOT=str(self.tree), BOLLARD_AUTO_CONFIRM_STREAM="demo")
@@ -166,13 +172,70 @@ class AutoConfirm(unittest.TestCase):
             with self.assertRaises(policy.Manual):
                 ticket()
 
-        for bad in (cmd + "; ps", cmd + " > out", cmd.replace("sort -u", "sh"),
-                    cmd.replace(" | sort", " other-file | sort"), cmd.replace("head -27", "tail -27"),
+        self.switch("on")
+        for bad in (cmd + "; rm example", cmd + " > out", cmd.replace("sort -u", "sh"),
+                    cmd.replace(" | sort", " /etc/passwd | sort"), cmd.replace("head -27", "tail -f"),
                     cmd.replace("Category:", "Special:"), cmd.replace("-fsSL", "-fsSL --upload-file x"),
                     cmd.replace(" | sort", " | tee out | sort"), "ps && python3 script.py",
                     "curl $(cat token)", "ls foo*"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                shell.parse(bad)
+                self.preflight(bad)
+
+    def test_flickr_downloads_and_bounded_loop_as_one_request(self):
+        self.switch("on")
+        (self.tree / ".gitignore").write_text("/scratch/\n")
+        folder = self.tree / "scratch/parks"
+        folder.mkdir(parents=True)
+        (folder / "fa0.html").write_text("https://creativecommons.org/zero")
+        calls = [f"curl -fsSL --max-time 20 'https://www.flickr.com/photos/artist/{i}' -o scratch/parks/fa{i}.html"
+                 for i in (1, 2)]
+        command = "; ".join(calls) + (
+            r"""; for x in scratch/parks/fa?.html; do rg -o 'https://creativecommons.org/[^" <>]+|https://live.staticflickr.com/[^" <>]+\.jpg' "$x" | sort -u | head -8 | cut -c1-155; done""")
+        def response(i):
+            data = f'https://live.staticflickr.com/p/{i}.jpg https://creativecommons.org/by'.encode()
+            page = io.BytesIO(data)
+            page.status = 200
+            return page
+        event = dict(hook_event_name="PreToolUse", tool_name="Bash", cwd=str(self.tree), tool_input={"command": command})
+        env = dict(BOLLARD_AUTO_CONFIRM_ROOT=str(self.tree), BOLLARD_AUTO_CONFIRM_STREAM="demo")
+        with patch.object(downloads, "build_opener") as opener, patch.object(shell, "tickets", return_value=self.base):
+            decision = shell.intercept(event, env)["hookSpecificOutput"]
+            self.assertEqual(decision["permissionDecision"], "allow")
+            token = shlex.split(decision["updatedInput"]["command"])[2]
+            for bad in (command + "; rm example", command.replace("sort -u", "sort -o example"),
+                        command.replace("for x in scratch", "for x in ../scratch"),
+                        command.replace('do rg', 'do sh'), command.replace("www.flickr.com", "www.flickr.com.invalid"),
+                        command.replace('cut -c1-155', 'cut -c1-155 /etc/passwd')):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    self.preflight(bad)
+            opener.assert_not_called()
+            self.assertFalse((folder / "fa1.html").exists())
+            opener.return_value.open.side_effect = [response(1), response(2)]
+            output = shell.consume(token, self.tree)
+            self.assertEqual(output.splitlines(), ["https://creativecommons.org/zero",
+                "https://creativecommons.org/by", "https://live.staticflickr.com/p/1.jpg",
+                "https://creativecommons.org/by", "https://live.staticflickr.com/p/2.jpg"])
+            self.assertEqual(opener.return_value.open.call_count, 2)
+
+    def test_safe_commands_compose_and_unsafe_short_circuited_branches_still_decline(self):
+        self.switch("on")
+        stream = policy.Stream(self.tree, "demo")
+        command = "grep -F absent example && ls; grep -F absent example || head -1 example | sort -u; pwd | head -1"
+        plan = pipeline.parse(command)
+        self.preflight(command)
+        output = pipeline.evaluate(plan, stream, self.tree, check_only=False)
+        self.assertEqual(output.splitlines(), ["first", str(self.tree.resolve())])
+        self.preflight("ps | head -1")
+        self.preflight("pwd &&\n ls;\n head -1 example |\n sort -u;")
+        self.switch("off")
+        with self.assertRaises(policy.Manual):
+            self.preflight("rg -o first example | sort")
+        self.switch("on")
+        for bad in ("pwd || sed -i '2d' example", "ls && curl --data x https://example.test",
+                    "head -1 example | sh", "for x in example; do ls; docker exec other id; done",
+                    'for x in /etc/passwd; do head -1 "$x"; done'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.preflight(bad)
 
     def test_ordinary_safe_read_uses_stream_executor(self):
         self.switch("on")
@@ -223,14 +286,15 @@ class AutoConfirm(unittest.TestCase):
 
     def test_only_bounded_local_helper_reads_and_stdin_filters_are_eligible(self):
         for cmd in ("hc --skill | grep -E 'hc kill'", "hc read ta --lines 500 | head -n 2"):
-            shell.parse(cmd)
+            pipeline.parse(cmd)
+        self.switch("on")
         for bad in ("hc rm ta", "hc read", "hc read --lines 501 ta", "hc read --lines 1 remote/ta",
                     "hc read --lines 20 --all", "hc --skill | grep -E x /etc/passwd", "hc --skill | grep -f /etc/passwd",
                     "hc --skill | cut -c1-4 /etc/passwd", "hc --skill | head -2 /etc/passwd",
                     "hc --skill | sh", "hc --skill; hc kill ta", "hc --skill | grep $(pwd)",
-                    "hc --skill | grep x > out", "hc --skill; hc --skill;", "hc --skill || hc rm ta"):
+                    "hc --skill | grep x > out", "hc --skill;; hc --skill", "hc --skill || hc rm ta"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                shell.parse(bad)
+                self.preflight(bad)
         self.switch("on")
         with patch.object(policy, "bounded") as execute:
             with self.assertRaises(ValueError):
@@ -290,6 +354,7 @@ class AutoConfirm(unittest.TestCase):
 
     def test_retire_only_named_completed_research_helper(self):
         event, env, row, active, actions, job = self.research_helper()
+        event["tool_input"]["command"] += "; head -1 example"
         make_ticket = lambda: shlex.split(shell.intercept(event, env)["hookSpecificOutput"]["updatedInput"]["command"])[2]
         token = make_ticket()
         self.assertEqual(actions, [])
@@ -329,13 +394,13 @@ class AutoConfirm(unittest.TestCase):
             preview()
         name = row["name"]
         for bad in (f"hc kill {name}", f"hc kill {name}; hc rm t3", f"hc kill t2; hc rm t2",
-                    f"hc kill {name}; hc rm {name}; ps", f"hc kill {name} | hc rm {name}"):
+                    f"hc kill {name}; hc rm {name}; sh", f"hc kill {name} | hc rm {name}"):
             with self.assertRaises(ValueError):
-                shell.parse(bad)
+                self.preflight(bad)
         self.assertEqual(actions, [])
 
     def test_commons_redirects_are_revalidated(self):
-        redirect = downloads.CommonsRedirect()
+        redirect = downloads.ResearchRedirect()
         for bad in ("http://commons.wikimedia.org/wiki/File:test", "https://127.0.0.1/private",
                     "https://upload.wikimedia.org/wikipedia/commons/%2e%2e/private",
                     "https://commons.wikimedia.org/wiki/File:test?secret=x",

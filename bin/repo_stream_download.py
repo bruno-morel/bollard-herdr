@@ -1,4 +1,4 @@
-"""Bounded Wikimedia file-page and media downloads for a stream's ignored scratch."""
+"""Bounded public photo research downloads for a stream's ignored scratch."""
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -15,15 +15,18 @@ LIMIT = 16 * 1024 * 1024
 def check_url(url):
     parts = urlsplit(url)
     path = unquote(parts.path)
+    flickr = (parts.netloc in ("www.flickr.com", "flickr.com")
+             and re.fullmatch(r"/photos/[a-zA-Z0-9_@-]+/[0-9]+/?", parts.path))
     if (parts.scheme != "https" or parts.query or parts.fragment
             or re.search(r"[\\\x00-\x1f\x7f]", path)
             or any(component in (".", "..") for component in path.split("/"))
             or not ((parts.netloc == "commons.wikimedia.org" and path.startswith(("/wiki/File:", "/wiki/Category:")))
-                    or (parts.netloc == "upload.wikimedia.org" and path.startswith("/wikipedia/commons/")))):
-        raise ValueError("Auto-confirm supports Wikimedia Commons file pages, categories and media only")
+                    or (parts.netloc == "upload.wikimedia.org" and path.startswith("/wikipedia/commons/"))
+                    or flickr)):
+        raise ValueError("Expected a Wikimedia Commons resource or public Flickr photo page")
 
 
-class CommonsRedirect(HTTPRedirectHandler):
+class ResearchRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         check_url(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -55,7 +58,7 @@ def download_args(args):
         else:
             raise ValueError("Use the normal approval flow for these curl arguments")
     if not url or not output:
-        raise ValueError("A public Commons URL and a scratch output file are required")
+        raise ValueError("A supported photo URL and a scratch output file are required")
     return url, output, follow, timeout
 
 
@@ -108,23 +111,23 @@ def download(stream, cwd, args, git, *, check_only=False, capture=None):
     git(stream.root, "check-ignore", "--", str(dest))
     if check_only:
         return
-    opener = build_opener(ProxyHandler({}), CommonsRedirect() if follow else NoRedirect())
-    request = Request(url, headers={"User-Agent": "Bollard-Herdr/1.0 (public Commons research)"})
+    opener = build_opener(ProxyHandler({}), ResearchRedirect() if follow else NoRedirect())
+    request = Request(url, headers={"User-Agent": "Bollard-Herdr/1.0 (public photo research)"})
     total = 0
     deadline = time.monotonic() + timeout
     with scratch_output(stream, cwd, output) as handle:
         with opener.open(request, timeout=timeout) as response:
             if response.status != 200:
-                raise ValueError("Expected a complete Wikimedia response")
+                raise ValueError("Expected a complete photo research response")
             while True:
                 chunk = response.read1(65536)
                 if time.monotonic() > deadline:
-                    raise ValueError("Wikimedia download timed out")
+                    raise ValueError("Photo research download timed out")
                 if not chunk:
                     break
                 total += len(chunk)
                 if total > LIMIT:
-                    raise ValueError("Wikimedia download exceeds 16 MiB")
+                    raise ValueError("Photo research download exceeds 16 MiB")
                 handle.write(chunk)
                 if capture is not None:
                     capture.extend(chunk)
