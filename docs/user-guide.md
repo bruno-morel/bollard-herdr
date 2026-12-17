@@ -501,6 +501,8 @@ With auto-confirm enabled, eligible commands can be combined in pipelines, seque
 
 On JumpBox, the switch also covers local Git reads. For example, use `git ls` or `git ls-files` to list tracked files, `git log -n 10 --oneline` for history, and `git diff --cached --stat` for staged changes. It also handles `git status --short`, `git show HEAD`, `git ls-tree --name-only HEAD`, branch listings and revision lookups. A configured `git ls` alias with a different meaning, network operations and changes to the index, branches or worktree still go to Questions.
 
+A Work or Studio stream can check a sibling’s current terminal screen when both worktrees belong to the same repository and have auto-confirm enabled. For example, `hc read t7 | tail -c 1500` returns the last 1,500 bytes of that screen. Reading a sibling’s scrollback or sending it input still requires approval.
+
 On JumpBox, the switch covers Compose configuration queries such as `docker compose --profile deployment config --services`, including worktree-local Compose files and overrides. You can also inspect the existing stream project with `ps`, `logs`, `images`, `volumes`, `stats`, `top` and `port`, or start, stop, restart, pause, unpause and kill existing service containers. Build, push, exec and commands that create services from project files use the usual approval flow.
 
 Plain `docker ps` lists the stream’s project. An explicit name filter such as `docker ps --filter name=nav-map-123 --format '{{.Names}} {{.Status}}'` also finds matching standalone test containers on the local Docker host. You can combine this read with a process listing such as `ps -Ao pid,etime,command | grep '[t]ests/' | cut -c1-215`.

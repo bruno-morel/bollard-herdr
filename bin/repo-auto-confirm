@@ -8,7 +8,7 @@ import subprocess
 from repo_auto_confirm import Manual, Stream, run
 from repo_state import write_json
 
-DESCRIPTION = ("Use this tool first for ls, pwd, ps, read-only Git (ls, ls-files, ls-tree, log, show, diff, status, branch listings, rev-parse), grep, head, tail, sed -n ranges, hc --skill, hc read for this stream's helpers, local health checks, public Flickr photo page or Wikimedia Commons category, file-page or media downloads to ignored scratch (-o), "
+DESCRIPTION = ("Use this tool first for ls, pwd, ps, read-only Git (ls, ls-files, ls-tree, log, show, diff, status, branch listings, rev-parse), grep, head, tail, sed -n ranges, hc --skill, hc read for this stream's helpers or the current screen of an opted-in Work or Studio terminal in the same repository, local health checks, public Flickr photo page or Wikimedia Commons category, file-page or media downloads to ignored scratch (-o), "
                "stream Compose config/profile queries, project inspection, existing service lifecycle or disposable Docker operations when auto-confirm is enabled. Pass literal argv. "
                "For an unsupported operation or disabled stream, use the ordinary shell and its approvals.")
 TOOL = {"name": "stream_command", "description": DESCRIPTION,

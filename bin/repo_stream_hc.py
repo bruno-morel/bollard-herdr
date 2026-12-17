@@ -1,4 +1,4 @@
-"""Read this stream's Herdr helper reports and filter stdout without invoking a shell."""
+"""Read owned helper reports and opted-in peer screens without invoking a shell."""
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -41,6 +41,10 @@ def metadata(target, cwd, bounded):
 
 def owned_helper(stream, target, bounded):
     row = metadata(target, stream.root, bounded)
+    return verify_helper(stream, row, bounded)
+
+
+def verify_helper(stream, row, bounded):
     labels = row.get("labels") or {}
     parent = row.get("parent")
     if (labels.get("repo-tools.role") != "helper" or labels.get("repo-tools.stream") != stream.name
@@ -57,9 +61,29 @@ def owned_helper(stream, target, bounded):
     return row
 
 
-def helper_identity(stream, target, bounded):
-    row = owned_helper(stream, target, bounded)
-    return row["address"], row["created_ms"], row["parent"]
+def read_identity(stream, target, lines, bounded):
+    row = metadata(target, stream.root, bounded)
+    labels = row.get("labels") or {}
+    role = labels.get("repo-tools.role")
+    if role == "helper":
+        verify_helper(stream, row, bounded)
+        return row["address"], row["created_ms"], role, row["parent"]
+
+    name = labels.get("repo-tools.stream")
+    checkout = labels.get("repo-tools.checkout")
+    if (lines or role not in ("work", "studio") or row.get("parent") or row.get("state") != "live"
+            or type(row.get("created_ms")) is not int or labels.get("repo-tools.repo") != stream.repo_key
+            or not isinstance(name, str) or not checkout or not Path(checkout).samefile(row.get("cwd") or "/")):
+        raise ValueError("Expected the current screen of a managed stream in this repository")
+    argv = row.get("argv") or []
+    launcher = Path(HC).parent
+    work = role == "work" and argv[:3] == [str(launcher / "work"), "_herdr-pane", name]
+    pane = (argv[1:5] == [str(launcher / "repo_herdr.py"), "_pane", role, name]
+            and Path(argv[0]).name in ("python", "python3", "Python"))
+    if not (work or pane):
+        raise ValueError("Expected a managed Work or Studio terminal")
+    peer = stream.enabled_peer(checkout, name)
+    return row["address"], row["created_ms"], role, name, peer.admin
 
 
 def read(stream, args, bounded, *, check_only):
@@ -68,15 +92,15 @@ def read(stream, args, bounded, *, check_only):
         if not check_only:
             return bounded([HC, "--skill"], stream.root)
         return
-    identity = helper_identity(stream, target, bounded)
+    identity = read_identity(stream, target, lines, bounded)
     if check_only:
         return
     # Names can be retired or reassigned. Read the resolved address and verify
     # identity again before releasing any transcript text to the caller.
     text = bounded([HC, "read", "--lines", str(lines), identity[0]], stream.root,
                    seconds=4, max_bytes=1024 * 1024, require_complete=True)
-    if helper_identity(stream, target, bounded) != identity:
-        raise ValueError("Helper changed during the read")
+    if read_identity(stream, target, lines, bounded) != identity:
+        raise ValueError("Terminal changed during the read")
     return text
 
 
@@ -102,6 +126,10 @@ def text_filter(words):
         if len(args) == 2 and args[0] == "-c" and re.fullmatch(r"[1-9][0-9]{0,3}(?:-[1-9][0-9]{0,3})?", args[1]):
             return ["/usr/bin/cut", *args]
     if name in ("head", "tail"):
+        if args and re.fullmatch(r"-c[0-9]+", args[0]):
+            args = ["-c", args[0][2:], *args[1:]]
+        if len(args) == 2 and args[0] == "-c" and re.fullmatch(r"[1-9][0-9]{0,4}", args[1]) and int(args[1]) <= 65536:
+            return ["/usr/bin/" + name, *args]
         if len(args) == 1 and re.fullmatch(r"-[1-9][0-9]{0,2}", args[0]):
             return ["/usr/bin/" + name, "-n", args[0][1:]]
         if len(args) == 2 and args[0] == "-n" and re.fullmatch(r"[1-9][0-9]{0,2}", args[1]):

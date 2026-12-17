@@ -56,6 +56,12 @@ class Stream:
     def enabled(self):
         return not self.marker.is_symlink() and self.marker.is_file() and self.marker.read_bytes() == b"1\n"
 
+    def enabled_peer(self, checkout, name):
+        peer = Stream(checkout, name)
+        if not (peer.root.samefile(checkout) and self.common.samefile(peer.common) and self.enabled() and peer.enabled()):
+            raise Manual("Both streams must be opted in and belong to the same repository")
+        return peer
+
     def directory(self, cwd):
         current = Path(cwd).resolve(strict=True)
         for parent in (current, *current.parents):

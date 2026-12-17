@@ -350,6 +350,47 @@ class AutoConfirm(unittest.TestCase):
                 shell.consume(token, self.tree)
             self.assertFalse(any(call.args[0][1] == "read" for call in calls.call_args_list))
 
+    def test_status_read_from_opted_in_peer_through_shell_hook(self):
+        self.switch("on")
+        stream = policy.Stream(self.tree, "demo")
+        subprocess.run([str(CLI), "on", "second"], cwd=self.other, check=True, capture_output=True)
+        peer = policy.Stream(self.other, "second")
+        labels = {"repo-tools.repo": stream.repo_key, "repo-tools.stream": "second",
+                  "repo-tools.role": "work", "repo-tools.checkout": str(self.other)}
+        row = dict(address="tab", created_ms=123, state="live", cwd=str(self.other), labels=labels,
+                   argv=[str(Path(hc.HC).with_name("work")), "_herdr-pane", "second"])
+        command = "hc read tab | tail -c 1500"
+        event = dict(hook_event_name="PreToolUse", tool_name="Bash", cwd=str(self.tree), tool_input={"command": command})
+        env = dict(BOLLARD_AUTO_CONFIRM_ROOT=str(self.tree), BOLLARD_AUTO_CONFIRM_STREAM="demo")
+        screen = "start" + "x" * 1490 + " complete\n"
+        revoke_during_read = False
+
+        def execute(argv, cwd, **kwargs):
+            if argv == [hc.HC, "get", "tab", "--json"]:
+                return json.dumps(row)
+            self.assertEqual(argv, [hc.HC, "read", "--lines", "0", "tab"])
+            if revoke_during_read:
+                peer.marker.unlink()
+            return screen
+
+        with patch.object(shell, "tickets", return_value=self.base), patch.object(policy, "bounded", side_effect=execute):
+            decision = shell.intercept(event, env)["hookSpecificOutput"]
+            self.assertEqual(decision["permissionDecision"], "allow")
+            token = shlex.split(decision["updatedInput"]["command"])[2]
+            self.assertEqual(shell.consume(token, self.tree), screen[-1500:])
+            for bad in ("hc read --lines 10 tab", command + "; hc send tab hi", "hc read tab | tail -c 1500 /etc/passwd"):
+                with self.subTest(cmd=bad), self.assertRaises(ValueError):
+                    self.preflight(bad)
+            for change in ({"parent": "t2"}, {"argv": ["/bin/sh"]}, {"cwd": str(self.main)},
+                           {"labels": {**labels, "repo-tools.repo": "another"}}):
+                with self.subTest(change=change), patch.dict(row, change), self.assertRaises(ValueError):
+                    self.preflight(command)
+            revoke_during_read = True
+            with self.assertRaises(ValueError):
+                policy.run(self.tree, "demo", ["hc", "read", "tab"])
+            with self.assertRaises(ValueError):
+                self.preflight(command)
+
     def test_only_bounded_local_helper_reads_and_stdin_filters_are_eligible(self):
         for cmd in ("hc --skill | grep -E 'hc kill'", "hc read ta --lines 500 | head -n 2"):
             pipeline.parse(cmd)
