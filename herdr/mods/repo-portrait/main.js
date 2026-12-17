@@ -206,6 +206,11 @@ export default class Portrait extends View {
     this.started = Date.now();
     this.kind = props()?.kind || 'header';
     this.busy = false;
+    if (this.kind === 'actions') {
+      this.actionStream = laneConfig();
+      this.autoConfirm = null;
+      this.loadAutoConfirm('status', cx);
+    }
     this.error = '';
     this.seen = new Set();
     this.polling = false;
@@ -578,11 +583,32 @@ export default class Portrait extends View {
       }
     });
   }
+  loadAutoConfirm(action, cx) {
+    const c = this.actionStream;
+    if (!c?.stream || !c.cwd || this.autoPending) return;
+    this.autoPending = true;
+    this.autoError = '';
+    cx.spawn(async cx => {
+      try {
+        const r = await exec('repo-auto-confirm', [action, c.stream], {on:c.on, cwd:c.cwd});
+        if (r.code) throw Error(r.stderr || 'Host unavailable');
+        const value = JSON.parse(r.stdout);
+        if (value.stream !== c.stream || typeof value.enabled !== 'boolean') throw Error('Invalid stream response');
+        this.autoConfirm = value.enabled;
+      } catch (err) {
+        this.autoConfirm = null;
+        this.autoError = String(err);
+      } finally {
+        this.autoPending = false;
+        cx.notify();
+      }
+    });
+  }
   render(cx) {
     const t = theme(),
       p = props() || {},
       lane = p.lane,
-      c = laneConfig(),
+      c = this.actionStream || laneConfig(),
       lead = leadFor(terminals(), c),
       buttons = (items) => h_flex().gap(4).flex_wrap().items_center().children(items);
     if (this.panel) return this.panel.render(cx);
@@ -861,6 +887,11 @@ export default class Portrait extends View {
       });
       return v_flex().p(12).gap(5).bg(t.surface).text_color(t.foreground)
         .child(div().px(8).py(4).text_size(12).font_semibold().child(c.repo + ' · ' + c.stream))
+        .child(control('stream-auto-confirm',
+          this.autoPending ? 'Checking auto-confirm…' : this.autoError ? 'Auto-confirm unavailable · Retry' :
+          'Auto-confirm safe commands · ' + (this.autoConfirm ? 'On' : 'Off'),
+          () => this.loadAutoConfirm(this.autoConfirm == null ? 'status' : this.autoConfirm ? 'off' : 'on', cx),
+          {icon:'shield', selected:this.autoConfirm === true}))
         .when(!!lead, e => e.child(control('new-chat', 'New conversation · same stream', () => {
           const target = {
             ...c,

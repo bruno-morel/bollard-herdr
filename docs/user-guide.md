@@ -491,6 +491,12 @@ runner results establish check outcomes; direct shell tests are not silently
 imported. Logs remain available per check. Hover the stage for extra detail.
 No extra reviewer calls or Claude allowance changes are involved.
 
+### Auto-confirm safe commands
+
+Open **Actions → Auto-confirm safe commands** in Herdr Desktop or **Information → Agent → Auto-confirm safe commands** on iPhone and iPad. Both update the host setting for that worktree. Work and Studio share it. New worktrees start with it off.
+
+Managed Codex conversations pick up the stream tool on their next launch or resume. The tool reads the setting before each operation. It supports local file listings and reads, process listings, grep, print-only sed ranges, and health checks on a port published by the stream. Disposable Docker runs use a locally available image with isolated networking and no host mounts. Container removal, Compose teardown and container, network or dangling-image pruning target the selected Docker project. Use the usual approval flow for exec, volume removal, host-wide cleanup and other commands. Existing shell approval requests still use Questions.
+
 ### Status, questions and phone Live Activity
 
 Click the status beside the desktop stream name, or tap the TUI header badge

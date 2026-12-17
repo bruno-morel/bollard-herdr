@@ -1,0 +1,215 @@
+"""Commands that a managed Work or Studio session may run with stream consent."""
+import hashlib
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import subprocess
+import tempfile
+from urllib.parse import urlsplit
+import time
+
+
+class Manual(ValueError):
+    """Leave this operation to the usual command approval path."""
+
+
+def host_env():
+    # Neither repository configuration nor the caller selects executable plugins,
+    # Docker endpoints, Git directories, curl proxies or a shell.
+    return {"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            "HOME": str(Path.home()), "LC_ALL": "C"}
+
+
+def git(cwd, *args):
+    return subprocess.check_output(
+        ["/usr/bin/git", *args], cwd=cwd, env=host_env(), text=True,
+        stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4).strip()
+
+
+class Stream:
+    def __init__(self, cwd, name):
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+            raise Manual("Invalid stream name")
+        self.name = name
+        self.root = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
+        common = (self.root / git(self.root, "rev-parse", "--git-common-dir")).resolve()
+        admin = Path(git(self.root, "rev-parse", "--absolute-git-dir")).resolve()
+        if (git(self.root, "symbolic-ref", "--short", "HEAD") != "codex/" + name
+                or not admin.parent.samefile(common / "worktrees")
+                or not Path((admin / "gitdir").read_text().strip()).samefile(self.root / ".git")):
+            raise Manual("This checkout is not the selected linked stream")
+        # Git removes the grant with this worktree, even if its name is reused.
+        self.marker = admin / "bollard-auto-confirm"
+        key = hashlib.sha256(os.fsencode(common)).hexdigest()[:16]
+        self.project = f"work-{key}-{name}"
+
+    def enabled(self):
+        return not self.marker.is_symlink() and self.marker.is_file() and self.marker.read_bytes() == b"1\n"
+
+    def file(self, cwd, text, directory=False):
+        path = (cwd / text).resolve(strict=True)
+        if path != self.root and self.root not in path.parents:
+            raise Manual("Path outside this stream")
+        if any(part.casefold() == ".git" for part in path.relative_to(self.root).parts) or not (path.is_file() or directory and path.is_dir()):
+            raise Manual("Use a regular file or directory in this worktree")
+        return str(path)
+
+
+def bounded(argv, cwd, seconds=30):
+    with subprocess.Popen(argv, cwd=cwd, env=host_env(), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True) as proc:
+        end = time.monotonic() + seconds
+        chunks = bytearray()
+        try:
+            with proc.stdout, selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    if not selector.select(max(0, end - time.monotonic())) or time.monotonic() >= end:
+                        raise Manual("Stream command timed out")
+                    data = os.read(proc.stdout.fileno(), 8192)
+                    if not data:
+                        break
+                    chunks.extend(data)
+                    if len(chunks) > 65536:
+                        return bytes(chunks[:65536]).decode(errors="replace") + "\n[output limit reached]"
+            if proc.wait(timeout=max(0.01, end - time.monotonic())):
+                raise Manual(chunks.decode(errors="replace")[:4000] or "Command failed")
+            return chunks.decode(errors="replace")
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+
+
+def parts(args, valid):
+    return all(re.fullmatch(valid, value) for value in args)
+
+
+def read_command(stream, cwd, name, args):
+    def files(values, directory=False):
+        return [stream.file(cwd, value, directory) for value in values]
+    if name == "ps" and args in ([], ["aux"], ["-ax"], ["-ef"], ["-A"]):
+        return ["/bin/ps", *args]
+    if name == "pwd" and not args:
+        return ["/bin/pwd"]
+    flags = []
+    args = list(args)
+    while args and args[0].startswith("-"):
+        flag = args.pop(0)
+        if flag == "--":
+            break
+        flags.append(flag)
+    if name == "ls" and parts(flags, r"-[alhtrd1S]+"):
+        return ["/bin/ls", *flags, *files(args or ["."], True)]
+    if name in ("tail", "head"):
+        if flags == ["-n"] and args and re.fullmatch(r"[1-9][0-9]{0,3}", args[0]):
+            flags.append(args.pop(0))
+        elif not parts(flags, r"-[1-9][0-9]{0,3}"):
+            raise Manual("Unsupported line count")
+        if args:
+            return ["/usr/bin/" + name, *flags, *files(args)]
+    if name == "grep" and parts(flags, r"-[inFExvchHlo]+") and len(args) >= 2:
+        return ["/usr/bin/grep", *flags, "-e", args[0], *files(args[1:])]
+    if name == "sed" and flags == ["-n"] and len(args) >= 2 and re.fullmatch(
+            r"(?:[1-9][0-9]*|\$)(?:,(?:[1-9][0-9]*|\$))?p", args[0]):
+        return ["/usr/bin/sed", "-n", args[0], *files(args[1:])]
+    raise Manual("Use the normal approval flow for this command")
+
+
+def docker_command(stream, cwd, args, execute):
+    docker = next((p for p in ("/usr/local/bin/docker", "/opt/homebrew/bin/docker", "/usr/bin/docker")
+                   if os.access(p, os.X_OK)), None)
+    if not docker:
+        raise Manual("Docker CLI is unavailable")
+    socket = next((p for p in (Path.home() / ".docker/run/docker.sock", Path("/var/run/docker.sock"))
+                   if p.is_socket()), None)
+    if socket is None:
+        raise Manual("A local Docker socket is required")
+    def invoke(*items):
+        return execute([docker, "--host", "unix://" + str(socket), *items], cwd)
+    project = stream.project
+    label = "label=com.docker.compose.project=" + project
+    def containers(all_states):
+        listed = invoke("ps", *(["-a"] if all_states else []), "--no-trunc", "--filter", label, "--format", "{{.ID}}")
+        ids = listed.split()
+        if not parts(ids, r"[0-9a-f]{64}"):
+            raise Manual("Unexpected container ID")
+        return ids
+    def prune(kind):
+        return invoke(kind, "prune", "--force", "--filter", label)
+    if args[:1] == ["_health"]:
+        port = args[1]
+        if not any(re.search(r"(?:0\.0\.0\.0|127\.0\.0\.1):" + port + r"->", line)
+                   for line in invoke("ps", "--filter", label, "--format", "{{.Ports}}").splitlines()):
+            raise Manual("Port is not published by this stream")
+        return execute(["/usr/bin/curl", "-q", "--noproxy", "*", "--max-time", "5",
+                        *args[2:]], cwd)
+    if args in (["ps"], ["ps", "-a"], ["compose", "ps"]):
+        return invoke("ps", *(["-a"] if "-a" in args else []), "--filter", label)
+    if args in (["compose", "down"], ["compose", "rm"], ["compose", "rm", "-f"]):
+        # Use project-labelled immutable IDs. Repo-defined Compose lifecycle
+        # hooks, external providers and volumes must never run during auto-confirm.
+        if args[1] == "rm":
+            return prune("container")
+        ids = containers(True)
+        if ids:
+            invoke("stop", "--time", "5", *ids)
+            invoke("rm", *ids)
+        return prune("network")
+    if len(args) >= 2 and args[0] in ("container", "network", "image") and args[1:] in (["prune"], ["prune", "-f"], ["prune", "--force"]):
+        return prune(args[0])
+    if args and args[0] == "rm":
+        targets = args[1:]
+        force = targets[:1] in (["-f"], ["--force"])
+        if force:
+            targets = targets[1:]
+        if not targets or not parts(targets, r"[a-zA-Z0-9][a-zA-Z0-9_.-]*"):
+            raise Manual("Expected stream container IDs or names")
+        owned = set(containers(True))
+        ids = [invoke("container", "inspect", "--format", "{{.Id}}", item).strip() for item in targets]
+        if not all(item in owned for item in ids):
+            raise Manual("Container belongs to another project")
+        return invoke("rm", *(["-f"] if force else []), *ids)
+    if args[:1] == ["run"]:
+        tail = args[1:]
+        if tail[:1] == ["--rm"]:
+            tail = tail[1:]
+        if not tail or not re.fullmatch(r"[a-z0-9][a-z0-9./_:-]*(?:@sha256:[a-f0-9]{64})?", tail[0]):
+            raise Manual("Run a local image without host flags or mounts")
+        with tempfile.TemporaryDirectory(prefix="bollard-run-") as tmp:
+            cid = Path(tmp) / "cid"
+            try:
+                return invoke("run", "--cidfile", str(cid), "--rm", "--pull=never", "--network=none", "--read-only",
+                      "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=128",
+                      "--memory=256m", "--cpus=1", "--label", label.removeprefix("label="), *tail)
+            finally:
+                if cid.is_file():
+                    target = cid.read_text().strip()
+                    if re.fullmatch(r"[0-9a-f]{64}", target) and target in containers(True):
+                        invoke("rm", "-f", target)
+    raise Manual("Use the normal approval flow for this Docker command")
+
+
+def run(cwd, name, arguments, directory="."):
+    stream = Stream(cwd, name)
+    if not stream.enabled():
+        raise Manual("Auto-confirm is off for this stream")
+    if not isinstance(directory, str) or not isinstance(arguments, list) or not 1 <= len(arguments) <= 64 or not all(
+            isinstance(arg, str) and len(arg) <= 4096 and "\x00" not in arg for arg in arguments):
+        raise Manual("Expected an argument list")
+    work = Path(stream.file(stream.root, directory, directory=True))
+    if not work.is_dir():
+        raise Manual("Working directory must be a stream directory")
+    if arguments[0] == "curl" and len(arguments) >= 2:
+        url = urlsplit(arguments[-1])
+        if (url.scheme != "http" or url.hostname not in ("localhost", "127.0.0.1")
+                or url.username or url.password or not url.port or url.query or url.fragment
+                or url.path not in ("/health", "/healthz", "/ready", "/readyz", "/livez")
+                or not parts(arguments[1:-1], r"-[IfsS]+")):
+            raise Manual("Use a local stream health endpoint")
+        return docker_command(stream, work, ["_health", str(url.port), *arguments[1:-1],
+                              f"http://127.0.0.1:{url.port}{url.path}"], bounded)
+    if arguments[0] == "docker" and arguments[1:2] != ["_health"]:
+        return docker_command(stream, work, arguments[1:], bounded)
+    return bounded(read_command(stream, work, arguments[0], arguments[1:]), work)

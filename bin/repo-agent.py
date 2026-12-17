@@ -5,6 +5,7 @@ from repo_roles import roles, selected as selected_role
 from repo_risk_policy import POLICY as RISK_POLICY
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -196,6 +197,9 @@ Stream: {stream}
 
 Read AGENTS.md, CLAUDE.md, and applicable instructions for any files you edit.
 Read docs/REPO-WORKFLOW.md if present. Keep existing repository conventions.
+When the Bollard stream_command tool is available, use it for eligible local reads
+and stream Docker commands. If auto-confirm is off or the command is outside its
+scope, use the ordinary approval flow. A failed operation is not permission to retry it.
 Your role is {role.upper()}: {rules}
 
 Read docs/handoffs/{stream}/context.md and the brief, decisions, acceptance,
@@ -426,6 +430,12 @@ def run_agent(root, stream, role, requested, resume=None, once=False, take=False
                 # Keep approvals, errors, status reports and notifications intact.
                 args[1:1] = ['-c', 'tui.show_tooltips=false',
                              '-c', 'tui.show_server_version_notice=false']
+                # Bind the tool to this checkout, including on conversation resume.
+                # The server checks the worktree's current opt-in on every call.
+                stream_tool = str(Path(__file__).resolve().with_name('repo-auto-confirm'))
+                args[1:1] = ['-c', 'mcp_servers.bollard_stream.command=' + json.dumps(stream_tool),
+                             '-c', 'mcp_servers.bollard_stream.args=' + json.dumps(['serve', str(root), stream]),
+                             '-c', 'mcp_servers.bollard_stream.tools.stream_command.approval_mode="approve"']
                 if os.environ.get('BOLLARD_REBOOT_RESUME') == '1':
                     args[1:1] = ['-c', 'check_for_update_on_startup=false']
             if once and os.environ.get('HC_TERMINAL_ID') and shutil.which('hc'):

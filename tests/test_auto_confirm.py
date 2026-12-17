@@ -1,0 +1,117 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import repo_auto_confirm as policy
+
+CLI = Path(policy.__file__).with_name("repo-auto-confirm")
+
+
+class AutoConfirm(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.main = self.base / "repo"
+        self.tree = self.base / "stream"
+
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.base, check=True, capture_output=True)
+
+        git("init", str(self.main))
+        git("-C", str(self.main), "-c", "user.name=Test", "-c", "user.email=t@example.test",
+            "commit", "--allow-empty", "-m", "base")
+        git("-C", str(self.main), "worktree", "add", "-b", "codex/demo", str(self.tree))
+        self.other = self.base / "second"
+        git("-C", str(self.main), "worktree", "add", "-b", "codex/second", str(self.other))
+        (self.tree / "example").write_text("first\nsecond\n")
+
+    def switch(self, action):
+        return json.loads(subprocess.check_output([str(CLI), action, "demo"], cwd=self.tree))["enabled"]
+
+    def test_setting_is_shared_live_and_expires_with_worktree(self):
+        self.assertFalse(self.switch("status"))
+        with self.assertRaises(policy.Manual):
+            policy.run(self.tree, "demo", ["ls"])
+        self.assertTrue(self.switch("on"))
+        self.assertFalse(policy.Stream(self.other, "second").enabled())
+        with self.assertRaises(policy.Manual):
+            policy.Stream(self.other, "demo")
+        for args in (["tail", "-n", "1", "example"], ["sed", "-n", "2p", "example"],
+                     ["grep", "-F", "second", "example"]):
+            self.assertEqual(policy.run(self.tree, "demo", args), "second\n")
+        self.assertFalse(self.switch("off"))
+        self.switch("on")
+        for cmd in (["worktree", "remove", "--force", str(self.tree)],
+                    ["worktree", "add", str(self.tree), "codex/demo"]):
+            subprocess.run(["git", "-C", str(self.main), *cmd], check=True, capture_output=True)
+        self.assertFalse(self.switch("status"))
+
+    def test_server_honors_revoke_without_restarting(self):
+        proc = subprocess.Popen([str(CLI), "serve", str(self.tree), "demo"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        def rpc(method, params):
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}) + "\n")
+            proc.stdin.flush()
+            return json.loads(proc.stdout.readline())["result"]
+        try:
+            rpc("initialize", {"protocolVersion": "2025-11-25"})
+            self.assertEqual([x["name"] for x in rpc("tools/list", {})["tools"]], ["stream_command"])
+            params = {"name": "stream_command", "arguments": {"argv": ["head", "-1", "example"]}}
+            self.assertTrue(rpc("tools/call", params)["isError"])
+            self.switch("on")
+            self.assertEqual(rpc("tools/call", params)["content"][0]["text"], "first\n")
+            self.switch("off")
+            self.assertTrue(rpc("tools/call", params)["isError"])
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            proc.stdout.close()
+
+    def test_escapes_and_writes_require_manual_approval(self):
+        self.switch("on")
+        (self.tree / "outside").symlink_to(self.base)
+        for args in (["ls", "outside"], ["ls", ".git"], ["tail", "../repo/.git/config"],
+                     ["sed", "-i", "2d", "example"], ["sed", "-n", "w out", "example"],
+                     ["grep", "--pre=sh", "example"], ["sh", "-c", "ps"], ["curl", "https://example.test"],
+                     ["docker", "exec", "anything", "ls"], ["docker", "_health", "80", "https://host.test"]):
+            with self.subTest(args=args), self.assertRaises((policy.Manual, OSError)):
+                policy.run(self.tree, "demo", args)
+        with self.assertRaises(policy.Manual):
+            policy.run(self.tree, "demo", ["pwd"], "..")
+
+    def test_docker_uses_local_socket_and_project_only(self):
+        stream = policy.Stream(self.tree, "demo")
+        calls = []
+        own, other = "a" * 64, "b" * 64
+        def execute(argv, cwd):
+            self.assertEqual(argv[1], "--host")
+            self.assertTrue(argv[2].startswith("unix://"))
+            args = argv[3:]
+            calls.append(args)
+            if args[0] == "ps": return own + "\n"
+            if args[:2] == ["container", "inspect"]: return own if args[-1] == "ours" else other
+            return ""
+        with patch.object(os, "access", return_value=True), patch.object(Path, "is_socket", return_value=True):
+            def docker(args):
+                return policy.docker_command(stream, self.tree, args, execute)
+            for args in (["run", "-v", "/:/host", "image"], ["run", "--privileged", "image"],
+                         ["compose", "exec", "svc", "ls"], ["compose", "down", "-v"],
+                         ["system", "prune"], ["volume", "prune"], ["rm", "other"]):
+                with self.subTest(args=args), self.assertRaises(policy.Manual):
+                    docker(args)
+            self.assertFalse(any(x[0] == "rm" for x in calls))
+            docker(["rm", "-f", "ours"])
+            self.assertEqual(calls[-1], ["rm", "-f", own])
+            docker(["compose", "down"])
+            self.assertIn(["stop", "--time", "5", own], calls)
+            docker(["image", "prune"])
+            for args in (a for a in calls if "prune" in a or a[0] == "ps"):
+                self.assertIn("label=com.docker.compose.project=" + stream.project, args)
+            docker(["run", "--rm", "alpine", "echo", "ok"])
+            self.assertIn("--network=none", calls[-1])
+            self.assertIn("--pull=never", calls[-1])

@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Host-owned settings and newline-delimited MCP for one Bollard stream."""
+import json
+import os
+from pathlib import Path
+import sys
+import subprocess
+from repo_auto_confirm import Manual, Stream, run
+from repo_state import write_json
+
+DESCRIPTION = ("Use this tool first for ls, pwd, ps, grep, head, tail, sed -n ranges, local health checks, "
+               "or disposable stream Docker operations when auto-confirm is enabled. Pass literal argv. "
+               "For an unsupported operation or disabled stream, use the ordinary shell and its approvals.")
+TOOL = {"name": "stream_command", "description": DESCRIPTION,
+        "inputSchema": {"type": "object", "properties": {
+            "argv": {"type": "array", "items": {"type": "string"}},
+            "directory": {"type": "string", "description": "Directory relative to this worktree"}},
+            "required": ["argv"], "additionalProperties": False}}
+
+
+def serve(root, name):
+    for line in sys.stdin:
+        msg = None
+        try:
+            msg = json.loads(line)
+            if not isinstance(msg, dict) or "id" not in msg:
+                continue
+            method = msg.get("method")
+            if method == "initialize":
+                version = msg.get("params", {}).get("protocolVersion")
+                result = {"protocolVersion": version if version in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25") else "2025-06-18",
+                          "serverInfo": {"name": "bollard-stream", "version": "1.0"},
+                          "capabilities": {"tools": {}}, "instructions": DESCRIPTION}
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": [TOOL]}
+            elif method == "tools/call" and msg.get("params", {}).get("name") == TOOL["name"]:
+                params = msg["params"].get("arguments", {})
+                try:
+                    output = run(root, name, params["argv"], params.get("directory", "."))
+                    result = {"content": [{"type": "text", "text": output or "(no output)"}]}
+                except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+                    result = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+            else:
+                raise ValueError("Unsupported method")
+            reply = {"result": result}
+        except (ValueError, TypeError, AttributeError):
+            reply = {"error": {"code": -32601, "message": "Unsupported request"}}
+        print(json.dumps({"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None, **reply}), flush=True)
+
+
+def main(args):
+    if len(args) == 3 and args[0] == "serve":
+        serve(Path(args[1]), args[2])
+        return
+    if len(args) != 2 or args[0] not in ("status", "on", "off"):
+        raise Manual("Usage: repo-auto-confirm status|on|off STREAM")
+    action, name = args
+    stream = Stream(Path.cwd(), name)
+    if action == "on":
+        write_json(stream.marker, 1)
+    elif action == "off":
+        stream.marker.unlink(missing_ok=True)
+    print(json.dumps({"stream": name, "enabled": stream.enabled()}))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))
