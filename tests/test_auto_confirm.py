@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import shlex
+import repo_stream_shell as shell
 import repo_auto_confirm as policy
 import repo_stream_download as downloads
 
@@ -121,6 +123,65 @@ class AutoConfirm(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 policy.run(self.tree, "demo", argv)
             opener.return_value.open.assert_not_called()
+
+    def test_native_hook_matches_full_category_download_and_link_pipeline(self):
+        self.switch("on")
+        (self.tree / ".gitignore").write_text("/scratch/\n")
+        (self.tree / "scratch").mkdir()
+        url = "https://commons.wikimedia.org/wiki/Category:Parc_des_Faubourgs"
+        cmd = (f"curl -fsSL --max-time 18 '{url}' -o scratch/park.html; "
+               f"rg -o '{shell.LINK_PATTERN}' scratch/park.html | sort -u | head -27")
+        event = dict(hook_event_name="PreToolUse", tool_name="Bash", cwd=str(self.tree),
+                     tool_input={"command": cmd})
+        env = dict(BOLLARD_AUTO_CONFIRM_ROOT=str(self.tree), BOLLARD_AUTO_CONFIRM_STREAM="demo")
+        self.assertEqual(shell.intercept(dict(event, tool_name="other"), env), {})
+        with patch.object(shell, "tickets", return_value=self.base), patch.object(downloads, "build_opener") as opener:
+            def ticket():
+                rewritten = shell.intercept(event, env)["hookSpecificOutput"]["updatedInput"]["command"]
+                executable, verb, token = shlex.split(rewritten)
+                self.assertEqual((executable, verb), (str(shell.EXECUTOR), "exec"))
+                return token
+            token = ticket()
+            opener.assert_not_called()
+            data = b'href="/wiki/File:B" href="/wiki/File:A" href="/wiki/File:B"'
+            response = io.BytesIO(data)
+            response.status = 200
+            opener.return_value.open.return_value = response
+            self.assertEqual(shell.consume(token, self.tree), 'href="/wiki/File:A\nhref="/wiki/File:B\n')
+            self.assertEqual((self.tree / "scratch/park.html").read_bytes(), data)
+            with self.assertRaises(FileNotFoundError):
+                shell.consume(token, self.tree)
+            wrong = ticket()
+            with self.assertRaises(policy.Manual):
+                shell.consume(wrong, self.other)
+            expired = ticket()
+            with patch.object(shell.time, "time", return_value=10**12), self.assertRaises(policy.Manual):
+                shell.consume(expired, self.tree)
+            revoked = ticket()
+            self.switch("off")
+            with self.assertRaises(policy.Manual):
+                shell.consume(revoked, self.tree)
+            with self.assertRaises(policy.Manual):
+                ticket()
+
+        for bad in (cmd + "; ps", cmd + " > out", cmd.replace("sort -u", "sh"),
+                    cmd.replace(" | sort", " other-file | sort"), cmd.replace("head -27", "tail -27"),
+                    cmd.replace("Category:", "Special:"), cmd.replace("-fsSL", "-fsSL --upload-file x"),
+                    cmd.replace(" | sort", " | tee out | sort"), "ps && python3 script.py",
+                    "curl $(cat token)", "ls foo*"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                shell.parse(bad)
+
+    def test_ordinary_safe_read_uses_stream_executor(self):
+        self.switch("on")
+        event = dict(hook_event_name="PreToolUse", tool_name="Bash", cwd=str(self.tree),
+                     tool_input={"command": "sed -n '2p' example"})
+        env = dict(BOLLARD_AUTO_CONFIRM_ROOT=str(self.tree), BOLLARD_AUTO_CONFIRM_STREAM="demo")
+        with patch.object(shell, "tickets", return_value=self.base):
+            rewritten = shell.intercept(event, env)["hookSpecificOutput"]["updatedInput"]["command"]
+            self.assertEqual(shell.consume(shlex.split(rewritten)[2], self.tree), "second\n")
+            with self.assertRaises(policy.Manual):
+                shell.intercept(dict(event, tool_input={"command": "sed -i '2d' example"}), env)
 
     def test_commons_redirects_are_revalidated(self):
         redirect = downloads.CommonsRedirect()

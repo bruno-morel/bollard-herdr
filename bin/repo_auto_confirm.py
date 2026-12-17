@@ -121,7 +121,7 @@ def read_command(stream, cwd, name, args):
     raise Manual("Use the normal approval flow for this command")
 
 
-def docker_command(stream, cwd, args, execute):
+def docker_command(stream, cwd, args, execute, *, check_only=False):
     docker = next((p for p in ("/usr/local/bin/docker", "/opt/homebrew/bin/docker", "/usr/bin/docker")
                    if os.access(p, os.X_OK)), None)
     if not docker:
@@ -131,6 +131,8 @@ def docker_command(stream, cwd, args, execute):
     if socket is None:
         raise Manual("A local Docker socket is required")
     def invoke(*items):
+        if check_only and (items[0] in ("run", "stop", "rm") or "prune" in items[:2]):
+            return ""
         return execute([docker, "--host", "unix://" + str(socket), *items], cwd)
     project = stream.project
     label = "label=com.docker.compose.project=" + project
@@ -147,13 +149,19 @@ def docker_command(stream, cwd, args, execute):
         if not any(re.search(r"(?:0\.0\.0\.0|127\.0\.0\.1):" + port + r"->", line)
                    for line in invoke("ps", "--filter", label, "--format", "{{.Ports}}").splitlines()):
             raise Manual("Port is not published by this stream")
+        if check_only:
+            return
         return execute(["/usr/bin/curl", "-q", "--noproxy", "*", "--max-time", "5",
                         *args[2:]], cwd)
     if args in (["ps"], ["ps", "-a"], ["compose", "ps"]):
+        if check_only:
+            return
         return invoke("ps", *(["-a"] if "-a" in args else []), "--filter", label)
     if args in (["compose", "down"], ["compose", "rm"], ["compose", "rm", "-f"]):
         # Use project-labelled immutable IDs. Repo-defined Compose lifecycle
         # hooks, external providers and volumes must never run during auto-confirm.
+        if check_only:
+            return
         if args[1] == "rm":
             return prune("container")
         ids = containers(True)
@@ -181,6 +189,8 @@ def docker_command(stream, cwd, args, execute):
             tail = tail[1:]
         if not tail or not re.fullmatch(r"[a-z0-9][a-z0-9./_:-]*(?:@sha256:[a-f0-9]{64})?", tail[0]):
             raise Manual("Run a local image without host flags or mounts")
+        if check_only:
+            return
         with tempfile.TemporaryDirectory(prefix="bollard-run-") as tmp:
             cid = Path(tmp) / "cid"
             try:
@@ -195,7 +205,7 @@ def docker_command(stream, cwd, args, execute):
     raise Manual("Use the normal approval flow for this Docker command")
 
 
-def run(cwd, name, arguments, directory="."):
+def run(cwd, name, arguments, directory=".", *, check_only=False, capture=None):
     stream = Stream(cwd, name)
     if not stream.enabled():
         raise Manual("Auto-confirm is off for this stream")
@@ -208,7 +218,7 @@ def run(cwd, name, arguments, directory="."):
     if arguments[0] == "curl" and len(arguments) >= 2:
         if any(arg.startswith("https://") for arg in arguments[1:]):
             try:
-                return download(stream, work, arguments[1:], git)
+                return download(stream, work, arguments[1:], git, check_only=check_only, capture=capture)
             except ValueError as exc:
                 raise Manual(str(exc)) from exc
         url = urlsplit(arguments[-1])
@@ -218,7 +228,9 @@ def run(cwd, name, arguments, directory="."):
                 or not parts(arguments[1:-1], r"-[IfsS]+")):
             raise Manual("Use a local stream health endpoint")
         return docker_command(stream, work, ["_health", str(url.port), *arguments[1:-1],
-                              f"http://127.0.0.1:{url.port}{url.path}"], bounded)
+                              f"http://127.0.0.1:{url.port}{url.path}"], bounded, check_only=check_only)
     if arguments[0] == "docker" and arguments[1:2] != ["_health"]:
-        return docker_command(stream, work, arguments[1:], bounded)
-    return bounded(read_command(stream, work, arguments[0], arguments[1:]), work)
+        return docker_command(stream, work, arguments[1:], bounded, check_only=check_only)
+    argv = read_command(stream, work, arguments[0], arguments[1:])
+    if not check_only:
+        return bounded(argv, work)

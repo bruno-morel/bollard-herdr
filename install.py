@@ -66,6 +66,8 @@ def targets(profile, home):
     for source in sorted((SOURCE / "bin").rglob("*")):
         if source.is_file() and "__pycache__" not in source.parts and source.suffix != ".pyc":
             yield source, home / ".local/bin" / source.relative_to(SOURCE / "bin")
+    for source in sorted((SOURCE / "codex").glob("*.rules")):
+        yield source, home / ".codex/rules" / source.name
     for source in sorted((SOURCE / "zellij/layouts").glob("*.kdl")):
         yield source, home / ".config/zellij/layouts" / source.name
     if profile != "desktop":
@@ -119,6 +121,9 @@ def main():
         if destination.is_symlink():
             raise SystemExit("Refusing to replace symlink: " + str(destination))
         data = source.read_bytes()
+        if source.suffix == ".rules":
+            executor = json.dumps(str(home / ".local/bin/repo-auto-shell")).encode()
+            data = data.replace(b'"@STREAM_EXECUTOR@"', executor)
         if source.suffix == ".toml":
             data = data.replace(b"@HOME@", str(home).encode())
         if source.suffix == ".py" or source.name == "repo-workflow":

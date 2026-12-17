@@ -18,9 +18,9 @@ def check_url(url):
     if (parts.scheme != "https" or parts.query or parts.fragment
             or re.search(r"[\\\x00-\x1f\x7f]", path)
             or any(component in (".", "..") for component in path.split("/"))
-            or not ((parts.netloc == "commons.wikimedia.org" and path.startswith("/wiki/File:"))
+            or not ((parts.netloc == "commons.wikimedia.org" and path.startswith(("/wiki/File:", "/wiki/Category:")))
                     or (parts.netloc == "upload.wikimedia.org" and path.startswith("/wikipedia/commons/")))):
-        raise ValueError("Auto-confirm supports Wikimedia Commons file pages and media only")
+        raise ValueError("Auto-confirm supports Wikimedia Commons file pages, categories and media only")
 
 
 class CommonsRedirect(HTTPRedirectHandler):
@@ -59,13 +59,18 @@ def download_args(args):
     return url, output, follow, timeout
 
 
-@contextmanager
-def scratch_output(stream, cwd, output):
+def scratch_destination(stream, cwd, output):
     dest = (cwd / output).relative_to(stream.root)
     if (len(dest.parts) < 2 or dest.parts[0] != "scratch"
             or any(part.startswith(".") for part in dest.parts)
             or dest.suffix.lower() not in (".html", ".htm", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg")):
         raise ValueError("Choose a page or image file under this stream's scratch directory")
+    return dest
+
+
+@contextmanager
+def scratch_output(stream, cwd, output):
+    dest = scratch_destination(stream, cwd, output)
     # Pin each directory before descending. Never follow a replaced scratch
     # directory, and publish a complete file atomically on the pinned parent.
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -96,11 +101,13 @@ def scratch_output(stream, cwd, output):
         os.close(directory)
 
 
-def download(stream, cwd, args, git):
+def download(stream, cwd, args, git, *, check_only=False, capture=None):
     url, output, follow, timeout = download_args(args)
-    dest = (cwd / output).relative_to(stream.root)
+    dest = scratch_destination(stream, cwd, output)
     # Git check-ignore also rejects paths already tracked in the worktree.
     git(stream.root, "check-ignore", "--", str(dest))
+    if check_only:
+        return
     opener = build_opener(ProxyHandler({}), CommonsRedirect() if follow else NoRedirect())
     request = Request(url, headers={"User-Agent": "Bollard-Herdr/1.0 (public Commons research)"})
     total = 0
@@ -119,4 +126,6 @@ def download(stream, cwd, args, git):
                 if total > LIMIT:
                     raise ValueError("Wikimedia download exceeds 16 MiB")
                 handle.write(chunk)
+                if capture is not None:
+                    capture.extend(chunk)
     return f"{total} bytes saved to {dest}"

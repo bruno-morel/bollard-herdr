@@ -1,0 +1,2 @@
+# The host issues single-use tickets for an opted-in linked worktree.
+prefix_rule(pattern=["@STREAM_EXECUTOR@", "exec"], decision="allow")

@@ -198,7 +198,7 @@ Stream: {stream}
 Read AGENTS.md, CLAUDE.md, and applicable instructions for any files you edit.
 Read docs/REPO-WORKFLOW.md if present. Keep existing repository conventions.
 When the Bollard stream_command tool is available, use it for eligible local reads
-and stream Docker commands. For public Commons file pages or media, pass curl and
+and stream Docker commands. For public Commons categories, file pages or media, pass curl and
 its arguments directly with -o under ignored scratch/. The tool reports byte count.
 If auto-confirm is off or the command is outside its
 scope, use the ordinary approval flow. A failed operation is not permission to retry it.
@@ -349,6 +349,15 @@ def configure(root, stream, role, requested):
         executable(name)
         f.write_text(name + '\n')
 
+def stream_shell_hook():
+    # Codex fingerprints the complete handler declaration. The trust entry binds
+    # this exact hook in the CLI flags layer, including its matcher and timeout.
+    command = '"/usr/bin/python3" -I "$HOME/.local/bin/repo-auto-shell" hook'
+    event = 'hooks.PreToolUse=[{matcher="^Bash$",hooks=[{type="command",command=' + json.dumps(command) + ',timeout=3}]}]'
+    trust = 'hooks.state={"/<session-flags>/config.toml:pre_tool_use:0:0"={trusted_hash="sha256:dbe8a474124dc1282eaaa0b0af052a0dc314875ea4d357221b18c12443c6db39"}}'
+    return ['-c', event, '-c', trust]
+
+
 def agent_environment(name):
     env = dict(os.environ)
     # Codex recognizes this legacy marker for forwarding clipboard writes to
@@ -427,7 +436,11 @@ def run_agent(root, stream, role, requested, resume=None, once=False, take=False
                     if text is not None:
                         args.append(text)
                 print('Select the saved ' + role.upper() + ' conversation for ' + stream + '.', flush=True)
+            env = agent_environment(name)
             if name == 'codex':
+                if role in ('work', 'studio'):
+                    args[1:1] = stream_shell_hook()
+                    env.update(BOLLARD_AUTO_CONFIRM_ROOT=str(root), BOLLARD_AUTO_CONFIRM_STREAM=stream)
                 # Presentation only; apply equally to new chats and resume pickers.
                 # Keep approvals, errors, status reports and notifications intact.
                 args[1:1] = ['-c', 'tui.show_tooltips=false',
@@ -445,7 +458,7 @@ def run_agent(root, stream, role, requested, resume=None, once=False, take=False
                        stdout=sp.DEVNULL, stderr=sp.DEVNULL)
             print('Starting ' + name + ' in ' + role.upper() + ' role.', flush=True)
             try:
-                result = run_foreground(args, cwd=root, env=agent_environment(name))
+                result = run_foreground(args, cwd=root, env=env)
             except OSError:
                 if pending_take is not None:
                     takeover.write_text(pending_take)

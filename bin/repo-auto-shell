@@ -1,0 +1,25 @@
+#!/usr/bin/python3 -I
+"""Entry points for the trusted Codex hook and its single-use stream executor."""
+import json
+import os
+from pathlib import Path
+import pwd
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from repo_stream_shell import ERRORS, consume, intercept
+
+if sys.argv[1:] == ["hook"]:
+    try:
+        response = intercept(json.loads(sys.stdin.buffer.read(65537)), os.environ)
+    except ERRORS:
+        response = {}
+    print(json.dumps(response))
+elif len(sys.argv) == 3 and sys.argv[1] == "exec":
+    try:
+        os.environ["HOME"] = pwd.getpwuid(os.getuid()).pw_dir
+        sys.stdout.write(consume(sys.argv[2], Path.cwd()))
+    except ERRORS as exc:
+        sys.exit(f"Stream command did not complete: {exc}")
+else:
+    sys.exit("Expected a hook event or one stream command ticket")
