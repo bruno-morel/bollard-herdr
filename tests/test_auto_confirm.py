@@ -522,6 +522,53 @@ class AutoConfirm(unittest.TestCase):
             self.assertIn("status=running", calls[-2])
             self.assertEqual(calls[-1], ["pause", container])
 
+    def test_named_container_and_process_listing_in_one_hook(self):
+        self.switch("on")
+        command = ("docker ps --filter name=nav-map-123 --format '{{.Names}} {{.Status}}'; "
+                   "ps -Ao pid,etime,command | grep '[t]ests/tooling/check-navigation-map.py' | cut -c1-215")
+        env = dict(BOLLARD_AUTO_CONFIRM_ROOT=str(self.tree), BOLLARD_AUTO_CONFIRM_STREAM="demo")
+        event = dict(hook_event_name="PreToolUse", tool_name="Bash", cwd=str(self.tree), tool_input={"command": command})
+        process = "123 00:05 tests/tooling/check-navigation-map.py"
+
+        def listing(argv, cwd, **limits):
+            if argv[0] == "/bin/ps":
+                self.assertEqual(argv[1:], ["-Ao", "pid,etime,command"])
+                self.assertEqual(limits, {"max_bytes": pipeline.MAX_DATA, "require_complete": True})
+                return "another process\n" * 5000 + process + "\n"
+            self.assertEqual(argv[1], "--host")
+            self.assertTrue(argv[2].startswith("unix://"))
+            self.assertEqual(argv[3:], ["ps", "--filter", "name=nav-map-123", "--format", "{{.Names}} {{.Status}}"])
+            return "nav-map-123-browser Up 5 seconds\n"
+
+        with patch.object(os, "access", return_value=True), patch.object(Path, "is_socket", return_value=True), \
+             patch.object(shell, "tickets", return_value=self.base), patch.object(policy, "bounded", side_effect=listing) as execute:
+            decision = shell.intercept(event, env)["hookSpecificOutput"]
+            self.assertEqual(decision["permissionDecision"], "allow")
+            execute.assert_not_called()
+            output = shell.consume(shlex.split(decision["updatedInput"]["command"])[2], self.tree)
+            self.assertEqual(output.splitlines(), ["nav-map-123-browser Up 5 seconds", process])
+            self.assertEqual(execute.call_count, 2)
+            for suffix in ("; docker exec other id", "; kill 123", " | sh"):
+                with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                    self.preflight(command + suffix)
+
+    def test_container_listing_scope_and_process_columns(self):
+        self.switch("on")
+        stream = policy.Stream(self.tree, "demo")
+        with patch.object(os, "access", return_value=True), patch.object(Path, "is_socket", return_value=True), \
+             patch.object(policy, "bounded", return_value="") as execute:
+            for query in (["ps"], ["ps", "-a"], ["ps", "--filter=status=running", "--format=json"]):
+                policy.run(self.tree, "demo", ["docker", *query])
+                self.assertIn("label=com.docker.compose.project=" + stream.project, execute.call_args.args[0])
+            policy.run(self.tree, "demo", ["docker", "container", "ls", "-aq", "-f", "name=nav-map-123"])
+            self.assertEqual(execute.call_args.args[0][3:], ["ps", "-aq", "--filter", "name=nav-map-123"])
+            for cmd in ("docker ps --filter 'name=.*'", "docker ps --host tcp://remote",
+                        "docker ps --filter=label=com.docker.compose.project=another",
+                        "docker ps --format", "ps -Ao pid,invalid", "ps -E -Ao pid,command"):
+                with self.subTest(cmd=cmd), self.assertRaises(ValueError):
+                    self.preflight(cmd)
+            self.preflight("ps -A -o pid,ppid,etime,command")
+
     def test_docker_uses_local_socket_and_project_only(self):
         stream = policy.Stream(self.tree, "demo")
         calls = []

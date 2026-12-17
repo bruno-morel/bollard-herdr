@@ -272,7 +272,7 @@ def evaluate(plan, stream, cwd, *, check_only, retirement=None):
                 data = f"{int(data):8d} {args[-1]}\n".encode()
             return data, status
         result = run(stream.root, stream.name, args, directory, check_only=check_only,
-                     git_pipe_limit=MAX_DATA if piped and args[0] == "git" else None)
+                     pipe_limit=MAX_DATA if piped else None)
         return (result or "").encode(), 0
 
     def sequence(groups, variables):

@@ -109,12 +109,22 @@ def parts(args, valid):
     return all(re.fullmatch(valid, value) for value in args)
 
 
+def process_listing(args):
+    if args in ([], ["aux"], ["-ax"], ["-ef"], ["-A"]):
+        return True
+    if args[:-1] not in (["-o"], ["-Ao"], ["-axo"], ["-eo"], ["-A", "-o"], ["-ax", "-o"], ["-e", "-o"]):
+        return False
+    fields = {"pid", "ppid", "pgid", "user", "uid", "gid", "tty", "state", "stat", "etime", "time",
+              "pcpu", "pmem", "%cpu", "%mem", "rss", "vsz", "comm", "args", "command"}
+    return all(field in fields for field in args[-1].split(","))
+
+
 def read_command(stream, cwd, name, args):
     def files(values, directory=False):
         return [stream.file(cwd, value, directory) for value in values]
     if name == "wc" and args[:1] == ["-c"] and len(args) == 2:
         return ["/usr/bin/wc", "-c", *files(args[1:])]
-    if name == "ps" and args in ([], ["aux"], ["-ax"], ["-ef"], ["-A"]):
+    if name == "ps" and process_listing(args):
         return ["/bin/ps", *args]
     if name == "pwd" and not args:
         return ["/bin/pwd"]
@@ -142,7 +152,40 @@ def read_command(stream, cwd, name, args):
     raise Manual("Use the normal approval flow for this command")
 
 
-def docker_command(stream, cwd, args, execute, *, check_only=False):
+def container_listing(args, project_label):
+    """Build a read-only listing on the local socket, including named standalone test containers."""
+    options = []
+    named = False
+    words = iter(args)
+    for word in words:
+        if word in ("--all", "--quiet", "--no-trunc", "--latest", "--size") or re.fullmatch(r"-[aqls]+", word):
+            options.append(word)
+            continue
+        flag, equals, value = word.partition("=")
+        if flag not in ("--filter", "-f", "--format", "--last", "-n"):
+            raise Manual("Unsupported container listing option")
+        value = value if equals else next(words, "")
+        if flag in ("--filter", "-f"):
+            key, _, pattern = value.partition("=")
+            if key == "name" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,254}", pattern):
+                named = True
+            elif not (key in ("status", "health", "id") and re.fullmatch(r"[a-zA-Z0-9_-]+", pattern)):
+                raise Manual("Unsupported container listing filter")
+            flag = "--filter"
+        elif flag == "--format":
+            # Only field substitutions and literal separators. No template functions.
+            if value not in ("json", "table") and not (0 < len(value) <= 512 and re.fullmatch(
+                    r"(?:table )?(?:\{\{\.[A-Za-z]+\}\}|[ \t,:/|._-]|\\t)+", value)):
+                raise Manual("Unsupported container listing format")
+        elif not re.fullmatch(r"[1-9][0-9]{0,3}", value):
+            raise Manual("Expected a positive container count")
+        options.extend([flag, value])
+    if not named:
+        options.extend(["--filter", project_label])
+    return options
+
+
+def docker_command(stream, cwd, args, execute, *, check_only=False, pipe_limit=None):
     if args[:1] == ["compose"]:
         try:
             result = compose.config(stream, cwd, args[1:], execute, check_only)
@@ -150,18 +193,19 @@ def docker_command(stream, cwd, args, execute, *, check_only=False):
             raise Manual(str(exc)) from exc
         if result is not NotImplemented:
             return result
-    docker = next((p for p in ("/usr/local/bin/docker", "/opt/homebrew/bin/docker", "/usr/bin/docker")
-                   if os.access(p, os.X_OK)), None)
+    docker_paths = ("/usr/local/bin/docker", "/opt/homebrew/bin/docker", "/usr/bin/docker",
+                    "/Applications/Docker.app/Contents/Resources/bin/docker")
+    docker = next((p for p in docker_paths if os.access(p, os.X_OK)), None)
     if not docker:
         raise Manual("Docker CLI is unavailable")
     socket = next((p for p in (Path.home() / ".docker/run/docker.sock", Path("/var/run/docker.sock"))
                    if p.is_socket()), None)
     if socket is None:
         raise Manual("A local Docker socket is required")
-    def invoke(*items):
+    def invoke(*items, **limits):
         if check_only and (items[0] in ("run", "stop", "rm") or "prune" in items[:2]):
             return ""
-        return execute([docker, "--host", "unix://" + str(socket), *items], cwd)
+        return execute([docker, "--host", "unix://" + str(socket), *items], cwd, **limits)
     project = stream.project
     label = "label=com.docker.compose.project=" + project
     def containers(all_states, service=None, lifecycle=None):
@@ -188,10 +232,12 @@ def docker_command(stream, cwd, args, execute, *, check_only=False):
             return
         return execute(["/usr/bin/curl", "-q", "--noproxy", "*", "--max-time", "5",
                         *args[2:]], cwd)
-    if args in (["ps"], ["ps", "-a"]):
+    if args[:1] == ["ps"] or args[:2] in (["container", "ls"], ["container", "list"], ["container", "ps"]):
+        options = container_listing(args[1:] if args[0] == "ps" else args[2:], label)
         if check_only:
             return
-        return invoke("ps", *(["-a"] if "-a" in args else []), "--filter", label)
+        limits = {"max_bytes": pipe_limit, "require_complete": True} if pipe_limit is not None else {}
+        return invoke("ps", *options, **limits)
     if args[:1] == ["compose"] and len(args) >= 2:
         verb, tail = args[1], args[2:]
         if verb in compose.READ_FLAGS:
@@ -259,7 +305,7 @@ def docker_command(stream, cwd, args, execute, *, check_only=False):
     raise Manual("Use the normal approval flow for this Docker command")
 
 
-def run(cwd, name, arguments, directory=".", *, check_only=False, capture=None, git_pipe_limit=None):
+def run(cwd, name, arguments, directory=".", *, check_only=False, capture=None, pipe_limit=None):
     stream = Stream(cwd, name)
     if not stream.enabled():
         raise Manual("Auto-confirm is off for this stream")
@@ -270,7 +316,7 @@ def run(cwd, name, arguments, directory=".", *, check_only=False, capture=None, 
     if not work.is_dir():
         raise Manual("Working directory must be a stream directory")
     if arguments[0] == "git":
-        return repo_stream_git.read(stream, work, arguments[1:], git, bounded, check_only, git_pipe_limit)
+        return repo_stream_git.read(stream, work, arguments[1:], git, bounded, check_only, pipe_limit)
     if arguments[0] == "hc":
         return repo_stream_hc.read(stream, arguments[1:], bounded, check_only=check_only)
     if arguments[0] == "curl" and len(arguments) >= 2:
@@ -288,7 +334,9 @@ def run(cwd, name, arguments, directory=".", *, check_only=False, capture=None, 
         return docker_command(stream, work, ["_health", str(url.port), *arguments[1:-1],
                               f"http://127.0.0.1:{url.port}{url.path}"], bounded, check_only=check_only)
     if arguments[0] == "docker" and arguments[1:2] != ["_health"]:
-        return docker_command(stream, work, arguments[1:], bounded, check_only=check_only)
+        return docker_command(stream, work, arguments[1:], bounded, check_only=check_only, pipe_limit=pipe_limit)
     argv = read_command(stream, work, arguments[0], arguments[1:])
     if not check_only:
+        if arguments[0] == "ps" and pipe_limit is not None:
+            return bounded(argv, work, max_bytes=pipe_limit, require_complete=True)
         return bounded(argv, work)
