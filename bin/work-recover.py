@@ -248,7 +248,7 @@ with (runtime / "recovery.lock").open("a") as lock:
         WORKTREE_PATH=str(target),
         BRANCH=branch,
         SESSION=(saved or {}).get("SESSION") or readable_name("work", target),
-        ENV_SOURCE_ROOT=(saved or {}).get("ENV_SOURCE_ROOT") or str(root),
+        ENV_SOURCE_ROOT=entries[0]["worktree"],
     )
     for key, port in [
         ("TENHUMANS", 5173),

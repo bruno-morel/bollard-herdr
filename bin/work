@@ -372,8 +372,10 @@ start_workspace_stack() {
     elif [[ -f "docs/handoffs/$SLUG/codex-prompt.md" ]]; then
         print -r -- "Legacy handoff: $WORKTREE_PATH/docs/handoffs/$SLUG/codex-prompt.md"
     fi
-    if (( ! LEGACY_COMPOSE )) && { [[ ! -f "$COMPOSE_FILE" ]] || [[ -f "$dir/compose.refresh" ]]; }; then
-        python3 "$BIN_DIR/work-compose.py" "${ENV_SOURCE_ROOT:-$ROOT}" "$WORKTREE_PATH" "$dir" "$REPO_ID" "$SLUG" "$SLOT" "$mode"
+    # Older records can point ENV_SOURCE_ROOT at the calling worktree. Resolve
+    # from Git on every stack start so shared settings and local edits refresh.
+    if (( ! LEGACY_COMPOSE )); then
+        python3 "$BIN_DIR/work-compose.py" "$MAIN_CHECKOUT" "$WORKTREE_PATH" "$dir" "$REPO_ID" "$SLUG" "$SLOT" "$mode"
         if [[ ! -f "$COMPOSE_FILE" ]]; then
             unset COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
             return 0

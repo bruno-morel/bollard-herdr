@@ -148,6 +148,18 @@ A new Work conversation opens even when the project has no Compose file. For a r
 Docker shows the selected stream's Compose logs. Opening it does not start a stack.
 Container health and memory summaries live in the Information rail.
 
+When Work starts a managed stack, Compose reads the primary checkout's local
+`.env` first. Put only stream-specific overrides in that worktree's ignored
+`.env`. An explicitly empty value there clears the shared value. If neither
+file exists, Work falls back to `.env.example`. Use **Start Docker** again
+after editing settings. Viewing logs or reconnecting to a running terminal
+doesn't refresh settings.
+
+Work keeps each stream's project name, ports and API address separate. It
+doesn't copy the shared file into the worktree. The private generated Compose
+model contains the settings referenced by the project, so keep it out of Git.
+Edit the source `.env` files, as Work regenerates `compose.env` on each start.
+
 | Control | Effect |
 | --- | --- |
 | Start Docker | Prepare/start this stream's stack. It can build images and create containers; watch startup progress. |

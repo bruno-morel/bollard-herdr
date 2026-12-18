@@ -1,4 +1,5 @@
 """Run the recovery CLI against real local Git remotes; no network or agents."""
+import json
 import os
 from pathlib import Path
 import subprocess as sp
@@ -73,6 +74,100 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn('no Compose file', required.stderr)
         (self.target / 'compose.yaml').touch()
         self.assertNotIn('create a minimal root compose.yaml', work('agent-prompt', 'demo').stdout)
+
+    def stack(self):
+        # Exercise the zsh launcher and real worktree discovery without a daemon.
+        docker = self.base / 'docker'
+        docker.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if '--format' not in args:
+    assert args in (['compose', 'config'], ['compose', 'up', '-d', '--build'])
+    sys.exit(0)
+assert not any(k.startswith('COMPOSE_') for k in os.environ)
+assert Path(args[args.index('--project-directory') + 1]).samefile(Path.cwd())
+assert Path(args[args.index('-f') + 1]).samefile('compose.yaml')
+values = {}
+for i, arg in enumerate(args):
+    if arg == '--env-file':
+        for line in Path(args[i + 1]).read_text().splitlines():
+            if not line or line.startswith('#'):
+                continue
+            if 'COMPOSE_' in line or '=' not in line:
+                sys.exit('invalid: ' + line)
+            key, value = line.split('=', 1)
+            values[key] = value
+env = {k: values.get(k) for k in ('KEY', 'MAP', 'BLANK')}
+env['API'] = os.environ['VITE_API_BASE_URL']
+print(json.dumps({'services': {'app': {'container_name': 'app', 'environment': env,
+                                      'ports': [{'published': '5174'}]}}}))
+""")
+        docker.chmod(0o755)
+        env = dict(os.environ, XDG_STATE_HOME=str(self.base / 'state'),
+                   PATH=str(self.base) + os.pathsep + os.environ['PATH'])
+        self.existing_tree()
+        (self.target / 'compose.yaml').touch()
+
+        def work(*args):
+            return sp.run(['zsh', str(RECOVER.with_name('work')), *args],
+                          cwd=self.target, env=env, capture_output=True, text=True)
+        result = work('prepare', 'demo')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return work, next(self.runtime.rglob('state.env')).parent
+
+    def test_start_from_linked_checkout_refreshes_shared_and_local_settings(self):
+        work, state = self.stack()
+        record = state / 'state.env'
+        self.assertIn('ENV_SOURCE_ROOT=' + str(self.root) + '\n', record.read_text())
+        # Simulate an old Studio record and a cached empty example.
+        record.write_text(record.read_text().replace('ENV_SOURCE_ROOT=' + str(self.root),
+                                                     'ENV_SOURCE_ROOT=' + str(self.target)))
+        (state / 'compose.env').write_text('KEY=\n')
+        model = state / 'compose.work.json'
+        model.write_text('{}')
+        shared = self.root / '.env'
+        shared.write_text('KEY=shared\nMAP=base\nBLANK=base\nUNUSED=private\nCOMPOSE_FILE=other\n')
+        local = self.target / '.env'
+        (self.target / '.env.example').write_text('KEY=example\n')
+
+        def start():
+            result = work('_herdr-start', 'demo', '--if-configured')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = json.loads(model.read_text())
+            app = config['services']['app']
+            self.assertEqual(app['ports'][0]['published'], '5274')
+            self.assertEqual(app['container_name'], config['name'] + '-app')
+            self.assertEqual(app['environment']['API'], 'http://localhost:5273/api')
+            self.assertNotIn('private', model.read_text())
+            for path in (state / 'compose.env', model):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual((state / 'compose.env').read_text(),
+                             'VITE_API_BASE_URL=http://localhost:5273/api\n')
+            return app['environment']
+
+        self.assertEqual(start()['KEY'], 'shared')
+        self.assertFalse(os.path.lexists(local))
+        shared.write_text('KEY=rotated\nMAP=base\nBLANK=base\n')
+        local.write_text('MAP=local\nBLANK=\nexport COMPOSE_PROFILES=foreign\nVITE_API_BASE_URL=wrong\n')
+        values = start()
+        self.assertEqual((values['KEY'], values['MAP'], values['BLANK']), ('rotated', 'local', ''))
+        local.unlink()
+        self.assertEqual(start()['MAP'], 'base')
+
+    def test_compose_example_fallback_and_invalid_env_keeps_last_good_model(self):
+        work, state = self.stack()
+        (self.target / '.env.example').write_text('KEY=example\n')
+        result = work('_herdr-start', 'demo')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = [state / 'compose.env', state / 'compose.work.json']
+        before = [p.read_bytes() for p in files]
+        self.assertIn(b'example', before[1])
+        (self.root / '.env').write_text('private-invalid-line\n')
+        failed = work('_herdr-start', 'demo')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotIn('private-invalid-line', failed.stdout + failed.stderr)
+        self.assertEqual([p.read_bytes() for p in files], before)
 
     def test_existing_only_does_not_invent_branch(self):
         result = self.recover(existing=True)
