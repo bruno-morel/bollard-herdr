@@ -274,6 +274,38 @@ class Checkpoint(unittest.TestCase):
             self.assertIn(("docker","rm","--volumes",cid),calls)
             self.assertFalse(remaining)
 
+    def test_shutdown_waits_for_docker_to_remove_disposable_containers(self):
+        env = {"COMPOSE_PROJECT_NAME": "project"}
+        cid = "a" * 64
+        labels = {"com.docker.compose.project": "project", "com.docker.compose.service": "web",
+                  "com.docker.compose.project.working_dir": str(self.root)}
+        record = {"Id": cid, "Config": {"Labels": labels}, "HostConfig": {"AutoRemove": True}}
+        calls = []
+
+        def docker(root, *args, **kwargs):
+            calls.append(args[1])
+            if args[1] == "ps":
+                return cid if calls.count("ps") < 3 else ""
+            if args[1] == "inspect":
+                return json.dumps([record])
+            if args[1] == "rm":
+                raise RuntimeError(f"removal of container {cid} is already in progress")
+            return ""
+
+        with patch.object(N.shutdown, "run", side_effect=docker), patch.object(N.shutdown.time, "sleep"):
+            N.shutdown.down_project(self.root, env)
+            self.assertEqual(calls, ["compose", "ps", "inspect", "stop", "ps", "ps", "compose", "ps"])
+            calls.clear()
+            with patch.object(N.shutdown.time, "monotonic", side_effect=[0, 16]):
+                with self.assertRaisesRegex(RuntimeError, "still removing"):
+                    N.shutdown.down_project(self.root, env)
+            self.assertEqual(calls.count("compose"), 1)
+            calls.clear()
+            record["HostConfig"]["AutoRemove"] = False
+            N.shutdown.down_project(self.root, env)
+            self.assertEqual(calls.count("rm"), 1)
+            self.assertEqual(calls.count("compose"), 2)
+
     def test_confirmed_linked_worktree_cleanup_and_kept_resources(self):
         self.run_git("branch", "main")
         self.run_git("checkout", "-q", "main")

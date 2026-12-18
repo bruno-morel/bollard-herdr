@@ -476,9 +476,29 @@ def down_project(root, env):
                     or not (inside(labels.get("com.docker.compose.project.working_dir"))
                             or (mounts and all(inside(m) for m in mounts)))):
                 raise RuntimeError("A remaining Docker container could not be tied to this checkout. Inspect it before retrying.")
-        for cid in ids:
-            run(root, "docker", "stop", cid, env=env, timeout=60)
-            run(root, "docker", "rm", "--volumes", cid, env=env)
+        pending = set()
+        for record in records:
+            cid = record["Id"]
+            try:
+                run(root, "docker", "stop", cid, env=env, timeout=60)
+                # Docker owns removal of --rm containers, including anonymous volumes.
+                if (record.get("HostConfig") or {}).get("AutoRemove") is True:
+                    pending.add(cid)
+                else:
+                    run(root, "docker", "rm", "--volumes", cid, env=env)
+            except RuntimeError as exc:
+                if cid not in remaining():
+                    continue
+                if "removal of container" not in str(exc) or "already in progress" not in str(exc):
+                    raise
+                pending.add(cid)
+        deadline = time.monotonic() + 15
+        while pending:
+            pending.intersection_update(remaining())
+            if pending:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Docker is still removing stream containers. Check again.")
+                time.sleep(0.25)
         down()  # Release the project network after its last endpoint has left.
         if remaining():
             raise RuntimeError("The stream still has Docker containers. Check again.")
