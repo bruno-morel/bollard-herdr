@@ -24,12 +24,22 @@ test('a click targets only the owning window lane and web links pass through', a
   const nodes=['a','b'].flatMap((lane,i)=>[{id:lane+'-header',content:{mod:'repo-portrait',props:{kind:'header',lane}}},{id:lane+'-conversation',content:{terminal:'box/t'+i}}]);
   const opened=[],notices=[];
   const click=new Function('layout','terminals','shared','notify','findNode','laneIds','KEY','machineOf','requestFile','terminalPath','picturePath','openOverlay',source+';return handleLink')(
-    ()=>({children:nodes}),()=>[{address:'box/t1',cwd:root,state:'live'}],()=>({a:{cwd:'/other',on:'box'},b:{cwd:root,on:'box'}}),v=>notices.push(v),findNode,laneIds,'lanes',()=> 'box',(...a)=>opened.push(a),terminalPath,picturePath,spec=>opened.push(spec));
+    ()=>({children:nodes}),()=>[{address:'box/t1',cwd:'/work/Project',labels:{'repo-tools.checkout':root},state:'live',created_ms:17}],()=>({a:{cwd:'/other',on:'box'},b:{cwd:root,on:'box'}}),v=>notices.push(v),findNode,laneIds,'lanes',()=> 'box',(...a)=>opened.push(a),terminalPath,picturePath,spec=>opened.push(spec));
   const from={terminal:'box/t1',machine:'box',cwd:root+'/src'};
   assert.equal(await click({source:from,link:{kind:'file',raw:'./one.md'}}),'handled');
   assert.deepEqual(opened[0],[{cwd:root,on:'box'},'src/one.md','b']);
   assert.equal(await click({source:from,link:{kind:'file',raw:'./proof.png'}}),'handled');
-  assert.deepEqual(opened.pop().props,{kind:'picture',target:{cwd:root,on:'box',address:'box/t1',created:undefined},item:{name:'proof.png',path:'src/proof.png'}});
+  assert.deepEqual(opened.pop().props,{kind:'picture',target:{cwd:root,on:'box',address:'box/t1',created:17},item:{name:'proof.png',path:'src/proof.png'}});
+  const link={kind:'conversation-image',created:17,chat:'sample',name:'proof.png',ref:'102-0',digest:'a'.repeat(64)};
+  assert.equal(await click({source:from,link}),'handled');
+  assert.deepEqual(opened.pop().props,{kind:'picture',actual:true,chat:'sample',
+    target:{cwd:root,on:'box',address:'box/t1',created:17,terminal:'t1'},
+    item:{name:link.name,ref:link.ref,digest:link.digest}});
+  const before=opened.length;
+  for(const invalid of [{created:16},{digest:'bad'},{ref:'../other.png'}]){
+    await click({source:from,link:{...link,...invalid}});
+  }
+  assert.equal(opened.length,before);
   assert.equal(await click({source:from,link:{kind:'url',raw:'https://example.org'}}),'pass');
   await click({source:from,link:{kind:'file',raw:'/other/file'}});assert.equal(notices.length,1);
 });

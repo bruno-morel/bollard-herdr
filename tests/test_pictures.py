@@ -124,6 +124,65 @@ class MessagePicturesTest(unittest.TestCase):
             self.assertTrue(previews[0].read_bytes().startswith(b'\xff\xd8'))
 
 class IndexedPicturesTest(unittest.TestCase):
+    def test_image_view_file_urls_stay_inside_the_owning_checkout(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d).resolve()
+            img = folder / 'small #1.png'
+            img.touch()
+            def pictures(path):
+                event = dict(type='event_msg', payload=dict(type='item_completed',
+                             item=dict(type='ImageView', path=path)))
+                return P.entries(event, folder, 't1', 'sample')
+            for uri in (img.as_uri(), img.as_uri().replace('file:///', 'file://localhost/')):
+                self.assertEqual(pictures(uri), [P.Picture(img.name, img)])
+            encoded = folder / 'version%20#1.png'
+            encoded.touch()
+            record = dict(type='event_msg', payload=dict(type='agent_message',
+                          message=f'![Proof]({encoded.as_uri()})'))
+            self.assertEqual(P.entries(record, folder), [P.Picture(encoded.name, encoded)])
+            (folder / 'link.png').symlink_to(img)
+            for uri in (img.as_uri().replace('file:///', 'file://other/'), 'file:relative.png',
+                        (folder/'link.png').as_uri(), img.as_uri()+'?token=x',
+                        folder.as_uri()+'/%2e%2e/'+folder.name+'/small%20%231.png',
+                        'file:////server/file.png', 'file:///tmp/invalid%00.png'):
+                self.assertEqual(pictures(uri), [], uri)
+
+    def test_collapsed_images_follow_their_reply_across_incremental_reads(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d).resolve()
+            history = folder / 'chat.jsonl'
+            history.touch()
+            def append(kind, **data):
+                item = dict(type=kind, **data)
+                with history.open('a') as out:
+                    out.write(json.dumps(dict(type='event_msg', payload=dict(type='item_completed',item=item)))+'\n')
+            def view(n):
+                img = folder / n / 'result.png'
+                img.parent.mkdir()
+                img.write_bytes(base64.b64decode(PNG))
+                append('ImageView', path=img.as_uri())
+                return img
+            text = 'All 47 **unit tests** passed. I checked the English screenshots.'
+            key = 'reply:' + hashlib.sha256(b'All47unittestspassedIcheckedtheE').hexdigest()
+            def lookup():
+                return P.indexed_pictures(folder, 't1', 'sample', history, [key, 'name:result.png'])
+            with patch.object(P.repo_reboot, 'STATE', folder / 'state'):
+                a = view('en')
+                self.assertEqual(lookup()['items'][0]['key'], 'name:result.png')
+                b = view('fr')
+                append('AgentMessage', content=[dict(type='Text', text=text)])
+                result = lookup()
+                self.assertEqual([it['key'] for it in result['items']], [key, key])
+                self.assertEqual([P.get_item(history, folder, it['ref']) for it in result['items']], [a,b])
+                append('AgentMessage', content=[dict(type='Text', text=text)])
+                self.assertEqual(lookup()['items'], [])
+                view('next')
+                append('UserMessage', content=[dict(type='text', text='Another turn')])
+                append('AgentMessage', content=[dict(type='Text', text='Another response without any attached images.')])
+                other = P.reply_key(dict(content=[dict(text='Another response without any attached images.')]))
+                self.assertEqual(P.indexed_pictures(folder,'t1','sample',history,[other])['items'], [])
+
     @unittest.skipUnless(sys.platform == 'darwin','macOS temp path aliases')
     def test_wire_paste_and_local_mirror_resolve_to_a_single_original(self):
         from unittest.mock import patch
@@ -173,8 +232,23 @@ class IndexedPicturesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             folder=Path(d);img=folder/'output.png';img.write_bytes(base64.b64decode(PNG))
             chat=folder/'chat.jsonl'
-            chat.write_text(json.dumps(dict(type='event_msg',payload=dict(type='image_generation_end',saved_path=str(img))))+'\n')
+            reply = dict(type='AgentMessage', content=[dict(type='Text', text='Here is the finished illustration for the new screen.')])
+            events = [dict(type='image_generation_end',saved_path=str(img)),
+                      dict(type='item_completed',item=dict(type='ImageGeneration', savedPath=img.as_uri())),
+                      dict(type='item_completed',item=reply)]
+            chat.write_text(''.join(json.dumps(dict(type='event_msg',payload=event))+'\n' for event in events))
             with patch.object(P.repo_reboot,'STATE',folder/'state'):
                 result=P.indexed_pictures(folder,'t1','sample',chat,['path:output.png','name:output.png','path:elsewhere.png'])
                 self.assertEqual([i['key'] for i in result['items']],['path:output.png','name:output.png'])
                 self.assertEqual(len(result['assets']),1)
+                folded=P.indexed_pictures(folder,'t1','sample',chat,[P.reply_key(reply)])
+                self.assertEqual(len(folded['items']),1)
+                self.assertEqual(P.get_item(chat,folder,folded['items'][0]['ref']),img)
+                args=['lookup','t1',json.dumps([P.reply_key(reply)])]
+                with patch.object(P,'root',return_value=folder),patch.object(P,'live_history',return_value=('sample',chat)),patch.object(P,'preview',wraps=P.preview) as render:
+                    P.main(args)
+                    self.assertEqual(render.call_args.args[1],'thumb')
+                    P.main(args+['inline'])
+                    self.assertEqual(render.call_args.args[1],'inline')
+                    with self.assertRaises(ValueError):
+                        P.main(args+['original'])
