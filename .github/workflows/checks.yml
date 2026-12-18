@@ -13,7 +13,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: brew install glow
+      - run: brew install glow ripgrep
       - run: python3 tests/check_sources.py
       - run: python3 tests/run.py
       - run: python3 tests/clean_install.py
