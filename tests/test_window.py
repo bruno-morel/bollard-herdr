@@ -214,3 +214,98 @@ class Windows(unittest.TestCase):
             self.assertTrue(result['found'])
             self.assertIn('repo-portrait.question-open:',run.call_args.args[0][2])
             spawn.assert_not_called()
+
+
+class RestoreWindows(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory(dir='/tmp')
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name).resolve()
+        self.context=dict(stream='demo',cwd='/demo',role='studio',terminal='host/t1')
+        self.layout(self.root)
+        (self.root/'herdr-app.sock').touch()
+        self.live={self.root}
+        for name in ('window_alive','launch_window','reveal','core'):
+            mock=patch.object(W,name)
+            setattr(self,name,mock.start())
+            self.addCleanup(mock.stop)
+        self.window_alive.side_effect=self.live.__contains__
+        self.core.side_effect=AssertionError('Restoring windows must never touch agents')
+
+    def layout(self,home):
+        W.save(home/'layouts/test.json',{'children':[
+            {'id':'portrait-bar','content':{'props':{'defaults':{'top':self.context}}}},
+            {'id':'portrait-streams','children':[{'id':'top-lane'}]}]})
+        W.save(home/'shared.json',{'layout':'test','repo.portrait.lanes':{'top':self.context},
+                                   'repo.portrait.displayed':{'top':self.context}})
+
+    def profile(self,n,**extra):
+        key='%012x'%n
+        home=self.root/'screens'/('w-'+key)
+        self.layout(home)
+        W.save(home/'repo-window.json',dict(version=1,key=key,origin=str(self.root),**extra))
+        return home
+
+    def test_upgrade_adopts_only_live_windows_and_restores_once_per_launch(self):
+        old=self.profile(1)
+        (old/'herdr-app.sock').touch()
+        other=self.profile(2)
+        self.live.add(other)
+        W.save(other/'window.json',{'display':'monitor','bounds':[10,20,640,800]})
+        before=[p.read_bytes() for p in (other/'window.json',other/'shared.json')]
+        self.assertEqual(W.restore_windows(self.root,startup=True),dict(opened=0,reused=1,failed=[]))
+        self.reveal.assert_called_once_with(other)
+        self.assertTrue(W.load(other/'repo-window.json')['restore'])
+        self.assertNotIn('restore',W.load(old/'repo-window.json'))
+        self.live.remove(other)
+        W.restore_windows(self.root,startup=True)  # manager hot reload
+        W.restore_windows(other,startup=True)  # sibling startup
+        self.launch_window.assert_not_called()
+        (self.root/'herdr-app.sock').rename(self.root/'old.sock')
+        (self.root/'herdr-app.sock').touch()
+        self.assertEqual(W.restore_windows(self.root,startup=True)['opened'],1)
+        self.launch_window.assert_called_once_with(other,self.context,restoring=True)
+        self.assertEqual(before,[p.read_bytes() for p in (other/'window.json',other/'shared.json')])
+
+    def test_reopen_from_sibling_reveals_main_and_reuses_hidden_windows(self):
+        a,b=self.profile(1,restore=True),self.profile(2,restore=True)
+        self.live.update((a,b))
+        self.assertEqual(W.restore_windows(a),dict(opened=0,reused=2,failed=[]))
+        self.assertEqual([c.args[0] for c in self.reveal.call_args_list],[self.root,b])
+        self.launch_window.assert_not_called()
+
+    def test_empty_or_moved_lanes_never_restore_from_old_defaults_or_display_cache(self):
+        for i,pins in enumerate(({}, {'top':None}, {'removed':self.context})):
+            home=self.profile(i,restore=True)
+            state=W.load(home/'shared.json')
+            state['repo.portrait.lanes']=pins
+            W.save(home/'shared.json',state)
+        self.assertEqual(W.restore_windows(self.root),dict(opened=0,reused=0,failed=[]))
+        self.launch_window.assert_not_called()
+
+    def test_rejects_foreign_profiles_and_isolates_one_broken_window(self):
+        bad=self.profile(1,restore=True)
+        (bad/'shared.json').write_text('{')
+        good=self.profile(2,restore=True)
+        foreign=self.profile(3,restore=True)
+        W.save(foreign/'repo-window.json',dict(W.load(foreign/'repo-window.json'),origin='/other'))
+        (self.root/'screens'/'link-000000000002').symlink_to(good)
+        self.assertEqual(W.restore_windows(self.root),dict(opened=1,reused=0,failed=[bad.name]))
+        self.launch_window.assert_called_once_with(good,self.context,restoring=True)
+
+    def test_only_successful_user_opens_are_remembered(self):
+        home=self.profile(1)
+        self.launch_window.side_effect=RuntimeError('not available')
+        with self.assertRaises(RuntimeError):W.open_profile(home,self.context)
+        self.assertNotIn('restore',W.load(home/'repo-window.json'))
+        self.launch_window.side_effect=None
+        W.open_profile(home,self.context)
+        self.assertTrue(W.load(home/'repo-window.json')['restore'])
+
+    def test_pid_reuse_after_reboot_does_not_block_a_real_launch(self):
+        home=self.profile(1,restore=True)
+        W.save(home/'launch-process.json',dict(pid=234,started='old boot'))
+        with patch.object(W.os,'kill'),patch.object(W,'process_start',return_value='new boot') as start:
+            self.assertFalse(W.launch_pending(home))
+            start.return_value='old boot'
+            self.assertTrue(W.launch_pending(home))

@@ -59,6 +59,7 @@ import {
   exec,
   notify,
   nextCommand,
+  checking,
   appHome
 } from 'herdr';
 import {
@@ -233,11 +234,17 @@ export default class Portrait extends View {
       return;
     }
     if (this.kind === 'manager') {
+      this.resumeLane = shared('repo.portrait.last-conversation');
+      this.restoreWindows(cx, true);
       if (shared('repo.portrait.debug')) setShared('repo.portrait.debug', null);
       if (shared('repo.portrait.inspect')) setShared('repo.portrait.inspect', null);
       cx.spawn(async cx => {
         for (;;) {
           const cmd = await nextCommand();
+          if (cmd === 'restore-windows') {
+            this.restoreWindows(cx);
+            continue;
+          }
           if(cmd.startsWith('receive-move:')){receiveMove(JSON.parse(decodeURIComponent(cmd.slice(13))));cx.notify();continue;}
           const accountCommand = /^show-account-(claude|cursor)$/.exec(cmd);
           if (accountCommand) {
@@ -489,6 +496,7 @@ export default class Portrait extends View {
     if(JSON.stringify(shared('repo.portrait.displayed'))!==JSON.stringify(displayed))
       setShared('repo.portrait.displayed',displayed);
     const pendingFocus=shared('repo.portrait.focus-pending');
+    this.rememberConversation(current, displayed, pendingFocus);
     if(pendingFocus && find(current,pendingFocus.node||pendingFocus.lane+'-conversation')?.content?.terminal===pendingFocus.terminal){
       setShared('repo.portrait.focus-pending',null);
       run('pane.focus',{terminal:pendingFocus.terminal});
@@ -552,6 +560,44 @@ export default class Portrait extends View {
         this.error = String(e);
       }
     }
+  }
+  rememberConversation(current, displayed, pendingFocus) {
+    const key = 'repo.portrait.last-conversation';
+    const active = focused();
+    const bound = lane => displayed[lane]?.terminal &&
+      find(current, lane + '-conversation')?.content?.terminal === displayed[lane].terminal;
+    const selected = active && active.pane === null &&
+      Object.keys(displayed).find(lane => bound(lane) && displayed[lane].terminal === active.terminal);
+    if (selected && shared(key) !== selected) setShared(key, selected);
+    // A fresh layout can initially focus an unrelated, hidden native tab.
+    // Never override an explicit selection, a move, or a new user action.
+    const lane = this.resumeLane;
+    if (!lane) return;
+    if (selected || pendingFocus || !displayed[lane] || Date.now() - this.started > 10000) {
+      this.resumeLane = null;
+    } else if (bound(lane)) {
+      this.resumeLane = null;
+      run('pane.focus', {terminal: displayed[lane].terminal});
+    }
+  }
+  restoreWindows(cx, startup = false) {
+    if (checking() || this.restoringWindows) return;
+    this.restoringWindows = true;
+    const home = appHome();
+    cx.spawn(async cx => {
+      try {
+        const r = await exec('python3', [home + '/helpers/window.py',
+          startup ? 'startup' : 'restore-windows', '--source', home], {timeout: 120000});
+        if (r.code) throw Error(r.stderr || 'The saved windows could not be opened.');
+        const {failed} = JSON.parse(r.stdout);
+        if (failed.length) throw Error('Some saved windows could not be restored. Retry from Add stream → Restore windows.');
+      } catch (error) {
+        notify({title:'Window restore needs attention', body:String(error), level:'warning'});
+      } finally {
+        this.restoringWindows = false;
+        cx.notify();
+      }
+    });
   }
   openWindow(lane, cx) {
     if (this.busy) return;
@@ -843,7 +889,11 @@ export default class Portrait extends View {
             });
           }, {
             icon: 'external'
-          }).w_full());
+          }).w_full())
+          .child(control('restore-windows', 'Restore windows', () => {
+            closeOverlay(p.overlay);
+            run('repo-portrait.restore-windows');
+          }, {icon:'refresh'}).w_full());
       }
       return el.when(!!this.error, e => e.child(div().px(8).text_size(12).text_color(t.blocked).child(this.error)));
     }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Open an independent Herdr window on the same core; never launch an agent."""
-import argparse,copy,ctypes,fcntl,hashlib,json,os,re,shutil,socket,subprocess as sp,sys,time
+import argparse,copy,ctypes,fcntl,hashlib,json,os,re,shutil,socket,subprocess as sp,sys,tempfile,time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -10,7 +10,14 @@ def load(path,default=None):
 
 def save(path,data):
  path.parent.mkdir(parents=True,exist_ok=True)
- path.write_text(json.dumps(data,indent=2)+'\n');path.chmod(0o600)
+ # Another window can read the profile while its launcher is finishing.
+ fd,name=tempfile.mkstemp(dir=path.parent)
+ pending=Path(name)
+ try:
+  with os.fdopen(fd,'w') as f:
+   json.dump(data,f,indent=2);f.write('\n')
+  pending.replace(path)
+ finally:pending.unlink(missing_ok=True)
 
 def find(node,key):
  if node.get('id')==key:return node
@@ -97,30 +104,69 @@ def focus_context(executable,env,context):
 
 def open_window(source,lane,context=None):
  destination,context=prepare(source,lane,context)
+ return open_profile(destination,context)
+
+def open_profile(destination,context):
  with (destination/'open.lock').open('a') as lock:
   fcntl.flock(lock,fcntl.LOCK_EX)
-  return launch_window(destination,context)
+  result=launch_window(destination,context)
+  remember_profile(destination)
+  return result
 
-def launch_window(destination,context):
+def remember_profile(home):
+ # The marker records membership only. The authoritative layout, pins, tool
+ # selections and display UUID already live in this profile.
+ path=home/'repo-window.json'
+ record=load(path)
+ if record and record.get('restore') is not True:
+  save(path,dict(record,restore=True))
+
+def process_start(pid):
+ # PIDs can be reused after reboot. An unresponsive live launch must still
+ # block a duplicate when its start time matches or cannot be determined.
+ try:
+  r=sp.run(['ps','-p',str(pid),'-o','lstart='],env=dict(os.environ,LC_ALL='C'),
+           timeout=2,capture_output=True,text=True)
+  if r.returncode==0:return r.stdout.strip() or None
+ except (OSError,sp.TimeoutExpired):return None
+
+def launch_pending(home):
+ path=home/'launch-process.json'
+ previous=load(path,{})
+ pid=previous.get('pid')
+ if type(pid) is not int or pid<1:return False
+ try:os.kill(pid,0)
+ except ProcessLookupError:return False
+ except PermissionError:return False  # A different user's process reused the PID.
+ started=process_start(pid)
+ if previous.get('started') and started:return previous['started']==started
+ # Older launch records only contain a PID.
+ if started:
+  try:
+   if time.mktime(time.strptime(started,'%a %b %d %H:%M:%S %Y'))>path.stat().st_mtime+2:return False
+  except (ValueError,OverflowError):pass
+ return True
+
+def launch_window(destination,context,*,restoring=False):
  executable=os.environ.get('BOLLARD_HERDR_DESKTOP') or shutil.which('herdr-app')
  if not executable:raise RuntimeError('The Herdr desktop launcher is unavailable on this computer.')
  env=dict(os.environ,HERDR_APP_HOME=str(destination))
+ if restoring:env['BOLLARD_RESTORE_HOME']=str(destination)
+ else:env.pop('BOLLARD_RESTORE_HOME',None)
  # Reuse an existing display. An unacknowledged live launch must not be replayed.
  try:
   current=sp.run([executable,'status'],env=env,capture_output=True,text=True,timeout=2)
   if current.returncode==0:
-   focus_context(executable,env,context)
+   if restoring:reveal(destination)
+   else:focus_context(executable,env,context)
    return {'opened':True,'home':str(destination),'stream':context['stream'],'message':'Reused the existing stream window.'}
  except sp.TimeoutExpired:pass
- previous=load(destination/'launch-process.json',{})
- if previous.get('pid'):
-  try:os.kill(previous['pid'],0)
-  except ProcessLookupError:pass
-  else:raise RuntimeError('This window is already opening or is unresponsive. Inspect it before retrying; no duplicate was launched.')
+ if window_alive(destination) or launch_pending(destination):
+  raise RuntimeError('This window is already opening or is unresponsive. Inspect it before retrying; no duplicate was launched.')
  with (destination/'launch.log').open('w') as log:
   os.chmod(log.name,0o600)
   proc=sp.Popen([executable],env=env,stdin=sp.DEVNULL,stdout=log,stderr=log,start_new_session=True)
- save(destination/'launch-process.json',{'pid':proc.pid})
+ save(destination/'launch-process.json',{'pid':proc.pid,'started':process_start(proc.pid)})
  deadline=time.monotonic()+18
  while time.monotonic()<deadline:
   try:
@@ -128,13 +174,94 @@ def launch_window(destination,context):
    if r.returncode==0:
     status=json.loads(r.stdout)
     if status.get('errors'):raise RuntimeError('The new window reported a layout error. See '+str(destination/'launch.log'))
-    focus_context(executable,env,context)
+    if not restoring:focus_context(executable,env,context)
     return {'opened':True,'home':str(destination),'stream':context['stream'],
             'message':'Opened '+context.get('repo','Repository')+' / '+context['stream']+'. Move it to any screen; Herdr remembers its position.'}
   except (sp.TimeoutExpired,json.JSONDecodeError):pass
   if proc.poll() not in (None,0):raise RuntimeError('Herdr could not open the window. See '+str(destination/'launch.log'))
   time.sleep(.3)
  raise RuntimeError('Herdr is still opening. Click the window again shortly; its profile is preserved.')
+
+def reveal(home):
+ # Same control protocol as a second launch, scoped to one live window.
+ # The native client unhides it without starting a second restore cycle.
+ with socket.socket(socket.AF_UNIX) as client:
+  client.settimeout(3)
+  client.connect(str(home/'herdr-app.sock'))
+  client.sendall(b'{"raise":true,"sibling":true}\n')
+  with client.makefile('rb') as reply:
+   if not json.loads(reply.readline(4096)).get('ok'):raise RuntimeError('Could not reveal window.')
+
+def managed_profile(origin,home):
+ if (home.parent!=origin/'screens' or home.is_symlink() or not home.is_dir()
+     or home.resolve()!=home or len(os.fsencode(str(home/'herdr-app.sock')))>=104):return None
+ path=home/'repo-window.json'
+ if path.is_symlink():return None
+ try:meta=load(path,{})
+ except json.JSONDecodeError:return None
+ if not isinstance(meta,dict) or meta.get('origin')!=str(origin) or meta.get('version')!=1:return None
+ key=meta.get('key')
+ if not isinstance(key,str) or not re.fullmatch('[0-9a-f]{12}',key) or not home.name.endswith('-'+key):return None
+ return meta
+
+def saved_context(home):
+ # A final move or explicit removal clears the pin, even when the old
+ # window title, displayed-terminal cache or layout defaults still exist.
+ state=load(home/'shared.json',{})
+ layout=state.get('layout')
+ if not isinstance(layout,str) or not layout or Path(layout).name!=layout:return None
+ tree=load(home/'layouts'/(layout+'.json'),{})
+ streams=find(tree,'portrait-streams')
+ if not streams or not find(tree,'portrait-bar'):return None
+ for lane,c in (state.get('repo.portrait.lanes') or {}).items():
+  if (isinstance(c,dict) and c.get('stream') and c.get('cwd') and c.get('role') in ('studio','work')
+      and find(streams,lane+'-lane')):return c
+ return None
+
+def restore_windows(source,*,startup=False):
+ # No directory name, socket file or historical stream title by itself
+ # authorizes replay. Only adopt older profiles while they are actually open.
+ report={'opened':0,'reused':0,'failed':[]}
+ origin=source
+ if (source/'repo-window.json').exists():
+  origin=source.parent.parent
+  if not managed_profile(origin,source):raise ValueError('Unrecognized window profile.')
+  if startup:return report
+ screens=origin/'screens'
+ if not screens.is_dir() or screens.is_symlink():return report
+ with (screens/'restore.lock').open('a') as guard:
+  fcntl.flock(guard,fcntl.LOCK_EX)
+  # The socket survives a mod reload, unlike the manager's JS instance.
+  # Never reopen a window just because a configuration file changed.
+  stamp=origin/'herdr-app.sock'
+  token=None
+  if startup:
+   if not window_alive(origin):return report
+   st=stamp.stat()
+   token=[st.st_ino,st.st_ctime_ns]
+   if load(screens/'last-start.json')==token:return report
+  for home in [origin,*sorted(screens.iterdir())]:
+   if home==source:continue
+   try:
+    if home!=origin:
+     record=managed_profile(origin,home)
+     if not record:continue
+     if record.get('restore') is not True and not window_alive(home):continue
+    with (home/'open.lock').open('a') as lock:
+     fcntl.flock(lock,fcntl.LOCK_EX)
+     context=saved_context(home)
+     if not context:continue
+     if window_alive(home):
+      if home!=origin:remember_profile(home)
+      reveal(home)
+      report['reused']+=1
+     else:
+      launch_window(home,context,restoring=True)
+      report['opened']+=1
+   except (OSError,RuntimeError,ValueError,TypeError,AttributeError,sp.SubprocessError):
+    report['failed'].append(home.name)
+  if token:save(screens/'last-start.json',token)
+ return report
 
 def agent_windows(source, context):
  origin=Path((load(source/'repo-window.json',{}) or {}).get('origin',str(source))).resolve()
@@ -232,7 +359,7 @@ def move_view(source,lane,packet):
  if not context:raise RuntimeError('Source stream is unavailable.')
  if packet.get('destination')=='new':
   destination,context=prepare(source,lane,context)
-  launch_window(destination,context)
+  open_profile(destination,context)
   state=load(destination/'shared.json',{})
   candidates=[k for k,c in state.get('repo.portrait.lanes',{}).items() if c.get('terminal')==packet.get('terminal')]
   if len(candidates)!=1:raise RuntimeError('Destination has changed; original view preserved.')
@@ -395,10 +522,11 @@ def sync_desktop(source,action,request):
 
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('action',choices=['open','focus-agent','list-windows','move-view','publish-views','claim-view','dismiss-view']);p.add_argument('--source',type=Path,required=True);p.add_argument('--lane');p.add_argument('--context',type=json.loads);a=p.parse_args()
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('action',choices=['open','focus-agent','list-windows','move-view','publish-views','claim-view','dismiss-view','restore-windows','startup']);p.add_argument('--source',type=Path,required=True);p.add_argument('--lane');p.add_argument('--context',type=json.loads);a=p.parse_args()
  if a.action=='open' and not a.lane:p.error('--lane is required for open')
  source=a.source.resolve()
- if a.action in ('publish-views','claim-view','dismiss-view'):result=sync_desktop(source,a.action,a.context or {})
+ if a.action in ('restore-windows','startup'):result=restore_windows(source,startup=a.action=='startup')
+ elif a.action in ('publish-views','claim-view','dismiss-view'):result=sync_desktop(source,a.action,a.context or {})
  elif a.action=='list-windows':result=list_windows(source)
  elif a.action=='move-view':result=move_view(source,a.lane,a.context or {})
  elif a.action=='focus-agent':result=focus_agent(source,a.context or {})

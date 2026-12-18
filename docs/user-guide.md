@@ -62,10 +62,18 @@ the right. Changing one view's tool does not change the other stream.
 | Add stream → Beside | Add a view alongside the others. |
 | Split a stream → top/bottom or left/right | Choose which view to split, then choose the conversation for the new slot. |
 | In a separate Herdr window | Pick a stream for a separate desktop window, useful on another display. |
+| Add stream → Restore windows | Bring back the other saved stream windows without quitting. |
 | Move stream | Move an existing view within this window, into another open window, or into a new window. Choose above, below, left or right of the destination stream. |
 | Close down workstream | Save and shut down a stream, or select **Only close the view** to hide it. |
 | Repository / stream name | Reopen the picker to change what this slot displays. |
 | Information icon | Show/hide this stream's information rail. |
+
+On macOS, opening Bollard Herdr restores the saved stream windows on their
+previous displays. The red button hides a window and keeps its layout. Move
+or remove the last stream to stop restoring that window. If a display is
+disconnected, its windows use a temporary position until the next launch
+with that display connected. Restoration reuses existing agents and starts
+when you open the app. It adds no login item.
 
 **Move stream** sits beside **Add stream** in the window bar. With one stream,
 it skips the source selection. The conversation, selected tool, information rail
