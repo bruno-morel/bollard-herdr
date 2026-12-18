@@ -788,7 +788,8 @@ def main():
         p.error("Retiring a stream requires the confirmed preview commit.")
     if a.helper and not (a.close_stream and a.confirm
             and all((re.fullmatch(r"(?:menu:)?t[0-9a-z]+:[0-9]+:[0-9]+", t) and (a.target or t.startswith("menu:")))
-                    or re.fullmatch(r"shell:t[0-9a-z]+:[0-9]+:[0-9]+:[0-9]+", t) for t in a.helper)):
+                    or re.fullmatch(r"shell:t[0-9a-z]+:[0-9]+:[0-9]+:[0-9]+", t)
+                    or re.fullmatch(r"lead:t[0-9a-z]+(?::[0-9]+){5}", t) for t in a.helper)):
         p.error("Closing other terminals requires their confirmed identities.")
     ctx, flow = paths(a.stream)
     root, stream, review, packet, key = ctx

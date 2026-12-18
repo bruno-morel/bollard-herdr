@@ -122,6 +122,40 @@ def parked_menu(row, root, stream, key, target):
         return f"menu:{row['address']}:{row['pid']}:{row['turn']}"
 
 
+def idle_lead_ticket(row, root, stream, key):
+    labels, status, fg = row.get("labels") or {}, row.get("status") or {}, row.get("foreground") or {}
+    role = labels.get("repo-tools.role")
+    agent = labels.get("repo-tools.agent")
+    if (row.get("state") != "live" or row.get("keep") is not True or row.get("parent")
+            or role not in ("studio", "work") or agent not in ("codex", "claude")
+            or status.get("state") != "idle" or status.get("kind") or status.get("app") != agent
+            or fg.get("name") != agent or (labels.get("repo-tools.repo"), labels.get("repo-tools.stream")) != (key, stream)
+            or not all(p and same_path(p, root) for p in (row.get("cwd"), labels.get("repo-tools.checkout")))
+            or not re.fullmatch(r"t[0-9a-z]+", row.get("address") or "")):
+        return None
+    identity = (row.get("pid"), row.get("created_ms"), row.get("turn"), fg.get("pid"), row.get("status_ms"))
+    if all(type(n) is int and n >= 0 for n in identity) and managed_lead(row, root, role, stream):
+        return ":".join(["lead", row["address"], *map(str, identity)])
+
+
+def exit_idle_lead(root, stream, key, ticket, hc):
+    address = ticket.split(":")[1]
+    lead = hc("get", address)
+    if idle_lead_ticket(lead, root, stream, key) != ticket:
+        raise RuntimeError("The other conversation changed after preview. Check again.")
+    # Herdr rechecks idle at delivery and protects an unfinished input draft.
+    hc("send", "--if", "idle", address, "/exit")
+    for _ in range(24):
+        current = hc("get", address)
+        if any(current.get(k) != lead.get(k) for k in ("pid", "created_ms", "address", "argv", "labels")):
+            raise RuntimeError("The other terminal identity changed. Check again.")
+        if at_close_menu(current, root, stream, key):
+            exit_menu(address, hc)
+            return
+        time.sleep(0.5)
+    raise RuntimeError("The other conversation did not return to its launcher. Check again.")
+
+
 def exit_menu(target, hc):
     row = hc("get", target)
     recovered = _login_shell(row)
@@ -226,12 +260,15 @@ def terminal_owners(root, stream, key, target, hc, *, finished=None):
             name = row.get("name")
             if finished is not None:
                 helper = hc("get", address)
-                ticket = (finished_helper(helper, root, target) or parked_menu(helper, root, stream, key, target)
+                ticket = (finished_helper(helper, root, target) or idle_lead_ticket(helper, root, stream, key)
+                          or parked_menu(helper, root, stream, key, target)
                           or empty_shell_ticket(helper, root, stream, key))
                 if ticket:
                     title = name or address
                     if ticket.startswith("shell:"):
                         title = helper["labels"]["repo-tools.role"].title() + " · empty recovery shell"
+                    elif ticket.startswith("lead:"):
+                        title = helper["labels"]["repo-tools.role"].title() + " · idle conversation"
                     finished.append(dict(ticket=ticket, name=title))
                     continue
             owners.append(f"{name} ({address})" if name else address)
@@ -255,6 +292,9 @@ def finished_helper(row, root, target):
 
 def exit_terminals(root, stream, key, target, tickets, hc):
     for ticket in tickets:
+        if ticket.startswith("lead:"):
+            exit_idle_lead(root, stream, key, ticket, hc)
+            continue
         if ticket.startswith("shell:"):
             exit_empty_shell(root, stream, key, ticket, hc)
             continue
