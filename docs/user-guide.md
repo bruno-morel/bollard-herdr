@@ -70,10 +70,14 @@ the right. Changing one view's tool does not change the other stream.
 
 On macOS, opening Bollard Herdr restores the saved stream windows on their
 previous displays. The red button hides a window and keeps its layout. Move
-or remove the last stream to stop restoring that window. If a display is
-disconnected, its windows use a temporary position until the next launch
-with that display connected. Restoration reuses existing agents and starts
-when you open the app. It adds no login item.
+or remove the last stream to stop restoring that window. Restoration reuses
+existing agents and starts when you open the app. It adds no login item.
+
+Connect or disconnect a display while Bollard is open and the windows adapt
+automatically. Each combination of displays, orientations and resolutions
+remembers its own window sizes and positions. On a new setup, Bollard spreads
+windows across the available screens and tiles them when needed. Drag or
+resize a window to update that setup. Your stream groups stay together.
 
 **Move stream** sits beside **Add stream** in the window bar. With one stream,
 it skips the source selection. The conversation, selected tool, information rail
