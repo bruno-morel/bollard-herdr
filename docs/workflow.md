@@ -149,6 +149,12 @@ logs. Historical results explain the regression and cannot satisfy a current
 check. Changing linked evidence invalidates the verdict while leaving ordinary
 test receipts alone.
 
+Closing a stream preserves runner logs in their original directories under
+`scratch/tests/` and `scratch/reviews/` for the lifetime of that worktree.
+The files stay local. A Git push leaves them behind, and removing the worktree
+deletes them. If preflight lists missing historical logs, restore the originals
+with matching hashes. Give new observations their own run IDs and digests.
+
 A selected validation ID defined in both inputs refers to the standalone
 command. If the two definitions differ, both commands must pass. A release
 with extra standalone checks needs an intact passing run before review.

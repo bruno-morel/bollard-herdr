@@ -46,6 +46,7 @@ def linked_evidence(root, stream, git, safe):
         manifest[rel] = digest
         return data
 
+    missing = set()
     for rel in sorted(links):
         if re.search(r"/[0-9a-f]{12}/round-\d+\.md$", rel):
             continue  # Generated review history is separate from the proof being reviewed.
@@ -55,7 +56,18 @@ def linked_evidence(root, stream, git, safe):
         if not text.strip():
             raise RuntimeError(f"Empty review evidence: {rel}")
         for key, digest in LOG_ROW.findall(text):
-            record(f"scratch/tests/{key}.log", 8_000_000, digest)
+            log = f"scratch/tests/{key}.log"
+            if not safe(root, log).exists():
+                missing.add(log)
+            else:
+                record(log, 8_000_000, digest)
+    if missing:
+        names = ", ".join(sorted(missing)[:96])
+        if len(missing) > 96:
+            names += ", …"
+        raise RuntimeError(f"{len(missing)} missing historical log{'s' if len(missing) != 1 else ''}. "
+                           "Restore originals matching the recorded SHA-256 hashes. "
+                           f"Record any new runs separately. Missing files: {names}")
     return manifest
 
 

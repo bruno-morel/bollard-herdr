@@ -335,20 +335,55 @@ def check_owners(root, stream, key, target, hc, approved=()):
             raise RuntimeError("Close this stream’s Zellij session first, or choose Only close the view.")
 
 
-def scratch_ready(root):
+RUNNER_LOG = re.compile(
+    r"scratch/(?:tests/[0-9a-f]{12}/[a-z0-9-]{1,48}|"
+    r"reviews/[0-9a-f]{12}/attempt-[0-9]+-[0-9a-f]{6}/[a-z0-9-]{1,40}-(?:claude-)?[0-9]+)\.log"
+)
+
+
+def scratch_logs(root):
+    """Validate the cleanup boundary and identify local evidence without following links."""
     path = root / "scratch"
     if not os.path.lexists(path):
-        return False
+        return None
     if path.is_symlink() or not path.is_dir() or run(root, "git", "ls-files", "-z", "--", "scratch"):
         raise RuntimeError("Scratch contains tracked files or is not a regular directory. Inspect it before shutdown.")
     if sp.run(["git", "check-ignore", "-q", "--", "scratch/"], cwd=root).returncode:
         raise RuntimeError("The scratch directory must be Git-ignored before it can be cleaned.")
+    if run(root, "git", "ls-files", "--others", "--exclude-standard", "-z", "--", "scratch/"):
+        raise RuntimeError("Scratch contains files that are not ignored. Inspect it before shutdown.")
     def read_failed(error):
         raise error
+    logs = set()
     for parent, dirs, files in os.walk(path, onerror=read_failed):
         if os.path.ismount(parent) or ".git" in dirs or ".git" in files:
             raise RuntimeError("Scratch contains a mounted directory or repository. Move it before shutdown.")
-    return True
+        for name in files:
+            if name.endswith(".log"):
+                file = Path(parent) / name
+                rel = file.relative_to(root).as_posix()
+                if RUNNER_LOG.fullmatch(rel) and not file.is_symlink() and file.is_file():
+                    logs.add(rel)
+    return logs
+
+
+def clean_scratch(root):
+    logs = scratch_logs(root)
+    if logs is None:
+        return
+    # The entire directory is ignored. Git's -X can prune it as one entry,
+    # even with negative pathspecs. Use anchored exclusions for runner files
+    # only. Git removes these too if the verified worktree retirement succeeds.
+    if logs:
+        exclusions = [arg for rel in sorted(logs) for arg in ("-e", "/" + rel)]
+        run(root, "git", "clean", "-fdx", *exclusions, "--", "scratch/")
+    else:
+        run(root, "git", "clean", "-fdX", "--", "scratch/")
+    remaining = (root / "scratch").rglob("*")
+    if (any(not (root / rel).is_file() or (root / rel).is_symlink() for rel in logs)
+            or any(p.is_symlink() or (not p.is_dir() and p.relative_to(root).as_posix() not in logs)
+                   for p in remaining)):
+        raise RuntimeError("Scratch changed during cleanup. Inspect it before retrying.")
 
 
 def compose_env(root, stream, key):
@@ -506,9 +541,10 @@ def down_project(root, env):
 
 def cleanup(root, stream, key, approved_volumes=(), verify_volumes=None, *, keep_scratch=False, keep_docker=False):
     removed = []
-    clean_scratch = not keep_scratch and scratch_ready(root)
     env = compose_env(root, stream, key)
     if env is not None and not keep_docker:
+        if not keep_scratch:
+            scratch_logs(root)  # Refuse unsafe cleanup before stopping containers.
         down_project(root, env)
         if approved_volumes:
             verify_volumes()
@@ -517,10 +553,8 @@ def cleanup(root, stream, key, approved_volumes=(), verify_volumes=None, *, keep
                 if name in approved_volumes:
                     run(root, "docker", "volume", "rm", name, env=env)
                     removed.append(name)
-    if clean_scratch:
-        run(root, "git", "clean", "-fdX", "--", "scratch/")
-        if (root / "scratch").is_dir() and any((root / "scratch").iterdir()):
-            raise RuntimeError("Git preserved content in scratch. Inspect it before retrying.")
+    if not keep_scratch:
+        clean_scratch(root)
     return removed
 
 

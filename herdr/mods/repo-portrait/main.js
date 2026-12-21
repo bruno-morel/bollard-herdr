@@ -820,6 +820,8 @@ export default class Portrait extends View {
         el = el.child(div().text_size(12).child('Save pending changes, verify the remote commit and close the lead conversation.'));
         if (plan.helpers?.length) el = el.child(div().text_size(12).child('Terminals that will close: ' + plan.helpers.map(h => h.name).join(', ')));
         if (plan.scratch) el = el.child(option('scratch', 'Keep scratch files and worktree'));
+        if (plan.scratch && !retiring && !keep.scratch)
+          el = el.child(div().text_size(12).child('Test and review logs stay with this worktree. Other scratch files will be removed.'));
         if (plan.docker) el = el.child(option('docker', 'Keep running Docker project, volumes and worktree'));
         if (!keep.docker) for (const name of plan.volumes) {
           el = el.child(control('keep-volume-' + name, (keptVolumes.includes(name) ? '☑ ' : '☐ ') + 'Keep ' + name,

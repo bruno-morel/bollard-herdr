@@ -209,7 +209,11 @@ def checkpoint_prompt(stream, job):
     after = "start a fresh one with the selected role and shared handoff"
     if job.get("close_stream"):
         purpose = "close down this workstream"
-        after = "shut down the stream and remove ignored scratch files. Report a blocker if scratch contains anything still needed"
+        after = "shut down the stream"
+        if job.get("remove_checkout"):
+            after += " and remove the worktree including all scratch files. Report a blocker if any are still needed"
+        elif not job.get("keep_scratch"):
+            after += " and clean ignored scratch files except local test and review logs. Report a blocker if other scratch files are still needed"
     return f"""{extra}
 The user selected {purpose} in this SAME stream.
 Resume from {resume}. This is attempt {job.get('attempt',1)} of the SAME checkpoint token. Inspect actual files first. Preserve the saved context if it still accurately captures progress. Do NOT repeat a successful commit or push: if the checkout/context is already committed, skip committing; if the exact current commit is already on the designated remote, skip pushing. If new changes invalidate that saved work, save only what is missing. Report only the stages you actually enter.
@@ -504,7 +508,7 @@ def close_workstream(ctx, flow, job):
     shutdown.check_owners(root, stream, key, target, hc)
     R.ensure_tests_idle(review)
     if not job.get("keep_scratch"):
-        shutdown.scratch_ready(root)
+        shutdown.scratch_logs(root)
     shutdown.compose_env(root, stream, key)
     verify_saved(root, stream, job)
     stat = root.stat()

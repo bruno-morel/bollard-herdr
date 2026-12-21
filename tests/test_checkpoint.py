@@ -329,6 +329,9 @@ class Checkpoint(unittest.TestCase):
                                  "refs/remotes/origin/codex/"+stream)
             (tree / "scratch").mkdir()
             (tree / "scratch/file").write_text("evidence")
+            log = tree / "scratch/tests/0123456789ab/browser-1.log"
+            log.parent.mkdir(parents=True)
+            log.write_text("passed")
             (self.root / ".git/info/exclude").write_text("scratch/\n")
             key = hashlib.sha256(os.fsencode((self.root/".git").resolve())).hexdigest()[:16]
             review = self.base / "state/repo-tools/review" / key / stream
@@ -341,6 +344,7 @@ class Checkpoint(unittest.TestCase):
                 self.assertTrue(N.prepare_close((tree,stream,review,tree/"docs", key),flow,job))
             self.assertEqual(tree.exists(),keep)
             self.assertEqual((tree/"scratch/file").exists(),keep)
+            self.assertEqual(log.exists(), keep)
             self.assertEqual(bool(self.run_git("branch","--list","codex/"+stream)),keep)
             self.assertEqual(bool(self.run_git("ls-remote","origin","refs/heads/codex/"+stream)), keep)
             self.assertEqual(bool(self.run_git("branch","-r","--list","origin/codex/"+stream)),keep)
@@ -370,6 +374,49 @@ class Checkpoint(unittest.TestCase):
         self.assertIsNone(merge())
         self.run_git("push", "origin", "HEAD:main")
         self.assertEqual(merge(), "main")
+
+    def test_close_retained_checkout_keeps_runner_logs_and_cleans_other_scratch(self):
+        (self.root / ".git/info/exclude").write_text("/scratch/\n")
+        scratch = self.root / "scratch"
+        logs = [scratch / "tests/0123456789ab/browser-1.log",
+                scratch / "tests/abcdefabcdef/failed-2.log",
+                scratch / "reviews/abcdefabcdef/attempt-1-abc123/browser-1.log",
+                scratch / "reviews/abcdefabcdef/attempt-1-abc123/browser-claude-1.log"]
+        for log in logs:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_bytes(b"original\n")
+        (logs[0].parent / "screenshot.png").write_text("temporary")
+        (logs[-1].parent / "request.json").write_text("temporary")
+        (scratch / "preview.log").write_text("temporary")
+        (scratch / "tests/other").mkdir()
+        (scratch / "tests/other/manual.log").write_text("temporary")
+        outside = self.base / "outside"
+        outside.write_text("private")
+        (logs[0].parent / "link-1.log").symlink_to(outside)
+        self.job.update(target=None, close_stream=True, keep_scratch=False, remove_checkout=False)
+        with patch.object(N.shutdown, "compose_env", return_value=None), \
+                patch.object(N, "hc", return_value={"terminals":[]}), \
+                patch.object(N.shutdown.repo_sessions, "listing", return_value={}):
+            self.assertTrue(N.prepare_close(self.ctx, self.flow, self.job))
+            for _ in range(2):
+                self.assertEqual({p for p in scratch.rglob("*") if not p.is_dir()}, set(logs))
+                self.assertTrue(all(p.read_bytes() == b"original\n" for p in logs))
+                self.assertEqual(outside.read_text(), "private")
+                N.shutdown.cleanup(self.root, "sample", "key")
+        self.assertEqual(self.run_git("status", "--porcelain"), "")
+
+    def test_refuse_unsafe_scratch_even_with_runner_logs(self):
+        scratch = self.root / "scratch"
+        log = scratch / "tests/0123456789ab/test-1.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("original")
+        with self.assertRaisesRegex(RuntimeError, "Git-ignored"):
+            N.shutdown.clean_scratch(self.root)
+        (self.root / ".git/info/exclude").write_text("/scratch/\n")
+        self.run_git("add", "-f", "scratch")
+        with self.assertRaisesRegex(RuntimeError, "tracked"):
+            N.shutdown.clean_scratch(self.root)
+        self.assertEqual(log.read_text(), "original")
 
     def test_confirmed_cleanup_only_removes_matching_resources(self):
         docker = []

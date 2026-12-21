@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import repo_evidence as E
 import repo_review_packet as packet
+import repo_shutdown
 
 
 def module(name):
@@ -314,6 +315,30 @@ class Release(unittest.TestCase):
         self.assertIn("symlink", R.preflight(self.root, "demo", self.review)["message"])
         proof.unlink()
         self.assertFalse(R.preflight(self.root, "demo", self.review)["ready"])
+
+    def test_default_cleanup_preserves_indexed_evidence_and_reusable_receipt(self):
+        _, log = self.add_index()
+        self.logs = self.root / "scratch/tests/123456789abc"
+        self.logs.mkdir()
+        self.receipts().publish([self.check], [self.result(self.check)])
+        before = R.preflight(self.root, "demo", self.review)
+        self.assertTrue(before["ready"], before)
+        self.assertEqual(before["reuse"], ["browser"])
+        repo_shutdown.clean_scratch(self.root)
+        self.assertEqual(R.preflight(self.root, "demo", self.review), before)
+        log.write_text("modified\n")
+        self.assertIn("SHA-256", R.preflight(self.root, "demo", self.review)["message"])
+
+    def test_preflight_reports_all_missing_historical_logs_together(self):
+        proof, log = self.add_index()
+        log.unlink()
+        proof.write_text(proof.read_text() + proof.read_text().replace("map-1", "map-2"))
+        preview = R.preflight(self.root, "demo", self.review)
+        self.assertFalse(preview["ready"])
+        self.assertIn("2 missing historical logs", preview["message"])
+        for name in ("map-1.log", "map-2.log"):
+            self.assertIn(name, preview["message"])
+        self.assertFalse(self.review.exists())
 
     def test_generated_review_references_never_become_required_inputs(self):
         (self.docs / "acceptance.md").write_text("[History](reviews/0123456789ab/round-2.md)")
