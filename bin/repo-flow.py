@@ -279,7 +279,7 @@ User task: {task or 'Use the existing implementation handoff; ask if its scope i
 Update implementation-plan.md and context.md; fill review-input.json with every acceptance criterion in the agreed review scope and real integration/e2e checks. Preserve earlier acceptance criteria and blockers; do not silently narrow an existing review. For a visual-only task, avoid adjacent behavioral refactors and historical full-stream regression. Inspect actual behavior and run focused development checks as needed. The controller runs the declared validation suite after your ready receipt. Do not run that full suite separately unless project instructions require it. Include required browser evidence in the declared commands, since the reviewer cannot rely on ignored scratch logs.
 Do not weaken assertions, skip tests, reduce acceptance criteria, add fake success, or claim 100% correctness. If evidence or a decision is missing, ask the user and stop.
 A separate workflow controller owns the final review. Finish and verify delegated work before the ready receipt. Do not launch the independent reviewer yourself. Do not edit the review counter or workflow state. No merges, pushes or deployment.
-When implementation, documentation and focused development checks are complete, run `{receipt}` as your LAST operation, then end your turn and wait. If that command fails, resolve the stated issue or report a blocker. Do not modify files after that receipt. The controller will run the bounded independent review and, if appropriate, send one focused fix task back to this same conversation.
+When implementation, documentation and focused development checks are complete, run `{receipt}` as your LAST operation, then end your turn and wait. If that command fails, resolve the stated issue or report a blocker. Do not modify files after that receipt. The controller will run the bounded independent review and, if appropriate, send a focused fix task back to this same conversation within the automatic round limit.
 """
     )
 
@@ -321,8 +321,7 @@ def record_ready(args, root, stream, runtime, key):
         fail("A stream helper has not finished. Collect its result or resolve its blocker before review.")
     c = R.load_config(target, stream)
     plan = G.assessment(target, stream)
-    if not set(plan["checks"]) <= {x["id"] for x in c["checks"]}:
-        fail("Validation plan check IDs must exist in review-input.json")
+    G.review_plan(G.T.context(stream), c, plan)
     if plan.get("limitations") or plan.get("review_deferred_reason"):
         fail(
             "Resolve declared limitations before requesting verified workflow completion"
@@ -349,7 +348,8 @@ def review_progress(root, stream):
     fp = R.fingerprint(root, stream, c, tests=True)
     packet = root / "docs/handoffs" / stream
     base = R.git(root, "rev-parse", c["base"] + "^{commit}") if c["base"] != "HEAD" else "HEAD"
-    return R.E.digest([fp["source"], c, base,
+    linked = R.packet_builder.linked_evidence(root, stream, R.git, R.safe)
+    return R.E.digest([fp["source"], c, base, linked,
                        *[(packet / name).read_text() for name in ("acceptance.md", "implementation.md")]])
 
 

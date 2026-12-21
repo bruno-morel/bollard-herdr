@@ -95,6 +95,39 @@ or `work review my-feature --fresh` for an intentional full rerun. Include
 required evidence in check output so the reviewer can read it without access
 to unrelated scratch files.
 
+### Check the review inputs first
+
+Run `work review my-feature --preflight --json` to see linked evidence, release
+checks, likely reuse, commands still needed and unresolved criteria from the last
+report. It never runs a check, authenticates a provider or starts a review.
+A ready input packet says nothing about whether the release is safe.
+
+Link evidence from `acceptance.md` or `implementation.md` using a direct
+relative link such as `[Browser results](reviews/browser.md#regressions)`.
+Keep generated round reports separate. In the linked document record the
+source revisions, assertions and commands for each failure and subsequent pass.
+For a local historical test log, use this three-column Markdown format with
+the actual run directory, log stem and full SHA-256 from that checkout.
+
+| Run and check | Result | SHA-256 |
+| --- | --- | --- |
+| `<12-hex-run-id>/<check>-1` | Observed failure | `<64-hex-digest>` |
+
+Preflight verifies each indexed file under `scratch/tests/` before running
+review checks. Only the indexed historical logs, current review artifacts
+and selected release logs are exposed from scratch. Never index sensitive
+logs. Historical results explain the regression and cannot satisfy a current
+check. Changing linked evidence invalidates the verdict while leaving ordinary
+test receipts alone.
+
+A selected validation ID defined in both inputs refers to the standalone
+command. If the two definitions differ, both commands must pass. A release
+with extra standalone checks needs an intact passing run before review.
+The reviewer gets those logs and the check list. The completion gate verifies
+the same release evidence again and still requires an independent verdict.
+For an authorized recheck use `--follow-up` in the same cycle. A new cycle
+requires an explicit request.
+
 ## Check completion without rerunning tests
 
 ```sh

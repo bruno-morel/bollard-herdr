@@ -178,7 +178,7 @@ Follow the file-review instructions for this session when asked to show the plan
                   'authorized; do not launch additional Claude agents during implementation. '
                   'Pause overlapping edits while reviewing. Use work review --status to check the verdict. '
                   'Fix findings without weakening tests or silently reducing acceptance scope. '
-                  'One --follow-up is allowed; --new-cycle needs an explicit user request. '
+                  'For an authorized recheck after fixes, use --follow-up in the same cycle. There is no fixed follow-up cap. Respect user limits. Only use --new-cycle on explicit request. '
                   'Quota limits, missing evidence and unavailable services mean incomplete, never passed. '
                   'Only Verified for this version is review approval. It does not authorize a merge or push. '
                   'Reports live in the handoff reviews/ directory; raw evidence belongs in ignored scratch/.')

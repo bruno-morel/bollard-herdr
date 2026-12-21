@@ -66,7 +66,9 @@ class RoleTests(unittest.TestCase):
                 text = module.prompt(root, "sample", "work")
             self.assertIn("Engineering", text)
             self.assertIn("Prefer existing tooling", text)
-            self.assertIn("One --follow-up is allowed", text)
+            self.assertIn("use --follow-up in the same cycle", text)
+            self.assertNotIn("initial-plus-follow-up", text)
+            self.assertIn("four-round automatic workflow limit", text)
             self.assertIn("Use this checkout and branch", text)
 
     def test_custom_profile_persistence_and_instructions_file(self):

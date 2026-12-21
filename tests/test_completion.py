@@ -26,8 +26,8 @@ class Completion(unittest.TestCase):
         self.root.mkdir()
         self.packet = self.root / "docs/handoffs/demo"
         self.packet.mkdir(parents=True)
-        self.runtime = base / "runtime/tests"
-        self.review = base / "runtime/review"
+        self.runtime = base / "runtime/tests/repo-key/demo"
+        self.review = base / "runtime/review/repo-key/demo"
         self.ctx = (
             self.root,
             "demo",
@@ -278,6 +278,73 @@ class Completion(unittest.TestCase):
         self.assertEqual((self.review / "state.json").read_bytes(), before)
         self.log.write_text("changed log\n")
         self.assertEqual(C.snapshot(self.ctx)["state"], "blocked")
+
+    def prepare_split_plan(self):
+        # WebKit names match but the two commands exercise different journeys.
+        self.plan.update(risk="high", checks=["browser", "guard", "feature"],
+                         risk_controls="Run release guards and retain rollback.")
+        self.save_plan()
+        self.config["checks"].append(dict(id="guard", kind="static", argv=["npm", "run", "guard"]))
+        C.R.write(self.packet / "tests-input.json", self.config)
+        config = dict(version=1, base="HEAD", criteria=[dict(
+            id="AC1", requirement="Verify all release journeys", checks=["browser", "feature"])],
+            checks=[dict(self.config["checks"][0], argv=["npm", "run", "webkit"]),
+                    dict(id="feature", kind="integration", argv=["npm", "run", "feature"])])
+        C.R.write(self.packet / "review-input.json", config)
+        (self.packet / "acceptance.md").write_text("Release journeys")
+        (self.packet / "implementation.md").write_text("Feature implementation")
+        def rows(checks, folder):
+            results = []
+            for check in checks:
+                path = self.root / "scratch" / folder / (check["id"] + ".log")
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(self.log.read_bytes())
+                results.append(dict(self.row, id=check["id"], argv=check["argv"],
+                                    log=str(path.relative_to(self.root))))
+            return results
+        self.save_pass(rows(self.config["checks"], "tests"))
+        return config, rows(config["checks"], "reviews")
+
+    def test_different_release_commands_need_both_runs_and_the_same_proof(self):
+        config, reviews = self.prepare_split_plan()
+        plan = C.review_plan(self.ctx, config)
+        self.assertEqual(plan["standalone_checks"], ["browser", "guard"])
+        state = dict(state="verified", checks=reviews, review_plan=plan,
+                     fingerprint=C.R.fingerprint(self.root, "demo", config))
+        C.R.write(self.review / "state.json", state)
+        self.assertEqual(C.evaluate(self.ctx, require_review=True)["state"], "completed")
+        self.assertEqual([x["source"] for x in C.snapshot(self.ctx)["checks"]], ["tests", "tests", "review"])
+        C.R.write(self.review / "state.json", dict(state, checks=reviews[1:]))
+        self.assertEqual(C.snapshot(self.ctx)["state"], "blocked")
+        C.R.write(self.review / "state.json", state)
+        (self.root / "scratch/tests/browser.log").write_text("changed")
+        self.assertEqual(C.snapshot(self.ctx)["state"], "blocked")
+        with self.assertRaisesRegex(RuntimeError, "changed evidence"):
+            C.review_plan(self.ctx, config)
+
+    def test_release_preflight_rejects_missing_failed_or_unconfigured_proof(self):
+        config, _ = self.prepare_split_plan()
+        path = self.runtime / "state.json"
+        state = C.R.read(path)
+        before = C.R.preflight(self.root, "demo", self.review)
+        self.assertTrue(before["ready"], before)
+        self.assertEqual(before["plan"]["standalone_checks"], ["browser", "guard"])
+        self.assertFalse(self.review.exists())
+        C.R.write(path, dict(state, state="failed"))
+        blocked = C.R.preflight(self.root, "demo", self.review)
+        self.assertFalse(blocked["ready"])
+        self.assertIn("failed", blocked["message"])
+        self.assertEqual(blocked["run"], ["browser", "feature"])
+        self.assertFalse(self.review.exists())
+        for invalid in (dict(state, state="failed"), dict(state, results=state["results"][:1]),
+                        dict(state, fingerprint={}), dict(state, results=[dict(r, exit_code=1) for r in state["results"]])):
+            C.R.write(path, invalid)
+            with self.assertRaisesRegex(RuntimeError, "standalone evidence"):
+                C.review_plan(self.ctx, config)
+        self.plan["checks"].append("unknown")
+        self.save_plan()
+        with self.assertRaisesRegex(RuntimeError, "unknown"):
+            C.review_plan(self.ctx, config)
 
     def test_validation_plan_change_preserves_tests_but_requires_a_new_receipt(self):
         previous = C.snapshot(self.ctx, record=True)

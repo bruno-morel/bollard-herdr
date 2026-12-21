@@ -84,7 +84,8 @@ class Receipts:
     def key(self, check):
         return digest([self.fp["inputs"][check["id"]], command(check)])
 
-    def lookup(self, check, artifacts, serial):
+    def candidate(self, check):
+        """Read and validate an existing receipt without copying or updating it."""
         ident = check["id"]
         if self.fresh or not check.get("reuse", True) or ident not in self.rows:
             return None
@@ -108,6 +109,14 @@ class Receipts:
                 return None
         except (RuntimeError, OSError, KeyError, TypeError, ValueError, AttributeError):
             return None
+        return row, data, text
+
+    def lookup(self, check, artifacts, serial):
+        candidate = self.candidate(check)
+        if candidate is None:
+            return None
+        row, data, text = candidate
+        ident = check["id"]
         log = artifacts / f"{ident}-{serial}.log"
         with log.open("xb") as out:
             out.write(data)

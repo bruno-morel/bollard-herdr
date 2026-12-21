@@ -208,7 +208,8 @@ This request authorizes narrow fixes to confirmed failures and relevant check co
 Do not start helpers, call Claude or another reviewer, run independent review, reset review allowances, merge or push. Existing independent-review and completion requirements remain in force; green tests alone are not approval. If blocked, report the cause and next step rather than looping. Update the handoff with the cause, fix and validation.
 """
 
-def snapshot(ctx):
+def recorded_run(ctx):
+    """Verify finite-run inputs without contacting a repair agent or Herdr."""
     root,stream,runtime,review,packet,key=ctx
     s=R.read(runtime/'state.json',{'state':'not-run','results':[]})
     s.update(stream=stream,root=str(root),config_path='docs/handoffs/'+stream+'/tests-input.json',setup_prompt=setup_prompt(stream))
@@ -233,6 +234,11 @@ def snapshot(ctx):
     for result in s.get('results',[]):
         if 'native_summary' not in result:result['native_summary']=R.native_summary(result.get('tail',''))
     if any(x.get('exit_code')!=0 for x in s.get('results',[])):s['failure_prompt']=failure_prompt(s)
+    return s
+
+def snapshot(ctx):
+    runtime=ctx[2]
+    s=recorded_run(ctx)
     s['repair']=repair_jobs.status(repair_api(),runtime)
     if s['repair'].get('state')=='sent' and s['repair'].get('run')==s.get('token'):
         try:

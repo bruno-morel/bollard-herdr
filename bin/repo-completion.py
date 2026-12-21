@@ -100,6 +100,14 @@ def assessment(root, stream):
     return p
 
 
+def validate_selection(plan, declared):
+    if plan.get("change_type") in ("visual", "behavioral", "mixed") and not any(
+        declared.get(ident, {}).get("kind") in ("unit", "integration", "e2e")
+        for ident in plan["checks"]
+    ):
+        fail("Selected checks need a component/behavioral test; static checks alone do not validate this change")
+
+
 def validate_evidence(
     root, plan, state, config, rows, expected_state, *, complete_run=True
 ):
@@ -110,11 +118,7 @@ def validate_evidence(
             + "; passing, current results are required"
         )
     declared = {x["id"]: x for x in config["checks"]}
-    if plan.get("change_type") in ("visual", "behavioral", "mixed") and not any(
-        declared.get(ident, {}).get("kind") in ("unit", "integration", "e2e")
-        for ident in plan["checks"]
-    ):
-        fail("Selected checks need a component/behavioral test; static checks alone do not validate this change")
+    validate_selection(plan, declared)
     if not isinstance(rows, list) or any(
         not isinstance(x, dict) or not isinstance(x.get("id"), str) for x in rows
     ):
@@ -135,7 +139,8 @@ def validate_evidence(
     for row in rows:
         command = declared.get(row["id"])
         if (
-            not command
+            not command or row.get("runner_error")
+            or ("kind" in row and row["kind"] != command.get("kind"))
             or type(row.get("exit_code")) is not int
             or row["exit_code"] != 0
             or row.get("argv") != command["argv"]
@@ -148,23 +153,86 @@ def validate_evidence(
             fail("Missing or changed evidence log: " + row["id"])
 
 
+def coverage(root, stream, plan, review_config):
+    """Route each selected ID by its definition, never by its label alone."""
+    reviewed = {x["id"]: x for x in review_config["checks"]}
+    standalone, _ = T.config(root, stream)
+    local = {x["id"]: x for x in standalone["checks"]}
+    selected = {}
+    supplemental = []
+    for ident in plan["checks"]:
+        check = local.get(ident, reviewed.get(ident))
+        if not check:
+            fail("No test or review command declared for selected check " + ident)
+        selected[ident] = check
+        if ident not in reviewed or R.E.command(check) != R.E.command(reviewed[ident]):
+            supplemental.append(ident)
+    validate_selection(plan, selected)
+    return standalone, supplemental
+
+
+def review_plan(ctx, config, plan=None):
+    """Check release-only requirements before spending a review call."""
+    root, stream, _, _, _, _ = ctx
+    if plan is None:
+        if not R.safe(root, f"docs/handoffs/{stream}/validation-plan.json").exists():
+            return {}
+        plan = assessment(root, stream)
+    standalone, extra = coverage(root, stream, plan, config)
+    result = dict(risk=plan["risk"], scope=plan["scope"], limitations=plan.get("limitations", []),
+                  review_checks=[x["id"] for x in config["checks"]], standalone_checks=extra)
+    if extra:
+        state = T.recorded_run(ctx)
+        rows = state.get("results", [])
+        try:
+            if not (state.get("fingerprint") or {}).get("digest"):
+                fail("Missing test fingerprint")
+            validate_evidence(root, {"checks": extra}, state, standalone, rows, "passed")
+            if any(not row["log"].startswith("scratch/tests/") or not row["log"].endswith(".log")
+                   for row in rows if row["id"] in extra):
+                fail("Release evidence must be a test runner log in scratch/tests/")
+        except RuntimeError as e:
+            fail(f"Release checks {', '.join(extra)} need current standalone evidence. "
+                 f"{e}. Inspect work tests status {stream} before review.")
+        # Bind the actual logs as well as the inputs. Never treat a different
+        # invocation under the same ID as an independent pass.
+        result.update(tests=state["fingerprint"]["digest"],
+                      commands=[x for x in standalone["checks"] if x["id"] in extra],
+                      logs={row["log"]: row["sha256"] for row in rows if row["id"] in extra})
+    return result
+
+
 def evaluate(ctx, require_review=False):
     root, stream, runtime, review, packet, key = ctx
     plan = assessment(root, stream)
     reviewed = R.snapshot_status(root, stream, review)
     if reviewed["state"] == "verified":
         c = R.load_config(root, stream)
-        validate_evidence(
-            root, plan, reviewed, c, reviewed.get("checks", []), "verified"
-        )
+        details = review_plan(ctx, c, plan)
+        if "review_plan" in reviewed and details != reviewed["review_plan"]:
+            fail("Release evidence has changed since independent review")
+        validate_evidence(root, {"checks": details["review_checks"]}, reviewed,
+                          c, reviewed.get("checks", []), "verified")
         evidence = reviewed
         source = "review"
+        if details["standalone_checks"]:
+            if set(details["logs"]).intersection(row["log"] for row in reviewed["checks"]):
+                fail("Distinct release and review commands require distinct logs")
+            if "review_plan" not in reviewed:
+                fail("This verdict predates the combined release evidence. Review the complete plan.")
+            evidence = dict(reviewed, fingerprint=dict(reviewed["fingerprint"], release=R.E.digest(details)))
     else:
         if require_review:
             fail(
                 "Independent review must verify this version before the workflow accepts completion"
             )
-        evidence = T.snapshot(ctx)
+        if reviewed.get("previous_state", reviewed["state"]) in (
+            "changes-required", "incomplete", "preflight", "reviewing",
+        ):
+            fail("Resolve the outstanding/active review before accepting completion: "
+                 + reviewed["state"] + ". " + (reviewed.get("reason") or
+                    (reviewed.get("result") or {}).get("summary", ""))[:500])
+        evidence = T.recorded_run(ctx)
         c, _ = T.config(root, stream)
         validate_evidence(
             root, plan, evidence, c, evidence.get("results", []), "passed"
@@ -173,16 +241,6 @@ def evaluate(ctx, require_review=False):
         if plan["risk"] != "low" and not plan.get("review_deferred_reason"):
             fail(
                 "Medium/high risk needs current independent review, or an explicit review_deferred_reason for completion with limitations; no Claude call was made"
-            )
-        if reviewed.get("previous_state", reviewed["state"]) in (
-            "changes-required",
-            "incomplete",
-            "preflight",
-            "reviewing",
-        ):
-            fail(
-                "Resolve the outstanding/active review before accepting completion: "
-                + reviewed["state"]
             )
     limitations = list(plan.get("limitations", []))
     if source != "review" and plan.get("review_deferred_reason"):
@@ -198,6 +256,7 @@ def evaluate(ctx, require_review=False):
         limitations=limitations,
         evidence_source=source,
         independent_review=source == "review",
+        standalone_checks=details["standalone_checks"] if source == "review" else plan["checks"],
         # A local test pass may survive a handoff edit. The completion receipt
         # must still cover the exact scope, plan and Git version accepted here.
         fingerprint=(evidence["fingerprint"] if source == "review" else
@@ -228,13 +287,18 @@ def snapshot(ctx, record=False):
         out["missing"].append(str(e))
     try:
         reviewed = R.snapshot_status(root, stream, review)
+        extra = []
         if reviewed["state"] == "verified":
             evidence = reviewed
             c = R.load_config(root, stream)
             rows = evidence.get("checks", [])
             passed_state = "verified"
+            if plan:
+                standalone, extra = coverage(root, stream, plan, c)
+                if extra:
+                    local = T.recorded_run(ctx)
         else:
-            evidence = T.snapshot(ctx)
+            evidence = T.recorded_run(ctx)
             c, _ = T.config(root, stream)
             rows = evidence.get("results", [])
             passed_state = "passed"
@@ -246,16 +310,20 @@ def snapshot(ctx, record=False):
                 detail="Recorded command passed; current source and log verified",
             )
             try:
-                display_state = dict(evidence)
+                use_local = ident in extra
+                display_state = dict(local if use_local else evidence)
+                display_rows = local.get("results", []) if use_local else rows
+                expected = "passed" if use_local else passed_state
+                item["source"] = "tests" if expected == "passed" else "review"
                 if display_state.get("state") == "failed":
-                    display_state["state"] = passed_state
+                    display_state["state"] = expected
                 validate_evidence(
                     root,
                     {"checks": [ident]},
                     display_state,
-                    c,
-                    [x for x in rows if x.get("id") == ident],
-                    passed_state,
+                    standalone if use_local else c,
+                    [x for x in display_rows if x.get("id") == ident],
+                    expected,
                     complete_run=False,
                 )
             except (RuntimeError, OSError, ValueError, KeyError) as e:

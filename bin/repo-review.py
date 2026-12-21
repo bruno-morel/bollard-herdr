@@ -8,6 +8,7 @@ from repo_checks import validate_commands
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from repo_state import write_json
@@ -177,7 +178,12 @@ def fingerprint(root,stream,c,*,tests=False):
         if any(E.sensitive(x) for x in c['checks']):
             exact=fingerprint(root,stream,{'base':'HEAD'})['digest']
         return E.test_inputs(h.hexdigest(),c['checks'],exact)
-    return {'algorithm':'git-source-v2','digest':h.hexdigest(),'head':head,'base':base,'merge_base':merge,'branch':branch}
+    fp={'algorithm':'git-source-v2','digest':h.hexdigest(),'head':head,'base':base,'merge_base':merge,'branch':branch}
+    if c.get('criteria'):
+        linked=packet_builder.linked_evidence(root,stream,git,safe)
+        if linked:
+            fp.update(linked_evidence=linked,digest=E.digest([fp['digest'],linked]))
+    return fp
 
 
 def scratch(root):
@@ -256,11 +262,48 @@ def implementation_agent(runtime, explicit=None):
     return actual or explicit
 
 
-def doctor(root,stream,reviewer='claude'):
+def release_plan(root,stream,runtime,c):
+    """Load completion lazily: its standalone runner imports this module too."""
+    if not safe(root,f'docs/handoffs/{stream}/validation-plan.json').exists():
+        return {}
+    spec=importlib.util.spec_from_file_location('review_completion',BIN/'repo-completion.py')
+    gate=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    key=runtime.parent.name
+    tests=runtime.parents[2]/'tests'/key/stream
+    return gate.review_plan((root,stream,tests,runtime,config_path(root,stream).parent,key),c)
+
+def preflight(root,stream,runtime):
+    """Pure preview. No locks, credentials, agents, checks or receipt updates."""
+    preview={}
+    try:
+        c=load_config(root,stream)
+        fp=fingerprint(root,stream,c)
+        tests=runtime.parents[2]/'tests'/runtime.parent.name/stream
+        cache=E.Receipts(tests,root,fingerprint(root,stream,c,tests=True),False,safe)
+        reuse=[]; run_checks=[]
+        for check_def in c['checks']:
+            (reuse if cache.candidate(check_def) else run_checks).append(check_def['id'])
+        linked=fp.get('linked_evidence',{})
+        previous=read(runtime/'state.json',{})
+        unresolved=[r['id'] for r in (previous.get('result') or {}).get('criteria',[]) if r.get('status')!='pass']
+        preview.update(base=fp['merge_base'],linked_evidence=list(linked),reuse=reuse,run=run_checks,
+                       prior_state=previous.get('state','not-reviewed'),prior_unresolved=unresolved,
+                       report=previous.get('report'))
+        plan=release_plan(root,stream,runtime,c)
+        return dict(preview,ready=True,plan=plan,
+                    message=f"Inputs ready. {len(linked)} linked files verified. "
+                            f"{len(reuse)} review checks reusable, {len(run_checks)} to run. "
+                            "This is an input check only. Prior findings still need resolution.")
+    except (RuntimeError,OSError,ValueError) as e:
+        return dict(preview,ready=False,message=str(e))
+
+def doctor(root,stream,reviewer='claude',runtime=None):
     account=reviewer_readiness(reviewer);path=config_path(root,stream)
     inputs={'exists':path.exists(),'ready':False,'path':str(path.relative_to(root)),'command':'work review '+stream+' --prepare'}
     try:
-        load_config(root,stream);inputs.update(ready=True,message='Acceptance criteria and project checks are ready.')
+        if runtime is None: runtime=resolve(stream)[2]
+        inputs.update(preflight(root,stream,runtime))
     except (RuntimeError,OSError,ValueError) as e:
         inputs['message']=str(e) if inputs['exists'] else 'Prepare review inputs, then fill in the acceptance criteria and existing project checks.'
     return {'ready':account['ready'] and inputs['ready'],'claude':account if reviewer=='claude' else None,'reviewer':reviewer,'account':account,'inputs':inputs,
@@ -287,8 +330,15 @@ def snapshot_status(root,stream,runtime):
     elif s.get('fingerprint'):
         try:
             c=load_config(root,stream)
-            if fingerprint(root,stream,c)!=s['fingerprint']:
+            current=fingerprint(root,stream,c)
+            if (current!=s['fingerprint'] and s['state']=='incomplete'
+                    and 'linked_evidence' not in s['fingerprint'] and 'linked_evidence' in current
+                    and E.digest([s['fingerprint']['digest'],current['linked_evidence']])==current['digest']):
+                s=dict(s,reason=s.get('reason') or 'Incomplete review predates linked evidence checks. Inspect the prior findings before any recheck.')
+            elif current!=s['fingerprint']:
                 s=dict(s,state='stale',reason='This report predates the updated Git freshness checks; revalidate before relying on it.' if s['fingerprint'].get('algorithm')!='git-source-v2' else 'Source, tests, requirements or base branch changed since this review.')
+            elif s['state']=='verified' and s.get('review_plan') and release_plan(root,stream,runtime,c)!=s['review_plan']:
+                s=dict(s,state='stale',reason='Release evidence has changed since independent review.')
             elif s.get('test_fingerprint') and fingerprint(root,stream,c,tests=True)!=s['test_fingerprint']:
                 s=dict(s,state='stale',reason='Test environment or check inputs changed since this review.')
         except (RuntimeError,OSError,ValueError) as e: s=dict(s,state='stale',reason=str(e))
@@ -376,6 +426,7 @@ A follow-up focuses on previous findings and changes, but must reassess affected
 Never invent evidence. Missing environment, manual/browser verification or budget exhaustion => incomplete.
 Verified requires every acceptance criterion demonstrated, meaningful checks, no unresolved findings and no material limitations.
 Do not claim 100% correctness. Report verified only for this recorded version and scope.
+Plan coverage across all criteria before investigating any one finding. Inspect the implementation and assertions even when the approved comparison base already contains part of the feature. Use read_file with contains for literal matches and nearby lines in long files. Batch independent reads. Check linked evidence before reporting it missing. Cite code and checks for each criterion, and list specific unreviewed paths for follow-up.
 Stay concise: inspect relevant files and dependencies, not the whole repository. Use at most 24 agent turns. Read the required guidance and handoff first. Reserve your final turns for the structured verdict; stop early when evidence is sufficient.
 '''
 
@@ -399,6 +450,7 @@ def mcp(job):
     """Minimal stdio MCP: bounded repo reads and declared test reruns, no general shell."""
     root=Path(job['root']); c=job['config']; stream=job['stream']; artifacts=Path(job['artifacts'])
     used=0; reruns=0
+    linked={**job['fingerprint'].get('linked_evidence',{}),**job.get('review_plan',{}).get('logs',{})}
     def charge(text):
         nonlocal used
         if used+len(text)>220000: fail('review reading budget reached; return incomplete if evidence is insufficient')
@@ -413,17 +465,34 @@ def mcp(job):
                 return charge(packet_builder.read_page(p,job['pages'][p.name]))
             allowed=git(root,'ls-files','--cached','--others','--exclude-standard','-z',raw=True).split(b'\0')
             is_log=p.parent==artifacts and rel.endswith('.log')
-            if os.fsencode(rel) not in allowed and not is_log: fail('only nonignored repository files and this review’s logs may be read')
-            if not p.is_file() or p.stat().st_size>(8_000_000 if is_log else MAX_FILE): fail('file unavailable or too large; use focused evidence')
-            text=p.read_text(errors='replace'); start=args.get('start',1); lines=args.get('lines',160)
+            if rel in linked:
+                text=packet_builder.checked_bytes(p,linked[rel]).decode(errors='replace')
+            else:
+                if (os.fsencode(rel) not in allowed or excluded(rel,stream)) and not is_log: fail('only visible repository files and declared review evidence may be read')
+                if not p.is_file() or p.stat().st_size>(8_000_000 if is_log else MAX_FILE): fail('file unavailable or too large; use focused evidence')
+                text=p.read_text(errors='replace')
+            start=args.get('start',1); lines=args.get('lines',160)
             if type(start)!=int or type(lines)!=int or start<1 or not 1<=lines<=240: fail('invalid line window')
-            text='\n'.join(f'{i}: {s}' for i,s in enumerate(text.splitlines(),1) if start<=i<start+lines)
-            return charge(text)
+            rows=text.splitlines()
+            needle=args.get('contains')
+            if needle is None:
+                indices=range(start-1,min(len(rows),start-1+lines))
+            else:
+                if not isinstance(needle,str) or not 1<=len(needle)<=200: fail('invalid literal search')
+                hits=set()
+                for i in range(start-1,len(rows)):
+                    if needle in rows[i]:
+                        hits.update(range(max(i-3,0),min(i+4,len(rows))))
+                        if len(hits)>=lines: break
+                indices=sorted(hits)[:lines]
+            return charge('\n'.join(f'{i+1}: {rows[i]}' for i in indices))
         if name=='list_files':
             query=args.get('contains','')
             if not isinstance(query,str): fail('invalid filter')
             names=git(root,'ls-files','--cached','--others','--exclude-standard','-z',raw=True).split(b'\0')
-            names=sorted({os.fsdecode(n) for n in names if n and query.lower() in os.fsdecode(n).lower() and not excluded(os.fsdecode(n),stream)})
+            names=sorted({os.fsdecode(n) for n in names if n and not excluded(os.fsdecode(n),stream)} | set(linked),
+                         key=lambda n:(n not in linked,n))
+            names=[n for n in names if query.lower() in n.lower()]
             return {'paths':names[:300],'truncated':len(names)>300}
         if name=='rerun_check':
             if reruns>=3: fail('three focused reruns already used')
@@ -435,7 +504,7 @@ def mcp(job):
             write(artifacts/('rerun-'+str(reruns)+'.json'),r)
             return r
         fail('unknown tool')
-    specs=[('read_file','Read numbered lines from a repository file or current review log',{'path':{'type':'string'},'start':{'type':'integer'},'lines':{'type':'integer'}},['path']),
+    specs=[('read_file','Read numbered lines or literal matches with 3 context lines. Use start for the next match, up to 240 lines. Pages return whole.',{'path':{'type':'string'},'start':{'type':'integer'},'lines':{'type':'integer'},'contains':{'type':'string'}},['path']),
            ('list_files','Find repository-relative paths by substring',{'contains':{'type':'string'}},[]),
            ('rerun_check','Rerun one declared validation command by ID; at most three reruns',{'id':{'type':'string'}},['id'])]
     for line in sys.stdin:
@@ -470,6 +539,8 @@ def worker(runtime,token):
                     if k.startswith('COMPOSE_'): del os.environ[k]
                 os.environ.update(json.loads(saved.stdout))
             if fingerprint(root,stream,c)!=s['fingerprint']: fail('source changed before review started')
+            if release_plan(root,stream,runtime,c)!=s.get('review_plan',{}):
+                fail('Release evidence changed before review started. Check work review --preflight.')
             tests=runtime.parents[2]/'tests'/runtime.parent.name/stream
             test_fp=fingerprint(root,stream,c,tests=True)
             s['test_fingerprint']=test_fp
@@ -486,10 +557,12 @@ def worker(runtime,token):
             if any(e['exit_code'] for e in evidence):
                 state='changes-required'; reason='Routine checks failed. Fix them before review; no model call used.'
             else:
+                if release_plan(root,stream,runtime,c)!=s.get('review_plan',{}):
+                    fail('Release evidence changed during checks. Check work review --preflight.')
                 env=auth() if reviewer=='claude' else review_env(reviewer)
                 if s.get('implemented_by'): independent(reviewer,s['implemented_by'])
                 prompt,pages=packet_builder.build(root,stream,s['fingerprint'],c['criteria'],evidence,
-                                                 s.get('previous_result'),artifacts,RULES,git)
+                                                 s.get('previous_result'),artifacts,RULES,git,s.get('review_plan'))
                 job=read(runtime/'job.json')
                 job.update(evidence=evidence,pages=pages,receipt_dir=str(tests))
                 write(runtime/'job.json',job)
@@ -521,7 +594,8 @@ def worker(runtime,token):
                 if not isinstance(result,dict) or not isinstance(result.get('summary'),str) or not result.get('summary','').strip() or not isinstance(result.get('criteria'),list) or not all(isinstance(x,dict) and all(isinstance(x.get(k),str) for k in ('id','status','evidence')) for x in result.get('criteria',[])) or not all(isinstance(result.get(k),list) and all(isinstance(x,str) for x in result[k]) for k in ('findings','limitations')):
                     result={}; state='incomplete'; reason='Reviewer returned an incomplete or invalid review record.'
                 if (fingerprint(root,stream,load_config(root,stream))!=s['fingerprint']
-                        or fingerprint(root,stream,c,tests=True)!=test_fp):
+                        or fingerprint(root,stream,c,tests=True)!=test_fp
+                        or release_plan(root,stream,runtime,c)!=s.get('review_plan',{})):
                     state='stale'; reason='The reviewed files or requirements changed during the review.'
         except (RuntimeError,OSError,ValueError,sp.SubprocessError) as e: reason=str(e); state='incomplete'
         rel='docs/handoffs/'+stream+'/reviews/'+s['cycle']+'/round-'+str(s['attempt'])+'.md'
@@ -558,6 +632,7 @@ def launch(root,stream,runtime,packet,key,args):
     scratch(root); fp=fingerprint(root,stream,c)
     with lock(runtime/'launch.lock'):
         ensure_tests_idle(runtime)
+        plan=release_plan(root,stream,runtime,c)
         previous=read(runtime/'state.json')
         if previous and previous.get('state') in ('preflight','reviewing'):
             try:
@@ -568,7 +643,7 @@ def launch(root,stream,runtime,packet,key,args):
         s=reserve(previous,args.follow_up,args.new_cycle)
         attempt=len(s.get('rounds',[]))+1; token=uuid.uuid4().hex
         artifacts=safe(root,'scratch/reviews/'+s['cycle']+'/attempt-'+str(attempt)+'-'+token[:6]); artifacts.mkdir(parents=True)
-        s=dict(s,fresh=getattr(args,'fresh',False),reviewer=reviewer,implemented_by=implementer,state='preflight',phase='Queued checks',root=str(root),stream=stream,config=c,fingerprint=fp,
+        s=dict(s,review_plan=plan,fresh=getattr(args,'fresh',False),reviewer=reviewer,implemented_by=implementer,state='preflight',phase='Queued checks',root=str(root),stream=stream,config=c,fingerprint=fp,
                test_fingerprint=None,previous_result=s.get('result') or s.get('previous_result'),artifacts=str(artifacts),token=token,attempt=attempt,heartbeat=time.time(),reason='',report=None,result=None,checks=[])
         write(runtime/'job.json',s); write(runtime/'state.json',s)
         try:
@@ -601,16 +676,21 @@ def main():
     p.add_argument('stream',nargs='?'); p.add_argument('--base',help='explicit comparison branch, saved to review inputs')
     mode=p.add_mutually_exclusive_group(); mode.add_argument('--prepare',action='store_true');mode.add_argument('--status',action='store_true');mode.add_argument('--doctor',action='store_true')
     mode.add_argument('--follow-up',action='store_true'); mode.add_argument('--new-cycle',action='store_true',help='start a new review history cycle; prior reports are preserved')
+    mode.add_argument('--preflight',action='store_true',help='Preview inputs, linked evidence, release coverage and reuse without running checks or a reviewer')
     p.add_argument('--fresh',action='store_true',help='Run all checks again even when matching passing logs exist')
     p.add_argument('--reviewer',choices=agents.AGENTS,help='Independent reviewer; defaults to Claude or the current cycle reviewer')
     p.add_argument('--implemented-by',choices=agents.AGENTS,help='Implementation provider when no saved Work preference exists')
     p.add_argument('--json',action='store_true',help='machine-readable status')
     args=p.parse_args()
-    if args.fresh and (args.prepare or args.status or args.doctor): p.error('--fresh requires a review run')
-    if args.json and not (args.status or args.doctor): p.error('--json requires --status or --doctor')
+    if args.fresh and (args.prepare or args.status or args.doctor or args.preflight): p.error('--fresh requires a review run')
+    if args.json and not (args.status or args.doctor or args.preflight): p.error('--json requires --status, --preflight or --doctor')
     root,stream,runtime,packet,key=resolve(args.stream)
-    if args.doctor:
-        result=doctor(root,stream,args.reviewer or read(runtime/'state.json',{}).get('reviewer','claude'))
+    if args.preflight:
+        result=preflight(root,stream,runtime)
+        print(json.dumps(result) if args.json else result['message'])
+        if not result['ready']: sys.exit(1)
+    elif args.doctor:
+        result=doctor(root,stream,args.reviewer or read(runtime/'state.json',{}).get('reviewer','claude'),runtime)
         print(json.dumps(result) if args.json else '\n'.join(x['message'] for x in (result['account'],result['inputs'])))
     elif args.status:
         s=snapshot_status(root,stream,runtime)
@@ -631,6 +711,13 @@ arrays (not shell strings). Commands run in this checkout with CI=1: use isolate
 test data/services; do not select migrations/deployments or production actions.
 The launcher preserves your normal Work/Docker workflow and never starts or stops
 its stack. Supply explicit local test URLs/ports as command arguments if needed.
+
+Link supporting Markdown directly from acceptance.md or implementation.md
+using [Browser evidence](reviews/browser.md). For historical logs use a table
+with one row per check, such as | `<run-id>/<log-stem>` | observed result | `<SHA-256>` |.
+Use the real 12-hex run directory and 64-hex hash. Include the failing and passing
+assertions and source revisions. Never index sensitive data. Check the evidence
+and planned commands with `work review --preflight --json` before requesting review.
 
 Example structure (replace examples with real requirements and commands):
 

@@ -213,3 +213,93 @@ class Release(unittest.TestCase):
         fake = self.dest / "patch-999999.txt"
         fake.write_text("private")
         self.assertTrue(read(fake)["isError"])
+
+    def add_index(self):
+        docs = self.docs / "reviews"
+        docs.mkdir(exist_ok=True)
+        proof = docs / "browser.md"
+        (self.docs / "acceptance.md").write_text("[See browser evidence](reviews/browser.md#fails)\n")
+        (self.docs / "implementation.md").write_text("[Same](./reviews/browser.md)\n")
+        path = self.root / "scratch/tests/0123456789ab/map-1.log"
+        path.parent.mkdir()
+        path.write_text("test failed\n")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        proof.write_text("## Fails\n| `0123456789ab/map-1` | 0/1 | `" + digest + "` |\n")
+        return proof, path
+
+    def test_review_packets_pin_linked_proof_and_discover_only_indexed_logs(self):
+        proof, log = self.add_index()
+        private = log.parent / "other.log"
+        private.write_text("ignored")
+        self.src.write_text("noise\n"*550 + "function saveProfile()\n" + "noise\n"*90)
+        fp = R.fingerprint(self.root, "demo", self.config)
+        self.assertEqual(len(fp["linked_evidence"]), 2)
+        job = dict(root=str(self.root), stream="demo", config=self.config, fingerprint=fp,
+                   artifacts=str(self.dest))
+        def call(name, **kw):
+            request = dict(id=1, method="tools/call", params=dict(name=name, arguments=kw))
+            out = io.StringIO()
+            with patch("sys.stdin", io.StringIO(json.dumps(request)+"\n")), contextlib.redirect_stdout(out):
+                R.mcp(job)
+            return json.loads(out.getvalue())["result"]
+
+        paths = json.loads(call("list_files", contains="")["content"][0]["text"])["paths"]
+        for path in (proof, log):
+            rel = str(path.relative_to(self.root))
+            self.assertIn(rel, paths)
+            self.assertIn(path.read_text().splitlines()[0], call("read_file", path=rel)["content"][0]["text"])
+        self.assertNotIn(str(private.relative_to(self.root)), paths)
+        self.assertTrue(call("read_file", path=str(private.relative_to(self.root)))["isError"])
+        self.assertTrue(call("read_file", path="scratch/tests/0123456789ab/../other.log")["isError"])
+        result = call("read_file", path="app", contains="saveProfile")["content"][0]["text"]
+        self.assertIn("551: function saveProfile()", result)
+        self.assertLess(len(result), 200)
+        test_fp = self.fp()
+        (proof.parent / "round-5.md").write_text("Generated result")
+        self.assertEqual(fp, R.fingerprint(self.root, "demo", self.config))
+        progress = F.review_progress(self.root, "demo")
+        proof.write_text(proof.read_text() + "Revised coverage\n")
+        self.assertNotEqual(progress, F.review_progress(self.root, "demo"))
+        self.assertEqual(test_fp, self.fp())
+        self.assertTrue(call("read_file", path="app")["isError"])
+
+    def test_preview_rejects_missing_symlinked_or_mismatched_evidence_before_launch(self):
+        proof, log = self.add_index()
+        self.receipts().publish([self.check], [self.result(self.check)])
+        before = {p:p.read_bytes() for p in self.tests.rglob("*") if p.is_file()}
+        with patch.object(R, "reviewer_readiness", side_effect=AssertionError("auth")), \
+                patch.object(R, "check", side_effect=AssertionError("test")):
+            preview = R.preflight(self.root, "demo", self.review)
+        self.assertTrue(preview["ready"], preview)
+        self.assertEqual(preview["reuse"], ["browser"])
+        self.assertFalse(self.review.exists())
+        self.assertEqual(before, {p:p.read_bytes() for p in self.tests.rglob("*") if p.is_file()})
+        log.write_text("replacement\n")
+        self.assertIn("SHA-256", R.preflight(self.root, "demo", self.review)["message"])
+        log.unlink()
+        self.assertFalse(R.preflight(self.root, "demo", self.review)["ready"])
+        log.symlink_to(self.src)
+        self.assertIn("symlink", R.preflight(self.root, "demo", self.review)["message"])
+        proof.unlink()
+        self.assertFalse(R.preflight(self.root, "demo", self.review)["ready"])
+
+    def test_generated_review_references_never_become_required_inputs(self):
+        (self.docs / "acceptance.md").write_text("[History](reviews/0123456789ab/round-2.md)")
+        prior = R.fingerprint(self.root, "demo", self.config)
+        folder = self.docs / "reviews/0123456789ab"
+        folder.mkdir(parents=True)
+        (folder / "round-2.md").write_text("Old verdict")
+        self.assertEqual(prior, R.fingerprint(self.root, "demo", self.config))
+
+    def test_metadata_heavy_release_keeps_code_and_test_hunks_in_the_prompt(self):
+        proof, log = self.add_index()
+        (self.docs / "acceptance.md").write_text((self.docs / "acceptance.md").read_text() + "scope\n"*17000)
+        self.src.write_text("source change\n")
+        fp = R.fingerprint(self.root, "demo", self.config)
+        prompt, pages = packet.build(self.root, "demo", fp, self.config["criteria"], [],
+                                      None, self.dest, R.RULES, R.git)
+        self.assertIn("+source change", prompt)
+        self.assertIn(proof.read_text(), prompt)
+        self.assertIn(str(log.relative_to(self.root)), prompt)
+        self.assertIn("patch-000001.txt", pages)
+        self.assertLessEqual(len(prompt.encode()), packet.INLINE_BYTES)
