@@ -279,6 +279,27 @@ class Completion(unittest.TestCase):
         self.log.write_text("changed log\n")
         self.assertEqual(C.snapshot(self.ctx)["state"], "blocked")
 
+    def test_validation_plan_change_preserves_tests_but_requires_a_new_receipt(self):
+        previous = C.snapshot(self.ctx, record=True)
+        self.plan["scope"] = "Document the new title spacing"
+        self.save_plan()
+        self.assertEqual(C.T.snapshot(self.ctx)["state"], "passed")
+        current = C.snapshot(self.ctx)
+        self.assertNotEqual(previous["fingerprint"], current["fingerprint"])
+        self.assertIsNone(current["recorded_at"])
+
+    def test_docs_cannot_hide_outstanding_findings(self):
+        config = dict(self.config, base="HEAD", criteria=[dict(
+            id="AC1", requirement="The title remains visible after reload.", checks=["browser"])])
+        C.R.write(self.packet / "review-input.json", config)
+        (self.packet / "acceptance.md").write_text("Expected title")
+        (self.packet / "implementation.md").write_text("Title spacing")
+        C.R.write(self.review / "state.json", dict(state="changes-required",
+                  fingerprint=C.R.fingerprint(self.root, "demo", config)))
+        (self.packet / "context.md").write_text("Progress note")
+        self.assertEqual(C.T.snapshot(self.ctx)["state"], "passed")
+        self.assertEqual(C.snapshot(self.ctx)["state"], "blocked")
+
     def test_scratch_output_does_not_invalidate_current_results(self):
         (self.log.parent / "unrelated.txt").write_text("temporary rendering\n")
         self.assertEqual(C.snapshot(self.ctx)["state"], "completed")

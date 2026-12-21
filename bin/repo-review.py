@@ -2,6 +2,8 @@
 """Bounded independent reviews. No model runs during prepare/status/help."""
 import argparse
 import repo_agents as agents
+import repo_evidence as E
+import repo_review_packet as packet_builder
 from repo_checks import validate_commands
 from contextlib import contextmanager
 import fcntl
@@ -128,7 +130,7 @@ def load_config(root,stream,base=None):
 def excluded(rel,stream):
     return rel.startswith('scratch/') or rel.startswith('docs/handoffs/'+stream+'/reviews/')
 
-def fingerprint(root,stream,c):
+def fingerprint(root,stream,c,*,tests=False):
     """Use Git's stored object IDs for clean files; hash only dirty/untracked bytes.
 
     This is freshness bookkeeping, not a model context payload. Evidence reads
@@ -136,21 +138,28 @@ def fingerprint(root,stream,c):
     """
     branch=git(root,'symbolic-ref','--quiet','--short','HEAD')
     if branch!='codex/'+stream: fail('checkout branch no longer matches the review stream')
-    base=git(root,'rev-parse','--verify',c['base']+'^{commit}')
-    head=git(root,'rev-parse','HEAD');merge=git(root,'merge-base',head,base)
+    if not tests:
+        base=git(root,'rev-parse','--verify',c['base']+'^{commit}')
+        head=git(root,'rev-parse','HEAD');merge=git(root,'merge-base',head,base)
     if git(root,'ls-files','--unmerged'): fail('resolve merge conflicts before reviewing')
-    h=hashlib.sha256(json.dumps(['git-source-v2',head,base,merge,c],sort_keys=True).encode())
+    if tests:
+        common=Path(git(root,'rev-parse','--path-format=absolute','--git-common-dir'))
+        seed=['git-tests-v1',str(root.resolve()),branch,E.settings(root,stream,common)]
+    else:
+        seed=['git-source-v2',head,base,merge,c]
+    h=hashlib.sha256(json.dumps(seed,sort_keys=True).encode())
     entries=git(root,'ls-files','--stage','-z',raw=True).split(b'\0')
     for entry in sorted(x for x in entries if x):
         meta,name=entry.split(b'\t',1)
         if excluded(os.fsdecode(name),stream): continue
         if meta.startswith(b'160000 '): fail('submodule-aware reviews are not supported yet; review is incomplete')
+        if tests and E.metadata(os.fsdecode(name),stream): continue
         h.update(b'INDEX'+entry+b'\0')
     dirty=git(root,'diff','--no-ext-diff','--no-textconv','--name-only','-z','--',raw=True)
     untracked=git(root,'ls-files','--others','--exclude-standard','-z',raw=True)
     for name in sorted(set((dirty+untracked).split(b'\0'))-{b''}):
         rel=os.fsdecode(name)
-        if excluded(rel,stream): continue
+        if excluded(rel,stream) or (tests and E.metadata(rel,stream)): continue
         if Path(rel).parent!=Path('.'): safe(root,str(Path(rel).parent))
         p=root/rel;h.update(b'WORKTREE'+name+b'\0')
         try: st=p.lstat()
@@ -163,6 +172,11 @@ def fingerprint(root,stream,c):
             after=os.fstat(f.fileno())
         if (st.st_size,st.st_mtime_ns,st.st_ino)!=(after.st_size,after.st_mtime_ns,after.st_ino):
             fail('source changed while checking freshness; try again')
+    if tests:
+        exact=None
+        if any(E.sensitive(x) for x in c['checks']):
+            exact=fingerprint(root,stream,{'base':'HEAD'})['digest']
+        return E.test_inputs(h.hexdigest(),c['checks'],exact)
     return {'algorithm':'git-source-v2','digest':h.hexdigest(),'head':head,'base':base,'merge_base':merge,'branch':branch}
 
 
@@ -272,11 +286,15 @@ def snapshot_status(root,stream,runtime):
             s=dict(s,state='incomplete',reason='Review stopped responding; no approval was recorded.')
     elif s.get('fingerprint'):
         try:
-            if fingerprint(root,stream,load_config(root,stream))!=s['fingerprint']:
+            c=load_config(root,stream)
+            if fingerprint(root,stream,c)!=s['fingerprint']:
                 s=dict(s,state='stale',reason='This report predates the updated Git freshness checks; revalidate before relying on it.' if s['fingerprint'].get('algorithm')!='git-source-v2' else 'Source, tests, requirements or base branch changed since this review.')
+            elif s.get('test_fingerprint') and fingerprint(root,stream,c,tests=True)!=s['test_fingerprint']:
+                s=dict(s,state='stale',reason='Test environment or check inputs changed since this review.')
         except (RuntimeError,OSError,ValueError) as e: s=dict(s,state='stale',reason=str(e))
     if s.get('state') == 'stale':
         recorded=read(runtime/'state.json',{})
+        s['previous_state']=recorded.get('state')
         if recorded.get('reason') and recorded.get('reason') != s.get('reason'):
             s=dict(s,reason=s['reason']+' Previous attempt: '+recorded['reason'])
     s=dict(s,title=STATES.get(s['state'],s['state']),stream=stream,root=str(root),remaining=None,review_policy='subscription',automatic_review_limit=4)
@@ -381,21 +399,26 @@ def mcp(job):
     """Minimal stdio MCP: bounded repo reads and declared test reruns, no general shell."""
     root=Path(job['root']); c=job['config']; stream=job['stream']; artifacts=Path(job['artifacts'])
     used=0; reruns=0
+    def charge(text):
+        nonlocal used
+        if used+len(text)>220000: fail('review reading budget reached; return incomplete if evidence is insufficient')
+        used+=len(text)
+        return text
     def handle(name,args):
-        nonlocal used,reruns
+        nonlocal reruns
         if fingerprint(root,stream,c)!=job['fingerprint']: fail('source changed; review must restart against new evidence')
         if name=='read_file':
             rel=args['path']; p=safe(root,rel)
+            if p.parent==artifacts and p.name in job.get('pages',{}):
+                return charge(packet_builder.read_page(p,job['pages'][p.name]))
             allowed=git(root,'ls-files','--cached','--others','--exclude-standard','-z',raw=True).split(b'\0')
-            is_log=rel.startswith(str(artifacts.relative_to(root))+'/') and rel.endswith('.log')
+            is_log=p.parent==artifacts and rel.endswith('.log')
             if os.fsencode(rel) not in allowed and not is_log: fail('only nonignored repository files and this review’s logs may be read')
-            if not p.is_file() or p.stat().st_size>MAX_FILE: fail('file unavailable or larger than 256 KB; use focused evidence')
-            text=p.read_text(); start=args.get('start',1); lines=args.get('lines',160)
+            if not p.is_file() or p.stat().st_size>(8_000_000 if is_log else MAX_FILE): fail('file unavailable or too large; use focused evidence')
+            text=p.read_text(errors='replace'); start=args.get('start',1); lines=args.get('lines',160)
             if type(start)!=int or type(lines)!=int or start<1 or not 1<=lines<=240: fail('invalid line window')
             text='\n'.join(f'{i}: {s}' for i,s in enumerate(text.splitlines(),1) if start<=i<start+lines)
-            used+=len(text)
-            if used>220000: fail('review reading budget reached; return incomplete if evidence is insufficient')
-            return text
+            return charge(text)
         if name=='list_files':
             query=args.get('contains','')
             if not isinstance(query,str): fail('invalid filter')
@@ -405,6 +428,9 @@ def mcp(job):
         if name=='rerun_check':
             if reruns>=3: fail('three focused reruns already used')
             reruns+=1
+            if args['id'] not in {x['id'] for x in c['checks']}: fail('unknown check ID')
+            if job.get('receipt_dir'):
+                E.Receipts(Path(job['receipt_dir']),root,{},True,safe).invalidate(args['id'])
             r=check(root,c,args['id'],artifacts,'claude-'+str(reruns))
             write(artifacts/('rerun-'+str(reruns)+'.json'),r)
             return r
@@ -440,27 +466,33 @@ def worker(runtime,token):
             workspace = runtime.parents[2]/'work'/runtime.parent.name/stream/'state.env'
             if workspace.is_file():
                 saved = run([BIN/'work','_herdr-env',stream],cwd=root,capture_output=True,text=True,timeout=20)
+                for k in list(os.environ):
+                    if k.startswith('COMPOSE_'): del os.environ[k]
                 os.environ.update(json.loads(saved.stdout))
             if fingerprint(root,stream,c)!=s['fingerprint']: fail('source changed before review started')
-            patch=git(root,'diff','--no-ext-diff','--no-textconv',s['fingerprint']['merge_base'],'--','.',':(exclude)scratch',':(exclude)docs/handoffs/'+stream+'/reviews',raw=True).decode(errors='replace')
-            if len(patch)>90000:
-                fail('Review scope is too large ('+str(len(patch))+' characters; limit 90000). Narrow the intended review base/scope without dropping required acceptance criteria. No checks or model call started.')
+            tests=runtime.parents[2]/'tests'/runtime.parent.name/stream
+            test_fp=fingerprint(root,stream,c,tests=True)
+            s['test_fingerprint']=test_fp
+            receipts=E.Receipts(tests,root,test_fp,s.get('fresh',False),safe)
             for i,x in enumerate(c['checks'],1):
                 state_set(runtime,s,phase='Check '+str(i)+'/'+str(len(c['checks']))+': '+x['id'],heartbeat=time.time())
-                e=check(root,c,x['id'],artifacts,i,tick=tick)
+                e=receipts.run(x,artifacts,i,lambda: check(root,c,x['id'],artifacts,i,tick=tick))
                 evidence.append(e); state_set(runtime,s,checks=evidence)
                 if e.get('runner_error'): fail(e['runner_error'])
-            if fingerprint(root,stream,c)!=s['fingerprint']: fail('checks changed source files; reconcile changes and review again')
+            current=fingerprint(root,stream,c,tests=True)
+            receipts.publish(c['checks'],evidence,current)
+            if fingerprint(root,stream,c)!=s['fingerprint']: fail('Checks or review inputs changed during preflight. Matching passes are saved for the next review.')
+            if current!=test_fp: fail('Test inputs changed during preflight')
             if any(e['exit_code'] for e in evidence):
                 state='changes-required'; reason='Routine checks failed. Fix them before review; no model call used.'
             else:
                 env=auth() if reviewer=='claude' else review_env(reviewer)
                 if s.get('implemented_by'): independent(reviewer,s['implemented_by'])
-                job=read(runtime/'job.json'); job['evidence']=evidence; write(runtime/'job.json',job)
-                prior=s.get('previous_result')
-                prompt=RULES+'\nReview packet:\n'+json.dumps({'stream':stream,'target':s['fingerprint'],'criteria':c['criteria'],'checks':[dict(e,tail=e.get('tail','')[-2000:],truncated=e.get('truncated',False) or len(e.get('tail',''))>2000) for e in evidence],'previous_review':prior},ensure_ascii=False)+'\nTracked diff (untracked files must also be inspected):\n'+patch
-                prompt+='\nWorking tree changes (including untracked files):\n'+git(root,'status','--short','--untracked-files=all')
-                prompt+='\nRead docs/handoffs/'+stream+'/acceptance.md and implementation.md before deciding. Inspect AGENTS.md and CLAUDE.md if present.'
+                prompt,pages=packet_builder.build(root,stream,s['fingerprint'],c['criteria'],evidence,
+                                                 s.get('previous_result'),artifacts,RULES,git)
+                job=read(runtime/'job.json')
+                job.update(evidence=evidence,pages=pages,receipt_dir=str(tests))
+                write(runtime/'job.json',job)
                 server={'mcpServers':{'review':{'command':sys.executable,'args':[str(BIN/'repo-review.py'),'_mcp',str(runtime/'job.json')]}}}
                 argv=['claude','-p','--model','sonnet','--effort','medium','--max-turns',str(MAX_TURNS),
                       '--output-format','json','--json-schema',json.dumps(SCHEMA),
@@ -488,7 +520,8 @@ def worker(runtime,token):
                 state=verdict(result,c,evidence)
                 if not isinstance(result,dict) or not isinstance(result.get('summary'),str) or not result.get('summary','').strip() or not isinstance(result.get('criteria'),list) or not all(isinstance(x,dict) and all(isinstance(x.get(k),str) for k in ('id','status','evidence')) for x in result.get('criteria',[])) or not all(isinstance(result.get(k),list) and all(isinstance(x,str) for x in result[k]) for k in ('findings','limitations')):
                     result={}; state='incomplete'; reason='Reviewer returned an incomplete or invalid review record.'
-                if fingerprint(root,stream,load_config(root,stream))!=s['fingerprint']:
+                if (fingerprint(root,stream,load_config(root,stream))!=s['fingerprint']
+                        or fingerprint(root,stream,c,tests=True)!=test_fp):
                     state='stale'; reason='The reviewed files or requirements changed during the review.'
         except (RuntimeError,OSError,ValueError,sp.SubprocessError) as e: reason=str(e); state='incomplete'
         rel='docs/handoffs/'+stream+'/reviews/'+s['cycle']+'/round-'+str(s['attempt'])+'.md'
@@ -497,7 +530,7 @@ def worker(runtime,token):
                f'Reviewer: {reviewer}', f'Review calls recorded this cycle: {s["calls"]}','',reason or result.get('summary','No complete independent verdict.'),'','## Acceptance evidence','']
         for x in result.get('criteria',[]): lines.append('- '+x['id']+': '+x['status']+' — '+x['evidence'])
         lines+=['','## Checks','']
-        for x in evidence: lines.append('- '+x['id']+': exit '+str(x['exit_code'])+'; `'+x['log']+'` (SHA-256 '+x['sha256']+')')
+        for x in evidence: lines.append('- '+x['id']+(' (reused from '+x['reused_from']+')' if x.get('reused_from') else '')+': exit '+str(x['exit_code'])+'; `'+x['log']+'` (SHA-256 '+x['sha256']+')')
         lines+=['','## Findings','']+['- '+x for x in result.get('findings',[])]+['','## Limitations','']+['- '+x for x in result.get('limitations',[])]+['','Verification applies only to the recorded version and declared scope. Agent activity status is not a quality verdict.','']
         report.write_text('\n'.join(lines))
         state_set(runtime,s,state=state,phase=STATES[state],reason=reason,result=result,checks=evidence,report=rel,finished=now(),heartbeat=time.time(),rounds=s.get('rounds',[])+[{'report':rel,'state':state}])
@@ -535,8 +568,8 @@ def launch(root,stream,runtime,packet,key,args):
         s=reserve(previous,args.follow_up,args.new_cycle)
         attempt=len(s.get('rounds',[]))+1; token=uuid.uuid4().hex
         artifacts=safe(root,'scratch/reviews/'+s['cycle']+'/attempt-'+str(attempt)+'-'+token[:6]); artifacts.mkdir(parents=True)
-        s=dict(s,reviewer=reviewer,implemented_by=implementer,state='preflight',phase='Queued checks',root=str(root),stream=stream,config=c,fingerprint=fp,
-               previous_result=s.get('result') or s.get('previous_result'),artifacts=str(artifacts),token=token,attempt=attempt,heartbeat=time.time(),reason='',report=None,result=None,checks=[])
+        s=dict(s,fresh=getattr(args,'fresh',False),reviewer=reviewer,implemented_by=implementer,state='preflight',phase='Queued checks',root=str(root),stream=stream,config=c,fingerprint=fp,
+               test_fingerprint=None,previous_result=s.get('result') or s.get('previous_result'),artifacts=str(artifacts),token=token,attempt=attempt,heartbeat=time.time(),reason='',report=None,result=None,checks=[])
         write(runtime/'job.json',s); write(runtime/'state.json',s)
         try:
             rows=json.loads(run(['hc','ls','--all','--json'],capture_output=True,text=True,timeout=15).stdout).get('terminals',[])
@@ -568,10 +601,12 @@ def main():
     p.add_argument('stream',nargs='?'); p.add_argument('--base',help='explicit comparison branch, saved to review inputs')
     mode=p.add_mutually_exclusive_group(); mode.add_argument('--prepare',action='store_true');mode.add_argument('--status',action='store_true');mode.add_argument('--doctor',action='store_true')
     mode.add_argument('--follow-up',action='store_true'); mode.add_argument('--new-cycle',action='store_true',help='start a new review history cycle; prior reports are preserved')
+    p.add_argument('--fresh',action='store_true',help='Run all checks again even when matching passing logs exist')
     p.add_argument('--reviewer',choices=agents.AGENTS,help='Independent reviewer; defaults to Claude or the current cycle reviewer')
     p.add_argument('--implemented-by',choices=agents.AGENTS,help='Implementation provider when no saved Work preference exists')
     p.add_argument('--json',action='store_true',help='machine-readable status')
     args=p.parse_args()
+    if args.fresh and (args.prepare or args.status or args.doctor): p.error('--fresh requires a review run')
     if args.json and not (args.status or args.doctor): p.error('--json requires --status or --doctor')
     root,stream,runtime,packet,key=resolve(args.stream)
     if args.doctor:
@@ -616,6 +651,10 @@ It may rerun up to three declared checks, read relevant files, and request missi
 regression tests. It cannot edit files, run arbitrary shell commands, or delegate.
 The implementation agent fixes findings without weakening assertions or silently changing requirements.
 For regressions, record fail-before / pass-after evidence in the test output.
+Keep the agreed comparison base. Large diffs are indexed and paged automatically.
+Use matching check IDs and commands across Tests and Review to reuse recent
+passing logs. Set "reuse": false for live services or stateful setup checks.
+Use --fresh to run all checks. Print required browser evidence in the check log.
 
 `work review --prepare`: create inputs only; no Claude usage.
 `work review`: run checks, then initial independent review if they pass.

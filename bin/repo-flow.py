@@ -276,10 +276,10 @@ def task_prompt(job, fix=False):
         + f"""The user selected Implement through review for this stream. This authorizes the requested implementation and normal validation, within the handoff scope.
 Read the current handoff, context, implementation plan, repository instructions and actual code. Preserve others' changes. {'Fix the concrete findings in the latest review report and failed check logs.' if fix else 'Implement the agreed feature and meaningful tests.'}
 User task: {task or 'Use the existing implementation handoff; ask if its scope is incomplete.'}
-Update implementation-plan.md and context.md; fill review-input.json with every acceptance criterion in the agreed review scope and real integration/e2e checks. Preserve earlier acceptance criteria and blockers; do not silently narrow an existing review. For a visual-only task, avoid adjacent behavioral refactors and historical full-stream regression. Run the selected normal checks and inspect actual behavior before reporting ready; do not repeat passing checks without a relevant change or failure.
+Update implementation-plan.md and context.md; fill review-input.json with every acceptance criterion in the agreed review scope and real integration/e2e checks. Preserve earlier acceptance criteria and blockers; do not silently narrow an existing review. For a visual-only task, avoid adjacent behavioral refactors and historical full-stream regression. Inspect actual behavior and run focused development checks as needed. The controller runs the declared validation suite after your ready receipt. Do not run that full suite separately unless project instructions require it. Include required browser evidence in the declared commands, since the reviewer cannot rely on ignored scratch logs.
 Do not weaken assertions, skip tests, reduce acceptance criteria, add fake success, or claim 100% correctness. If evidence or a decision is missing, ask the user and stop.
 A separate workflow controller owns the final review. Finish and verify delegated work before the ready receipt. Do not launch the independent reviewer yourself. Do not edit the review counter or workflow state. No merges, pushes or deployment.
-When implementation, documentation and normal checks are complete, run `{receipt}` as your LAST operation, then end your turn and wait. If that command fails, resolve the stated issue or report a blocker. Do not modify files after that receipt. The controller will run the bounded independent review and, if appropriate, send one focused fix task back to this same conversation.
+When implementation, documentation and focused development checks are complete, run `{receipt}` as your LAST operation, then end your turn and wait. If that command fails, resolve the stated issue or report a blocker. Do not modify files after that receipt. The controller will run the bounded independent review and, if appropriate, send one focused fix task back to this same conversation.
 """
     )
 
@@ -341,6 +341,16 @@ def receipt_valid(root, stream, runtime, job):
     return r.get("step") == job["step"] and r.get("fingerprint") == R.fingerprint(
         root, stream, R.load_config(root, stream)
     )
+
+
+def review_progress(root, stream):
+    """Ignore bookkeeping commits in the automatic repair loop only."""
+    c = R.load_config(root, stream)
+    fp = R.fingerprint(root, stream, c, tests=True)
+    packet = root / "docs/handoffs" / stream
+    base = R.git(root, "rev-parse", c["base"] + "^{commit}") if c["base"] != "HEAD" else "HEAD"
+    return R.E.digest([fp["source"], c, base,
+                       *[(packet / name).read_text() for name in ("acceptance.md", "implementation.md")]])
 
 
 def review_wait(root, stream, runtime, job, key):
@@ -499,11 +509,17 @@ def perform(runtime, job):
         )
         return
     # At most four lead turns. Failed checks consume no Claude allowance; never unbounded retries.
+    seen = set()
     for step in range(1, 5):
         if not receipt_valid(target, stream, runtime, job):
             fail(
                 "Agent finished without current, complete implementation evidence. Read its questions; no independent review started."
             )
+        progress = review_progress(target, stream)
+        if progress in seen:
+            fail("No new implementation, checks or review scope since an earlier attempt. "
+                 "Stopped before repeating validation. Inspect the previous findings and logs.")
+        seen.add(progress)
         result = review_wait(target, stream, runtime, job, key)
         if result["state"] == "verified":
             completion = G.evaluate(G.T.context(stream), require_review=True)

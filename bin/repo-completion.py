@@ -174,7 +174,7 @@ def evaluate(ctx, require_review=False):
             fail(
                 "Medium/high risk needs current independent review, or an explicit review_deferred_reason for completion with limitations; no Claude call was made"
             )
-        if reviewed["state"] in (
+        if reviewed.get("previous_state", reviewed["state"]) in (
             "changes-required",
             "incomplete",
             "preflight",
@@ -198,7 +198,10 @@ def evaluate(ctx, require_review=False):
         limitations=limitations,
         evidence_source=source,
         independent_review=source == "review",
-        fingerprint=evidence["fingerprint"],
+        # A local test pass may survive a handoff edit. The completion receipt
+        # must still cover the exact scope, plan and Git version accepted here.
+        fingerprint=(evidence["fingerprint"] if source == "review" else
+                     dict(R.fingerprint(root, stream, c), tests=evidence["fingerprint"]["digest"])),
         at=R.now(),
         message="Local completion only; no merge, push, release approval or claim of full feature correctness.",
     )

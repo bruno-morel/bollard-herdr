@@ -36,6 +36,8 @@ def validate_commands(checks):
             or ".." in Path(cwd).parts
         ):
             raise RuntimeError("Check cwd must be inside this checkout")
+        if type(check.get("reuse", True)) is not bool:
+            raise RuntimeError("Check reuse must be true or false")
         timeout = check.get("timeout", 120)
         if type(timeout) is not int or not 1 <= timeout <= 300:
             raise RuntimeError("Timeout must be 1–300 seconds")

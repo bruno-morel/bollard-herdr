@@ -36,6 +36,25 @@ class FlowTests(unittest.TestCase):
         foreground.start()
         self.addCleanup(foreground.stop)
 
+    def test_repeated_candidate_stops_before_a_second_review(self):
+        job = dict(self.job, action="implement", root=str(self.runtime), key="key", agent="codex")
+        docs = self.runtime / "docs/handoffs/demo"
+        docs.mkdir(parents=True)
+        (docs / "implementation.md").write_text("handoff")
+        with patch.object(F.os, "chdir"), patch.dict(F.os.environ, {"HC_TERMINAL_ID": "test"}), \
+                patch.object(F, "phase"), patch.object(F, "command"), patch.object(F, "hc"), \
+                patch.object(F, "details", return_value=(self.runtime, [])), \
+                patch.object(F.A, "checkout", return_value=self.runtime), patch.object(F.A, "packet"), \
+                patch.object(F, "managed_open", return_value=(self.runtime, self.row)), \
+                patch.object(F, "wait_turn"), patch.object(F, "send_task") as send, \
+                patch.object(F, "receipt_valid", return_value=True), \
+                patch.object(F, "review_progress", return_value="same-version"), \
+                patch.object(F, "review_wait", return_value={"state":"changes-required"}) as review:
+            with self.assertRaisesRegex(RuntimeError, "Stopped before repeating"):
+                F.perform(self.runtime, job)
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(send.call_count, 1)
+
     def test_label_failure_does_not_undo_durable_completion(self):
         with patch.dict(F.os.environ, {"HC_TERMINAL_ID": "t2"}), patch.object(
             F, "command", side_effect=sp.CalledProcessError(1, ["hc"])

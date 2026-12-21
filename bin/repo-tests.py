@@ -62,7 +62,7 @@ def validate_checks(root,c):
 
 def fingerprint(root,stream,c):
     # Test reruns send no source to a model; use Git-backed freshness checks.
-    return R.fingerprint(root,stream,c)
+    return R.fingerprint(root,stream,c,tests=True)
 def active_guard(root,stream,review,key):
     rs=R.read(review/'state.json',{})
     if rs.get('state') in ('preflight','reviewing'):fail('Review is active; wait for its checks to finish')
@@ -214,9 +214,18 @@ def snapshot(ctx):
     s.update(stream=stream,root=str(root),config_path='docs/handoffs/'+stream+'/tests-input.json',setup_prompt=setup_prompt(stream))
     try:
         c,path=config(root,stream);s['checks']=c['checks'];s['config_path']=path;s['configured']=True
-        if s.get('fingerprint') and s['state'] not in ('queued','preparing','running') and fingerprint(root,stream,c)!=s['fingerprint']:
-            s['state']='stale'
-            if s['fingerprint'].get('algorithm')!='git-source-v2':s['message']='These results predate the updated Git freshness checks. Rerun the configured checks to refresh them.'
+        previous=s.get('fingerprint')
+        if previous and s['state'] not in ('queued','preparing','running'):
+            # Old receipts had no test-only digest. Never infer what they tested.
+            legacy=previous.get('algorithm')=='git-source-v2'
+            current=R.fingerprint(root,stream,c) if legacy else fingerprint(root,stream,c)
+            if current!=previous:
+                s['state']='stale'
+                changed=[ident for ident,key in current.get('inputs',{}).items()
+                         if previous.get('inputs',{}).get(ident)!=key]
+                s['changed_checks']=changed
+                s['message']='Test inputs changed. Refresh affected checks: '+(', '.join(changed) or 'updated check list')
+                if legacy: s['message']='Legacy results require the original Git version. Refresh once for per-check reuse.'
     except (RuntimeError,OSError,ValueError) as e:
         s.update(configured=False,config_error=str(e))
         if s.get('fingerprint') and s['state'] not in ('queued','preparing','running'):s['state']='stale'
@@ -234,7 +243,7 @@ def snapshot(ctx):
     s['progress']=test_progress.view(s,R.read(runtime/'repair-progress.json',{}))
     return s
 
-def launch(ctx):
+def launch(ctx,*,fresh=False):
     root,stream,runtime,review,packet,key=ctx
     flow=review.parents[2]/'agents'/key/stream/'workflow'
     with R.lock(flow/'launch.lock'), R.lock(review/'launch.lock'), R.lock(runtime/'launch.lock'):
@@ -245,7 +254,7 @@ def launch(ctx):
             if old.get('state') in ('queued','preparing','running') and time.time()-old.get('heartbeat',0)<90:fail('Tests already queued/running')
             c,path=config(root,stream)
             token=uuid.uuid4().hex[:12]
-            s=dict(state='queued',token=token,stream=stream,root=str(root),head=R.git(root,'rev-parse','HEAD'),fingerprint=fingerprint(root,stream,c),config=c,config_path=path,results=[],heartbeat=time.time(),started=R.now())
+            s=dict(state='queued',fresh=fresh,token=token,stream=stream,root=str(root),head=R.git(root,'rev-parse','HEAD'),fingerprint=fingerprint(root,stream,c),config=c,config_path=path,results=[],heartbeat=time.time(),started=R.now())
             R.write(runtime/'state.json',s)
         labels={'repo-tools.repo':key,'repo-tools.stream':stream,'repo-tools.checkout':str(root),'repo-tools.role':'tests','herdr.space':'stream-'+key+'-'+stream,'herdr.tab':'stream-'+key+'-'+stream+'-tests'}
         argv=['run','--bg','--no-parent','--name','tests-'+key[:8]+'-'+token,'--cwd',str(root)]
@@ -267,7 +276,8 @@ def worker(stream,token):
         try:
             active_guard(root,stream,review,key)
             c,_=config(root,stream)
-            if fingerprint(root,stream,c)!=s['fingerprint']:fail('Files changed after test request; rerun against the current version')
+            requested=R.fingerprint if s['fingerprint'].get('algorithm')=='git-source-v2' else fingerprint
+            if requested(root,stream,c)!=s['fingerprint']:fail('Files changed after test request; rerun against the current version')
             R.scratch(root)
             # Adding scratch exclusion can change .gitignore. Capture the actual version that runs.
             s['fingerprint']=fingerprint(root,stream,c)
@@ -280,13 +290,24 @@ def worker(stream,token):
                 if k.startswith('COMPOSE_'):del os.environ[k]
             os.environ.update({k:v for k,v in values.items() if isinstance(v,str)})
             s.update(state='running',message='Running configured checks. No Claude usage.');tick()
+            receipts=R.E.Receipts(runtime,root,s['fingerprint'],s.get('fresh',False),R.safe)
             for x in c['checks']:
-                s['current']=x['id'];tick();print('Running '+x['id']+' '+json.dumps(x['argv']),flush=True)
-                result=R.check(root,c,x['id'],artifacts,1,tick=tick);s['results'].append(result);tick()
-                print('Exit '+str(result['exit_code'])+': '+x['id'],flush=True)
+                s['current']=x['id'];tick()
+                def execute():
+                    print('Running '+x['id']+' '+json.dumps(x['argv']),flush=True)
+                    return R.check(root,c,x['id'],artifacts,1,tick=tick)
+                result=receipts.run(x,artifacts,1,execute)
+                s['results'].append(result);tick()
+                print(('Reused ' if result.get('reused_from') else 'Exit '+str(result['exit_code'])+': ')+x['id'],flush=True)
             s['state']='passed' if all(x['exit_code']==0 for x in s['results']) else 'failed'
-            if fingerprint(root,stream,c)!=s['fingerprint']:s['state']='stale'
-            s['message']='Configured checks finished; this is not an independent review or full feature verification.'
+            current,_=config(root,stream)
+            after=fingerprint(root,stream,current)
+            receipts.publish(c['checks'],s['results'],after)
+            if after!=s['fingerprint']:
+                s.update(state='stale',message='Test inputs changed during the run. Refresh affected checks.')
+            else:
+                reused=sum(bool(x.get('reused_from')) for x in s['results'])
+                s['message']=f'Configured checks finished ({reused} reused). This is not independent review or full feature verification.'
         except (RuntimeError,OSError,ValueError,sp.SubprocessError) as e:s.update(state='incomplete',message=str(e))
         finally:s.update(finished=R.now(),current=None);tick()
         print(s['state']+': '+s['message'],flush=True)
@@ -351,12 +372,14 @@ def main(argv=None):
     p.add_argument('action',nargs='?',default='status',choices=['status','run','first','send','fix','setup','progress'])
     p.add_argument('stream',nargs='?');p.add_argument('--target',help='Exact lead terminal; first-run child does not require the lead to be idle');p.add_argument('--json',action='store_true');p.add_argument('--agent',choices=agents.AGENTS,help='Read-only first-run child (default: Cursor for a Cursor lead, otherwise Codex)')
     p.add_argument('--phase',choices=test_progress.PHASES);p.add_argument('--run');p.add_argument('--message',default='')
+    p.add_argument('--fresh',action='store_true',help='Run every configured command even if a recent passing log matches')
     a=p.parse_args(argv);ctx=context(a.stream)
+    if a.fresh and a.action!='run':p.error('--fresh is for tests run')
     if a.action=='progress':
         out=test_progress.report(repair_api(),ctx,a.run,a.phase,a.message)
         print(json.dumps(out) if a.json else out['phase']+': '+out['message']);return
     if a.action in ('send','fix') and not a.target:p.error('--target is required; choose the current conversation explicitly')
-    out=first(ctx,a.target,a.agent) if a.action in ('first','setup') else launch(ctx) if a.action=='run' else repair_jobs.request(repair_api(),ctx,a.target) if a.action=='fix' else send(ctx,a.target) if a.action=='send' else snapshot(ctx)
+    out=first(ctx,a.target,a.agent) if a.action in ('first','setup') else launch(ctx,fresh=a.fresh) if a.action=='run' else repair_jobs.request(repair_api(),ctx,a.target) if a.action=='fix' else send(ctx,a.target) if a.action=='send' else snapshot(ctx)
     print(json.dumps(out) if a.json else out.get('message',out.get('state')))
 
 if __name__=='__main__':

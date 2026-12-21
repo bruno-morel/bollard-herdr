@@ -22,6 +22,7 @@ class CheckDefinitions(unittest.TestCase):
             "argv": [[], None, "npm test", ["cmd", False], ["cmd", "x\0y"]],
             "cwd": ["", None, "../elsewhere", "/tmp", "bad\0path"],
             "timeout": [True, 0, 301, 1.5],
+            "reuse": ["false", 0, 1, None],
         }.items():
             for value in values:
                 with self.subTest(field=field, value=value), self.assertRaises(

@@ -1,0 +1,215 @@
+"""Real Git snapshots and local artifacts, without a reviewer or a live stream."""
+
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import repo_evidence as E
+import repo_review_packet as packet
+
+
+def module(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+R = module("repo-review")
+T = module("repo-tests")
+F = module("repo-flow")
+
+
+class Release(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "repo"
+        self.docs = self.root / "docs/handoffs/demo"
+        self.docs.mkdir(parents=True)
+        self.tests = self.root.parent / "state/tests/key/demo"
+        self.review = self.root.parent / "state/review/key/demo"
+        self.ctx = self.root, "demo", self.tests, self.review, self.docs, "key"
+        self.src = self.root / "app"
+        self.src.write_text("original\n")
+        (self.root / ".gitignore").write_text("scratch/\n.env\n")
+        self.check = dict(id="browser", kind="e2e", argv=["npm", "test"])
+        self.config = dict(version=1, base="main", checks=[self.check],
+                           criteria=[dict(id="c", requirement="Show the correct title", checks=["browser"])])
+        R.write(self.docs / "review-input.json", self.config)
+        (self.docs / "acceptance.md").write_text("Show the correct title\n")
+        (self.docs / "implementation.md").write_text("Browser test\n")
+        self.git("init", "-q", "-b", "main")
+        self.commit()
+        self.git("checkout", "-qb", "codex/demo")
+        self.logs = self.root / "scratch/tests/first"
+        self.dest = self.root / "scratch/reviews/next"
+        for folder in (self.logs, self.dest):
+            folder.mkdir(parents=True)
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+
+    def commit(self):
+        self.git("add", ".")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "commit", "-qm", "update")
+
+    def fp(self):
+        return T.fingerprint(self.root, "demo", T.config(self.root,"demo")[0])
+
+    def receipts(self, fresh=False):
+        return E.Receipts(self.tests, self.root, self.fp(), fresh, R.safe)
+
+    def result(self, check, code=0):
+        path = self.logs / (check["id"] + ".log")
+        path.write_bytes(b"one assertion\n")
+        return dict(id=check["id"], argv=check["argv"], kind=check["kind"], exit_code=code,
+                    log=str(path.relative_to(self.root)), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_docs_only_preserve_pass_but_invalidate_scope(self):
+        old = self.fp()
+        strict = R.fingerprint(self.root, "demo", self.config)
+        R.write(self.tests / "state.json", dict(state="passed", fingerprint=old,
+                                              results=[self.result(self.check)]))
+        R.write(self.review / "state.json", dict(state="verified", fingerprint=strict))
+        for name in E.HANDOFF - {"tests-input.json", "review-input.json", "validation-plan.json"}:
+            path = self.docs / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("New review documentation\n")
+        self.config["criteria"][0]["requirement"] = "New acceptance requirement"
+        R.write(self.docs / "review-input.json", self.config)
+        R.write(self.docs / "validation-plan.json", dict(scope="new"))
+        self.assertEqual(old, self.fp())
+        self.commit()
+        self.assertEqual(old, self.fp())
+        self.assertEqual(T.snapshot(self.ctx)["state"], "passed")
+        self.assertEqual(R.snapshot_status(self.root, "demo", self.review)["state"], "stale")
+        self.assertNotEqual(strict, R.fingerprint(self.root, "demo", self.config))
+
+    def test_source_fixture_sibling_product_docs_and_env_stay_in_scope(self):
+        before = self.fp()
+        for name in ("docs/handoffs/demo/fixtures/test.md", "docs/handoffs/other/context.md",
+                     "docs/guide.md", ".env", "pnpm-lock.yaml", "tests/check.py"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("changed")
+            self.assertNotEqual(self.fp()["source"], before["source"], name)
+            path.unlink()
+        self.src.write_text("new version")
+        self.assertNotEqual(self.fp(), before)
+        self.git("add", "app")
+        self.assertNotEqual(self.fp(), before)
+
+    def test_changing_a_single_command_only_refreshes_that_command(self):
+        self.config["checks"].append(dict(id="unit", kind="unit", argv=["npm", "run", "unit"]))
+        R.write(self.docs / "tests-input.json", self.config)
+        before = self.fp()
+        R.write(self.tests / "state.json", dict(state="passed", fingerprint=before))
+        self.config["checks"][1]["argv"].append("--coverage")
+        R.write(self.docs / "tests-input.json", self.config)
+        updated = T.snapshot(self.ctx)
+        self.assertEqual(updated["state"], "stale")
+        self.assertEqual(updated["changed_checks"], ["unit"])
+        self.assertEqual(before["inputs"]["browser"], self.fp()["inputs"]["browser"])
+
+    def test_legacy_runs_keep_their_strict_boundary(self):
+        old = R.fingerprint(self.root, "demo", T.config(self.root, "demo")[0])
+        R.write(self.tests / "state.json", dict(state="passed", fingerprint=old))
+        self.assertEqual(T.snapshot(self.ctx)["state"], "passed")
+        (self.docs / "context.md").write_text("Update")
+        self.assertEqual(T.snapshot(self.ctx)["state"], "stale")
+
+    def test_retry_keeps_only_unchanged_successes_and_copies_logs(self):
+        inventory = dict(id="files", kind="static", argv=["git", "diff", "--stat", "main"])
+        failing = dict(id="unit", kind="unit", argv=["npm", "run", "unit"])
+        checks = [self.check, inventory, failing]
+        self.config["checks"] = checks
+        R.write(self.docs/"review-input.json", self.config)
+        results = [self.result(c, int(c == failing)) for c in checks]
+        self.receipts().publish(checks, results)
+        (self.docs/"context.md").write_text("Update")
+        self.commit()
+        receipts = self.receipts()
+        calls = []
+        for n, check in enumerate(checks, 1):
+            def execute():
+                calls.append(check["id"])
+            row = receipts.run(check, self.dest, n, execute)
+            if check == self.check:
+                self.assertEqual(row["reused_from"], results[0]["log"])
+                self.assertEqual(row["tail"], "one assertion\n")
+                self.assertEqual((self.root / row["log"]).read_text(), row["tail"])
+        self.assertEqual(calls, ["files", "unit"])
+
+    def test_never_reuse_changed_checks_logs_failed_attempts_or_opt_out(self):
+        row = self.result(self.check)
+        receipts = self.receipts()
+        receipts.publish([self.check], [row])
+        for change in (dict(cwd="src"), dict(timeout=10), dict(kind="unit"),
+                       dict(argv=["npm", "run", "other"]), dict(reuse=False)):
+            self.assertIsNone(receipts.lookup(dict(self.check, **change), self.dest, 1))
+        with patch.object(E.time, "time", return_value=E.time.time()+E.AGE_LIMIT+1):
+            self.assertIsNone(receipts.lookup(self.check, self.dest, 1))
+        path = self.root / row["log"]
+        path.write_text("forged")
+        self.assertIsNone(receipts.lookup(self.check, self.dest, 1))
+        path.unlink()
+        self.assertIsNone(receipts.lookup(self.check, self.dest, 1))
+        path.symlink_to(self.src)
+        self.assertIsNone(receipts.lookup(self.check, self.dest, 1))
+        path.unlink()
+        self.result(self.check)
+        self.assertEqual(self.receipts(True).run(self.check, self.dest, 1, lambda: "failed"), "failed")
+        self.assertIsNone(self.receipts().lookup(self.check, self.dest, 1))
+
+    def test_midrun_changes_publish_only_unaffected_evidence(self):
+        for row in (dict(exit_code=False), dict(runner_error="timeout"),
+                    dict(native_summary=dict(skipped=1)), dict(native_summary=dict(flaky=1)),
+                    dict(native_summary=dict(total=0))):
+            self.assertFalse(E.reusable(dict(self.result(self.check), **row)))
+        receipts = self.receipts()
+        self.src.write_text("changed during preflight")
+        receipts.publish([self.check], [self.result(self.check)], self.fp())
+        self.assertFalse(receipts.file.exists())
+
+    def test_no_progress_after_notes_but_real_fix_changes_key(self):
+        initial = F.review_progress(self.root, "demo")
+        (self.docs / "context.md").write_text("Still working")
+        self.commit()
+        self.assertEqual(initial, F.review_progress(self.root, "demo"))
+        self.src.write_text("fixed")
+        self.assertNotEqual(initial, F.review_progress(self.root, "demo"))
+
+    def test_paged_patch_is_readable_but_forged_or_unlisted_pages_are_refused(self):
+        self.src.write_text("abc\n" * 30000)
+        fp = R.fingerprint(self.root, "demo", self.config)
+        prompt, pages = packet.build(self.root, "demo", fp, self.config["criteria"], [],
+                                     None, self.dest, R.RULES, R.git)
+        self.assertIn("a/app", prompt)
+        self.assertIn("patch-000001.txt", pages)
+        path = self.dest / "patch-000001.txt"
+        job = dict(root=str(self.root), artifacts=str(self.dest), fingerprint=fp,
+                   config=self.config, stream="demo", pages=pages)
+
+        def read(p):
+            req = dict(id=1, method="tools/call", params=dict(name="read_file",
+                       arguments=dict(path=str(p.relative_to(self.root)))))
+            out = io.StringIO()
+            with patch("sys.stdin", io.StringIO(json.dumps(req)+"\n")), contextlib.redirect_stdout(out):
+                R.mcp(job)
+            return json.loads(out.getvalue())["result"]
+
+        self.assertEqual(json.loads(read(path)["content"][0]["text"]), path.read_text())
+        path.write_text("changed")
+        self.assertTrue(read(path)["isError"])
+        fake = self.dest / "patch-999999.txt"
+        fake.write_text("private")
+        self.assertTrue(read(fake)["isError"])

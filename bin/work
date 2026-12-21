@@ -81,13 +81,14 @@ Completion (never starts tests or Claude):
 Tests (no Claude usage):
 
   work tests status [stream] --json
-  work tests run [stream]       Rerun the configured finite checks
+  work tests run [stream] [--fresh]    Reuse matching passes or force all checks with --fresh
   work tests fix [stream] --target tID    Diagnose failures and repair when the lead is available
   work tests first [stream] --target tID  Let a child select project checks, then run them
 
 Review:
 
   work review [stream]               Checks, then a bounded independent Claude review
+  work review [stream] --fresh       Force fresh checks before independent review
   work review [stream] --prepare     Prepare acceptance/check inputs (no Claude)
   work review [stream] --status      Verdict and freshness of the latest review
   work review [stream] --follow-up   Focused recheck after fixes

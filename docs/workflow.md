@@ -65,6 +65,36 @@ Later, **Rerun tests** uses that saved list. Checks live in
 `docs/handoffs/my-feature/tests-input.json` (or the review input fallback).
 No configured checks? Define them first; an empty list isn't a passing test suite.
 
+## Large releases and repeat checks
+
+Keep the agreed base branch. Large comparisons go into numbered pages under
+the current review's ignored artifact directory. The file index points to the
+original hunks, including deleted files. The reviewer also gets working tree
+status and must inspect untracked changes. One review still has one bounded
+reviewer call. Insufficient coverage leaves the verdict incomplete.
+
+Tests and Review share recent passing checks in the same stream. Keep the same
+check ID, kind, arguments, working directory and timeout in both input files.
+A matching result needs an intact, hash-verified log and matching project and
+saved Work environment inputs. Reuse lasts six hours from the original run.
+Review copies the log into its own evidence directory and records its origin.
+A retry runs the missing, changed or failed checks. An older pass cannot
+replace a failed attempt. Existing pre-upgrade runs keep their original
+freshness rules until a new run records per-check evidence.
+
+Editing this stream's handoff notes, criteria or validation plan does not
+invalidate ordinary application tests. Git inventory and handoff checks also
+track the exact checkout. Source, fixtures, lockfiles and other documentation
+remain in scope. A change to acceptance still needs a new independent verdict.
+The automatic workflow stops if a repair repeats an earlier candidate and
+remains bounded at four rounds. Explicit follow-ups remain available.
+
+Use `"reuse": false` on a check that reads changing services, uses hidden inputs
+or prepares state needed by a later check. Use `work tests run my-feature --fresh`
+or `work review my-feature --fresh` for an intentional full rerun. Include
+required evidence in check output so the reviewer can read it without access
+to unrelated scratch files.
+
 ## Check completion without rerunning tests
 
 ```sh

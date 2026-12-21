@@ -166,6 +166,21 @@ class ReviewWorker(WorkerFixture):
         with self.assertRaisesRegex(RuntimeError, "disagrees"):
             R.implementation_agent(self.runtime, "cursor")
 
+    def test_review_reuses_standalone_log_and_still_calls_the_reviewer(self):
+        tests = self.runtime.parents[2] / "tests/repo-key/demo"
+        self.fp.update(R.E.test_inputs("source", self.config["checks"], None))
+        logs = self.root / "scratch/tests/previous"
+        logs.mkdir(parents=True)
+        row = R.check(self.root, self.config, "browser", logs, 1)
+        R.E.Receipts(tests, self.root, self.fp, False, R.safe).publish(self.config["checks"], [row])
+        with patch.object(R, "check", side_effect=AssertionError("duplicate command")):
+            state = self.run_worker()
+        self.assertEqual(state["state"], "verified", state["reason"])
+        self.assertEqual(state["calls"], 1)
+        self.assertEqual(state["checks"][0]["reused_from"], row["log"])
+        self.assertEqual(state["checks"][0]["sha256"], row["sha256"])
+        self.assertIn("reused from", (self.root / state["report"]).read_text())
+
     def test_review_history_does_not_block_further_calls(self):
         for name in R.agents.AGENTS:
             state = dict(cycle="same", calls=2, reviewer=name, state="incomplete")
@@ -328,10 +343,15 @@ class ReviewFailureDetails(WorkerFixture):
         self.assertEqual(status['state'],'stale')
         self.assertIn('Browser timed out; cleanup denied',status['reason'])
 
-    def test_oversized_scope_is_rejected_before_checks_or_model(self):
-        with patch.object(R,'git',side_effect=lambda *a,**k: b'x'*90001 if k.get('raw') else ''), patch.object(R,'check') as check:
-            state=self.run_worker()
-        self.assertEqual(state['state'],'incomplete')
-        self.assertEqual(state['calls'],0)
-        check.assert_not_called()
-        self.assertIn('No checks or model call started',state['reason'])
+    def test_large_diff_is_indexed_losslessly_in_one_bounded_review(self):
+        diff = "diff --git a/one b/one\n+" + "é"*600000 + "\ndiff --git a/end b/end\n+end\n"
+        with patch.object(R, "git", side_effect=lambda *a,**k: diff.encode() if k.get("raw") else "?? new.txt"):
+            state = self.run_worker()
+        self.assertEqual(state["state"], "verified", state["reason"])
+        self.assertEqual(state["calls"], 1)
+        prompt = self.model_argv[0][-1]
+        self.assertLess(len(prompt.encode()), 90000)
+        for name in ("a/one", "b/end", "?? new.txt", "abc", "AC1"):
+            self.assertIn(name, prompt)
+        self.assertEqual(diff, "".join(p.read_text() for p in sorted(self.artifacts.glob("patch-*.txt"))))
+        self.assertEqual(len(R.read(self.runtime / "job.json")["pages"]), len(list(self.artifacts.glob("patch-*.txt"))))
