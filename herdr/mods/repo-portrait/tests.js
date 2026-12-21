@@ -42,11 +42,11 @@ export default class Tests extends View {
  showLog(){
   const results=this.data?.results||[];
   const requested=(this.data?.checks||[]).find(x=>x.id===this.chosen);
-  if(requested&&!results.some(x=>x.id===requested.id)){this.editor.set_value(JSON.stringify(requested.argv)+'\n'+(this.data?.current===requested.id?'Running…':'No completed result for this check yet.'));return;}
+  if(requested&&!results.some(x=>x.id===requested.id)){this.editor.set_value(JSON.stringify(requested.argv)+'\n'+((this.data?.current_ids||[this.data?.current]).includes(requested.id)?'Running…':'No completed result for this check yet.'));return;}
   const selected=results.find(x=>x.id===this.chosen)||results.find(x=>x.exit_code!==0)||results[0];
   this.chosen=selected?.id||null;
   this.editor.set_value(selected?JSON.stringify(selected.argv)+'\nExit '+selected.exit_code+' · '+selected.log+'\n\n'+selected.tail:
-   this.data?.current?'Running '+this.data.current+'… Output appears as each check finishes.':
+   this.data?.current?'Running '+(this.data.current_ids||[this.data.current]).join(', ')+'… Output appears as each check finishes.':
    'Check output will appear here. Commands are time-limited; no Claude review is started.');
  }
  conversation(){const c=scopedLocation(),lead=leadFor(terminals(),c);if(lead){view(props().lane,null);run('pane.focus',{terminal:lead.address});}}

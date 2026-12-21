@@ -2,7 +2,7 @@
 import argparse
 from repo_delegation import guidance as delegation_guidance
 from repo_roles import roles, selected as selected_role
-from repo_risk_policy import POLICY as RISK_POLICY
+from repo_risk_policy import POLICY as RISK_POLICY, SCHEDULING
 import fcntl
 import hashlib
 import json
@@ -183,6 +183,8 @@ Follow the file-review instructions for this session when asked to show the plan
                   'Only Verified for this version is review approval. It does not authorize a merge or push. '
                   'Reports live in the handoff reviews/ directory; raw evidence belongs in ignored scratch/.')
         rules += "\n\n" + RISK_POLICY
+    elif role == 'studio':
+        rules += "\n\nWhen preparing a validation plan or handoff, flag which checks are independent. " + SCHEDULING
     rules += f'\n\nROLE PROFILE: {profile_id}. Read docs/handoffs/{stream}/roles/{profile_id}.md if present. Maintain your own role progress there; preserve other role notes and keep shared context.md current.'
     handoff = (
         str(implementation.relative_to(root))

@@ -38,6 +38,9 @@ def validate_commands(checks):
             raise RuntimeError("Check cwd must be inside this checkout")
         if type(check.get("reuse", True)) is not bool:
             raise RuntimeError("Check reuse must be true or false")
+        group = check.get("parallel_group")
+        if group is not None and (not isinstance(group, str) or not re.fullmatch("[a-z0-9-]{1,40}", group)):
+            raise RuntimeError("Use a lowercase parallel_group name or null for serial execution")
         timeout = check.get("timeout", 120)
         if type(timeout) is not int or not 1 <= timeout <= 300:
             raise RuntimeError("Timeout must be 1–300 seconds")

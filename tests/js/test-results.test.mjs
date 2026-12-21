@@ -11,6 +11,12 @@ test('stale results preserve original failure without presenting it as a current
  assert.equal(checkRows({...s,state:'failed'})[0].state,'failed');
 });
 
+test('shows both active checks and accepts legacy single-check status',()=>{
+ const s={state:'running',checks:[{id:'one'},{id:'two'},{id:'later'}],current:'one'};
+ assert.deepEqual(checkRows(s).map(r=>r.state),['running','pending','pending']);
+ assert.deepEqual(checkRows({...s,current_ids:['one','two']}).map(r=>r.state),['running','running','pending']);
+});
+
 test('success and unknown counts do not display a failure label',()=>{
  assert.equal(countLabel({passed:244,failed:0,skipped:0}),'244 passed');
  assert.equal(countLabel(null),'Count unavailable');

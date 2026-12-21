@@ -26,7 +26,9 @@ def metadata(rel, stream):
 
 
 def command(check):
-    return dict(check, cwd=check.get("cwd", "."), timeout=check.get("timeout", 120))
+    definition = dict(check, cwd=check.get("cwd", "."), timeout=check.get("timeout", 120))
+    definition.pop("parallel_group", None)  # Scheduling alone changes no test input.
+    return definition
 
 
 def sensitive(check):

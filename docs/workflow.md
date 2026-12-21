@@ -95,6 +95,35 @@ or `work review my-feature --fresh` for an intentional full rerun. Include
 required evidence in check output so the reviewer can read it without access
 to unrelated scratch files.
 
+### Running independent checks together
+
+In either input file, use the same optional group name on adjacent independent
+checks. For example, two read-only checks could declare
+`"parallel_group": "lint"`. Use 1–40 lowercase letters, digits or hyphens.
+Verify separate outputs, caches, ports, databases and fixtures first. Account
+for subprocess workers. Keep builds, setup, teardown and shared services
+serial with `"parallel_group": null`. A different group or serial step is a
+barrier even if a passing result is reused. Checks never move across it.
+
+Unmarked commands run sequentially by default. For existing plans an operator
+can identify one verified, isolated browser runner in
+`$XDG_CONFIG_HOME/bollard/parallel-runner.json` (default `~/.config/bollard/`).
+Set `version` to 1, `worktrees` to the absolute parent of those checkouts,
+`script` to its relative path and `sha256` to the reviewed file digest. Only
+direct `python3 path/to/script.py ...` e2e checks in the checkout root match.
+Changes to the script disable that automatic grouping. Explicit null always
+keeps a step serial. Keep machine-specific settings outside Git.
+
+Tests, review checks and reviewer reruns share a per-user host lock. Only one
+batch runs at a time, with at most two checks. Contention waits up to 310
+seconds total per suite before reporting incomplete. High load, memory
+pressure or missing capacity data restrict a batch to one. Browser and Docker
+checks also require Docker CPU and memory headroom. Set
+`BOLLARD_CHECK_JOBS=1` to force serial execution. Each command retains its own
+timeout, log and receipt. No reviewer starts until all checks pass and the
+inputs are verified again. The preflight JSON shows `parallel_candidates`
+before the live capacity check.
+
 ### Check the review inputs first
 
 Run `work review my-feature --preflight --json` to see linked evidence, release

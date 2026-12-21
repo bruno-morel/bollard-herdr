@@ -64,6 +64,10 @@ class RoleTests(unittest.TestCase):
                 module, "selected_role", return_value=("work", profile["work"])
             ):
                 text = module.prompt(root, "sample", "work")
+                studio = module.prompt(root, "sample", "studio")
+            self.assertIn("parallel_group", text)
+            self.assertIn("parallel_group", studio)
+            self.assertNotIn("LOCAL COMPLETION GATE", studio)
             self.assertIn("Engineering", text)
             self.assertIn("Prefer existing tooling", text)
             self.assertIn("use --follow-up in the same cycle", text)

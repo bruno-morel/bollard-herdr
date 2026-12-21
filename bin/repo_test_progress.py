@@ -29,7 +29,8 @@ def view(s, progress=None):
     passed=sum(x.get('exit_code')==0 for x in rows)
     failed=sum(x.get('exit_code') not in (0,None,-1) for x in rows)
     incomplete=sum(x.get('exit_code') in (None,-1) for x in rows)
-    running=int(s.get('state')=='running' and bool(s.get('current')) and not any(x.get('id')==s['current'] for x in rows))
+    active_ids=s.get('current_ids') or ([s['current']] if s.get('current') else [])
+    running=len(set(active_ids)-{x.get('id') for x in rows}) if s.get('state')=='running' else 0
     unrun=max(0,len(s.get('checks') or [])-len(rows)-running)
     state=s.get('state'); old=bool(job.get('run') and job['run']==s.get('token'))
     phase=job.get('state'); detail=job.get('message','')
@@ -43,7 +44,7 @@ def view(s, progress=None):
     tone='warning';active=False
     if state in ('queued','running','preparing'):
         label='Preparing tests' if state=='preparing' else 'Rerunning tests' if job else 'Running tests'
-        phase='rerunning';active=True;detail=s.get('current') or s.get('message','')
+        phase='rerunning';active=True;detail=', '.join(active_ids) or s.get('message','')
     elif phase and old:
         label=LABELS.get(phase,'Repair in progress')
         active=phase in ('launching','investigating','fixing','waiting','working')

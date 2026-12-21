@@ -5,7 +5,7 @@ import {palette,badge} from './metrics.js';
 import {button} from './ui.js';
 export function checkRows(s){return (s?.checks||[]).map(check=>{
  const result=(s.results||[]).find(r=>r.id===check.id);
- const state=result?result.exit_code===0?'passed':result.exit_code===-1?'interrupted':'failed':s.current===check.id?'running':['failed','passed','incomplete','stale'].includes(s.state)?'not run':'pending';
+ const state=result?result.exit_code===0?'passed':result.exit_code===-1?'interrupted':'failed':(s.current_ids||[s.current]).includes(check.id)?'running':['failed','passed','incomplete','stale'].includes(s.state)?'not run':'pending';
  return {...check,result,state:s.state==='stale'?'stale':state,previousState:state};
 });}
 export function countLabel(n){

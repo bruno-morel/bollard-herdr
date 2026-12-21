@@ -131,6 +131,44 @@ class WorkerFixture(unittest.TestCase):
 
 
 class ReviewWorker(WorkerFixture):
+    def test_parallel_failure_cannot_start_review_or_scramble_logs(self):
+        first = self.config["checks"][0]
+        first.update(parallel_group="isolated", argv=[sys.executable, "-c",
+            "import time; time.sleep(.7); print('first')"])
+        self.config["checks"].append(dict(first, id="second",
+            argv=[sys.executable, "-c", "print('second'); raise SystemExit(2)"]))
+        with patch.object(R.runner, "has_room", return_value=True):
+            state = self.run_worker()
+        self.assertEqual(state["state"], "changes-required")
+        self.assertEqual([x["exit_code"] for x in state["checks"]], [0, 2])
+        self.assertEqual([Path(x["log"]).name for x in state["checks"]], ["browser-1.log", "second-2.log"])
+        self.assertEqual(self.model_argv, [])
+        self.assertEqual(state["calls"], 0)
+
+    def test_parallel_timeout_isolated_from_partner_and_blocks_review(self):
+        first = self.config["checks"][0]
+        first.update(parallel_group="isolated")
+        self.config["checks"].append(dict(first, id="slow", timeout=1,
+            argv=[sys.executable, "-c", "import time; time.sleep(30)"]))
+        with patch.object(R.runner, "has_room", return_value=True):
+            state = self.run_worker()
+        self.assertEqual(state["state"], "changes-required")
+        self.assertEqual([x["exit_code"] for x in state["checks"]], [0, -1])
+        self.assertFalse(list(self.artifacts.glob(".active-*")))
+        self.assertEqual(self.model_argv, [])
+
+    def test_parallel_launch_error_preserves_partner_and_stops_at_barrier(self):
+        first = self.config["checks"][0]
+        first.update(parallel_group="isolated")
+        self.config["checks"].extend([dict(first, id="bad", argv=["/no/such/runner"]),
+                                      dict(first, id="later", parallel_group=None)])
+        with patch.object(R.runner, "has_room", return_value=True):
+            state = self.run_worker()
+        self.assertEqual(state["state"], "incomplete")
+        self.assertEqual([x["id"] for x in state["checks"]], ["browser", "bad"])
+        self.assertIn("bad", state["reason"])
+        self.assertEqual(self.model_argv, [])
+
     def test_other_reviewers_use_same_budget_and_verdict_checks(self):
         for reviewer in ("codex", "cursor"):
             with self.subTest(reviewer=reviewer), patch.object(
@@ -265,6 +303,27 @@ class BoundedProcess(unittest.TestCase):
 
 
 class TestWorker(WorkerFixture):
+    def test_real_sibling_checks_overlap_and_both_are_required(self):
+        code = """import sys, time, pathlib
+mine, peer = map(pathlib.Path, sys.argv[1:])
+mine.touch()
+for _ in range(80):
+    if peer.exists(): break
+    time.sleep(.025)
+else: sys.exit(3)
+print('passed')
+"""
+        self.config["checks"] = [
+            dict(id=a, kind="unit", argv=[sys.executable, "-c", code, a, b],
+                 timeout=4, parallel_group="independent")
+            for a, b in (("one", "two"), ("two", "one"))
+        ]
+        with patch.object(R.runner, "has_room", return_value=True):
+            state = self.run_tests()
+        self.assertEqual(state["state"], "passed", state)
+        self.assertEqual([x["id"] for x in state["results"]], ["one", "two"])
+        self.assertEqual(state["current_ids"], [])
+
     def run_tests(self, fail_check=False, changed=False):
         spec = importlib.util.spec_from_file_location(
             "test_worker", Path(__file__).with_name("repo-tests.py")

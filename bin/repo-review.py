@@ -3,6 +3,7 @@
 import argparse
 import repo_agents as agents
 import repo_evidence as E
+import repo_check_runner as runner
 import repo_review_packet as packet_builder
 from repo_checks import validate_commands
 from contextlib import contextmanager
@@ -287,7 +288,10 @@ def preflight(root,stream,runtime):
         linked=fp.get('linked_evidence',{})
         previous=read(runtime/'state.json',{})
         unresolved=[r['id'] for r in (previous.get('result') or {}).get('criteria',[]) if r.get('status')!='pass']
+        groups=[[c['checks'][i]['id'] for i in batch if c['checks'][i]['id'] in run_checks]
+                for batch in runner.groups(root,c['checks'])]
         preview.update(base=fp['merge_base'],linked_evidence=list(linked),reuse=reuse,run=run_checks,
+                       parallel_candidates=[group for group in groups if len(group)>1],
                        prior_state=previous.get('state','not-reviewed'),prior_unresolved=unresolved,
                        report=previous.get('report'))
         plan=release_plan(root,stream,runtime,c)
@@ -498,10 +502,14 @@ def mcp(job):
             if reruns>=3: fail('three focused reruns already used')
             reruns+=1
             if args['id'] not in {x['id'] for x in c['checks']}: fail('unknown check ID')
-            if job.get('receipt_dir'):
-                E.Receipts(Path(job['receipt_dir']),root,{},True,safe).invalidate(args['id'])
-            r=check(root,c,args['id'],artifacts,'claude-'+str(reruns))
-            write(artifacts/('rerun-'+str(reruns)+'.json'),r)
+            record=artifacts/('rerun-'+str(reruns)+'.json')
+            # A reviewer timeout while queued or running must leave a non-pass.
+            write(record,dict(id=args['id'],exit_code=-1,runner_error='Rerun did not finish'))
+            with runner.host_slot():
+                if job.get('receipt_dir'):
+                    E.Receipts(Path(job['receipt_dir']),root,{},True,safe).invalidate(args['id'])
+                r=check(root,c,args['id'],artifacts,'claude-'+str(reruns))
+            write(record,r)
             return r
         fail('unknown tool')
     specs=[('read_file','Read numbered lines or literal matches with 3 context lines. Use start for the next match, up to 240 lines. Pages return whole.',{'path':{'type':'string'},'start':{'type':'integer'},'lines':{'type':'integer'},'contains':{'type':'string'}},['path']),
@@ -545,11 +553,12 @@ def worker(runtime,token):
             test_fp=fingerprint(root,stream,c,tests=True)
             s['test_fingerprint']=test_fp
             receipts=E.Receipts(tests,root,test_fp,s.get('fresh',False),safe)
-            for i,x in enumerate(c['checks'],1):
-                state_set(runtime,s,phase='Check '+str(i)+'/'+str(len(c['checks']))+': '+x['id'],heartbeat=time.time())
-                e=receipts.run(x,artifacts,i,lambda: check(root,c,x['id'],artifacts,i,tick=tick))
-                evidence.append(e); state_set(runtime,s,checks=evidence)
-                if e.get('runner_error'): fail(e['runner_error'])
+            def progress(active,waiting):
+                phase='Waiting for host validation capacity' if waiting else 'Checking '+', '.join(active)
+                state_set(runtime,s,checks=evidence,heartbeat=time.time(),**({'phase':phase} if active or waiting else {}))
+            runner.run(root,c['checks'],receipts,artifacts,evidence,
+                       lambda x,i,heartbeat: check(root,c,x['id'],artifacts,i,tick=heartbeat),
+                       progress,tick,review=True)
             current=fingerprint(root,stream,c,tests=True)
             receipts.publish(c['checks'],evidence,current)
             if fingerprint(root,stream,c)!=s['fingerprint']: fail('Checks or review inputs changed during preflight. Matching passes are saved for the next review.')
@@ -589,6 +598,9 @@ def worker(runtime,token):
                 if rc: fail(reviewer+' stopped or reached a limit. This round is incomplete and is recorded as one review call.')
                 result=agents.structured_result(reviewer,artifacts,log=log.name)
                 reruns=[read(p) for p in sorted(artifacts.glob('rerun-*.json'))]
+                for attempt in reruns:
+                    if attempt.get('runner_error'):
+                        fail(attempt['id']+': '+attempt['runner_error'])
                 evidence+=reruns
                 state=verdict(result,c,evidence)
                 if not isinstance(result,dict) or not isinstance(result.get('summary'),str) or not result.get('summary','').strip() or not isinstance(result.get('criteria'),list) or not all(isinstance(x,dict) and all(isinstance(x.get(k),str) for k in ('id','status','evidence')) for x in result.get('criteria',[])) or not all(isinstance(result.get(k),list) and all(isinstance(x,str) for x in result[k]) for k in ('findings','limitations')):
@@ -668,7 +680,10 @@ def main():
         action=sys.argv[1]
         if action=='_mcp': mcp(read(Path(sys.argv[2]))); return
         if action=='_check':
-            job=read(Path(sys.argv[2])); r=check(Path(job['root']),job['config'],sys.argv[3],Path(job['artifacts']),sys.argv[4]);write(Path(job['artifacts'])/('check-'+sys.argv[4]+'.json'),r);return
+            job=read(Path(sys.argv[2]))
+            with runner.host_slot():
+                r=check(Path(job['root']),job['config'],sys.argv[3],Path(job['artifacts']),sys.argv[4])
+            write(Path(job['artifacts'])/('check-'+sys.argv[4]+'.json'),r);return
         worker(Path(sys.argv[2]),sys.argv[3])
         print('\nReview finished. Results remain in Review and terminal history.',flush=True)
         return
@@ -711,6 +726,9 @@ arrays (not shell strings). Commands run in this checkout with CI=1: use isolate
 test data/services; do not select migrations/deployments or production actions.
 The launcher preserves your normal Work/Docker workflow and never starts or stops
 its stack. Supply explicit local test URLs/ports as command arguments if needed.
+Use the same "parallel_group" name on adjacent checks only after verifying
+they are independent and use isolated outputs, fixtures and services. Set it
+to null for setup, builds, shared resources and uncertain cases.
 
 Link supporting Markdown directly from acceptance.md or implementation.md
 using [Browser evidence](reviews/browser.md). For historical logs use a table

@@ -23,6 +23,7 @@ class CheckDefinitions(unittest.TestCase):
             "cwd": ["", None, "../elsewhere", "/tmp", "bad\0path"],
             "timeout": [True, 0, 301, 1.5],
             "reuse": ["false", 0, 1, None],
+            "parallel_group": ["", "unsafe space", True, 2, "x" * 41],
         }.items():
             for value in values:
                 with self.subTest(field=field, value=value), self.assertRaises(

@@ -74,6 +74,21 @@ class Release(unittest.TestCase):
         return dict(id=check["id"], argv=check["argv"], kind=check["kind"], exit_code=code,
                     log=str(path.relative_to(self.root)), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
+    def test_preflight_groups_only_uncached_checks_and_preserves_serial_barriers(self):
+        self.config["checks"] = [dict(self.check,id=ident) for ident in ("browser","two","three","four","five")]
+        path = self.docs/"review-input.json"
+        R.write(path,self.config)
+        previous = self.fp()
+        self.receipts().publish([self.check],[self.result(self.check)])
+        for check in self.config["checks"]:
+            check["parallel_group"] = "isolated" if check["id"] != "four" else None
+        R.write(path,self.config)
+        self.assertEqual(self.fp(),previous)
+        with patch.object(R.runner,"has_room",side_effect=AssertionError("preview must not probe capacity")):
+            preview = R.preflight(self.root,"demo",self.review)
+        self.assertEqual(preview["reuse"],["browser"])
+        self.assertEqual(preview["parallel_candidates"],[["two","three"]])
+
     def test_docs_only_preserve_pass_but_invalidate_scope(self):
         old = self.fp()
         strict = R.fingerprint(self.root, "demo", self.config)
@@ -182,11 +197,28 @@ class Release(unittest.TestCase):
 
     def test_no_progress_after_notes_but_real_fix_changes_key(self):
         initial = F.review_progress(self.root, "demo")
+        self.check["parallel_group"] = "isolated"
+        R.write(self.docs/"review-input.json",self.config)
+        self.assertEqual(initial, F.review_progress(self.root, "demo"))
         (self.docs / "context.md").write_text("Still working")
         self.commit()
         self.assertEqual(initial, F.review_progress(self.root, "demo"))
         self.src.write_text("fixed")
         self.assertNotEqual(initial, F.review_progress(self.root, "demo"))
+
+    def test_busy_reviewer_rerun_is_never_counted_as_a_pass(self):
+        job = dict(root=str(self.root), artifacts=str(self.dest),
+                   fingerprint=R.fingerprint(self.root,"demo",self.config), config=self.config, stream="demo")
+        req = dict(id=1, method="tools/call", params=dict(name="rerun_check", arguments=dict(id="browser")))
+        out = io.StringIO()
+        with patch("sys.stdin", io.StringIO(json.dumps(req)+"\n")), contextlib.redirect_stdout(out), \
+             patch.object(R.runner,"host_slot",side_effect=RuntimeError("capacity")), patch.object(R,"check") as check:
+            R.mcp(job)
+        check.assert_not_called()
+        response = json.loads(out.getvalue())["result"]
+        self.assertTrue(response["isError"])
+        self.assertIn("capacity",response["content"][0]["text"])
+        self.assertEqual(R.read(self.dest/"rerun-1.json")["exit_code"],-1)
 
     def test_paged_patch_is_readable_but_forged_or_unlisted_pages_are_refused(self):
         self.src.write_text("abc\n" * 30000)

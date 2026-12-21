@@ -349,7 +349,9 @@ def review_progress(root, stream):
     packet = root / "docs/handoffs" / stream
     base = R.git(root, "rev-parse", c["base"] + "^{commit}") if c["base"] != "HEAD" else "HEAD"
     linked = R.packet_builder.linked_evidence(root, stream, R.git, R.safe)
-    return R.E.digest([fp["source"], c, base, linked,
+    # A scheduling adjustment alone is not a fix for a review finding.
+    semantic = dict(c, checks=[{k:v for k,v in x.items() if k != "parallel_group"} for x in c["checks"]])
+    return R.E.digest([fp["source"], semantic, base, linked,
                        *[(packet / name).read_text() for name in ("acceptance.md", "implementation.md")]])
 
 
@@ -378,7 +380,8 @@ def review_wait(root, stream, runtime, job, key):
         "Running checks, then bounded independent review; source edits are paused.",
     )
     terminal_name = "review-" + key[:8] + "-" + expected[:10]
-    deadline = time.monotonic() + 2400
+    # Account for bounded contention separately from command and model time.
+    deadline = time.monotonic() + 2400 + R.runner.WAIT_SECONDS
     while time.monotonic() < deadline:
         check_cancel(runtime, job)
         state = R.snapshot_status(root, stream, review_dir)
