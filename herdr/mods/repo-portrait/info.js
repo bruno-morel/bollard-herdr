@@ -4,7 +4,7 @@ import {publishedPorts} from './docker-ports.js';
 import {conversationAgents,scopedAgents,agentTree,statusKind,memoryReading} from './agent-cards.js';
 import {showAccount} from './account-pane.js';
 import {View,div} from 'gpui-kit';
-import {v_flex,h_flex} from 'gpui-base';
+import {v_flex,h_flex,Switch} from 'gpui-base';
 import {exec,theme,props,terminals,agents,shared,setShared,run,settings,notify} from 'herdr';
 import {scopedLocation,leadFor,machineOf} from './scope.js';
 import {button,caption,INFO,info,toolColors} from './ui.js';
@@ -21,8 +21,47 @@ export function relatives(c){
  return conversationAgents(rows,leadFor(rows,c));
 }
 export default class Info extends View {
+ autoConfirmRequest(setting, action, cx){
+  const c=scopedLocation();
+  if(!setting || setting!==this.autoConfirm || setting.pending || !c || c.key!==setting.key ||
+     c.stream!==setting.stream || !['work','studio'].includes(c.role) || shared(INFO)?.[props()?.lane]!=='agents')return;
+  if(action!=='status' && (setting.enabled==null || action!==(setting.enabled?'off':'on')))return;
+  setting.pending=true;
+  setting.error='';
+  cx.spawn(async cx=>{
+   try {
+    const r=await exec('repo-auto-confirm',[action,c.stream],{on:c.on,cwd:c.cwd});
+    if(r.code)throw Error(r.stderr||'Host unavailable');
+    const value=JSON.parse(r.stdout);
+    if(value.stream!==c.stream || typeof value.enabled!=='boolean')throw Error('Invalid stream response');
+    setting.enabled=value.enabled;
+   } catch(err){
+    setting.enabled=null;
+    setting.error=String(err);
+   } finally {
+    setting.pending=false;
+    if(this.autoConfirm===setting)cx.notify();
+   }
+  });
+ }
+ autoConfirmRow(setting,t){
+  const enabled=setting.enabled===true, label='Auto-confirm safe commands';
+  const row=h_flex().gap(6).px(8).py(5).items_center().flex_none().rounded(7).bg(t.background)
+   .tooltip(setting.error || 'Applies to Work and Studio in '+setting.stream)
+   .child(div().flex_1().min_w(0).text_size(11).child(label));
+  if(setting.error)return row.child(button('auto-confirm-retry','Retry',(_e,cx)=>this.autoConfirmRequest(setting,'status',cx),{icon:'refresh'}));
+  if(setting.enabled==null)return row.child(caption('Checking…'));
+  return row.child(Switch.new('stream-auto-confirm').checked(enabled).disabled(setting.pending)
+   .on_change((next,cx)=>{this.autoConfirmRequest(setting,next?'on':'off',cx);cx.notify();})
+   .h_flex().items_center().flex_none().gap(5).py(3).cursor_pointer().opacity(setting.pending ? 0.6 : 1)
+   .child(div().text_size(10).text_color(t.muted).child(enabled?'On':'Off'))
+   .child(h_flex().items_center().p(2).w(28).h(16).rounded(8).bg(enabled?'#168366':t.muted)
+    .when(enabled,e=>e.justify_end()).child(div().size(12).rounded(6).bg('#ffffff'))));
+ }
  init(_p,cx){this.agentDetails={};this.key=null;this.data=null;this.services=null;this.git='';this.providers=null;this.codexData=null;this.accountBusy=false;this.accountMessage='';this.accountAddress=null;this.busy=false;this.error='';cx.timer.every(30000,cx=>this.refresh(cx));}
- refresh(cx,force=false){const c=scopedLocation(),tab=(shared(INFO)||{})[props()?.lane];if(!c||this.busy||(!force&&!tab))return;this.busy=true;const lead=leadFor(terminals(),c),key=c.key,requestKey=this.key;const current=()=>this.key===requestKey&&scopedLocation()?.key===key;
+ refresh(cx,force=false){const c=scopedLocation(),tab=(shared(INFO)||{})[props()?.lane];
+ if(tab==='agents' && force)this.autoConfirmRequest(this.autoConfirm,'status',cx);
+ if(!c||this.busy||!tab)return;this.busy=true;const lead=leadFor(terminals(),c),key=c.key,requestKey=this.key;const current=()=>this.key===requestKey&&scopedLocation()?.key===key;
  cx.spawn(async cx=>{try{
   if(tab==='agents'){
    const rows=scopedAgents(terminals(),c);const results=await Promise.allSettled(rows.map(async row=>{const r=await exec('repo-panel.py',['metadata',row.address.split('/').pop()],{cwd:row.labels?.['repo-tools.checkout']||row.cwd,on:c.on});return [row.address,r.code?{note:'Metadata unavailable'}:JSON.parse(r.stdout)];}));
@@ -46,12 +85,21 @@ export default class Info extends View {
    else {this.accountAddress=null;this.accountMessage=out.message||'Account settings updated.';notify({title:out.connected?'Account connected':'Provider settings',body:this.accountMessage,level:'success'});}
   }catch(e){this.accountMessage=String(e)+' · On JumpBox: '+(provider==='claude'?'claude auth login':provider==='cursor'?'cursor-agent login':provider==='codex'?'codex login':'gemini');notify({title:'Account setup needs attention',body:String(e),level:'warning'});}finally{this.accountBusy=false;this.refresh(cx,true);cx.notify();}});
  }
- render(cx){const c=scopedLocation(),t=theme(),lane=props()?.lane,tab=(shared(INFO)||{})[lane]||'agents';const lead=leadFor(terminals(),c),key=c?.key+':'+lead?.address+':'+tab;if(key!==this.key){this.key=key;this.busy=false;this.updated=null;this.data=null;this.error='';this.services=null;this.git='';this.providers=null;this.codexData=null;this.refresh(cx,true);}
+ render(cx){const c=scopedLocation(),t=theme(),lane=props()?.lane,tab=(shared(INFO)||{})[lane];
+ const lead=leadFor(terminals(),c),key=JSON.stringify([c?.key,c?.stream,c?.role,lead?.address,tab]);
+ if(key!==this.key){
+  this.key=key;this.busy=false;this.updated=null;this.data=null;this.error='';this.services=null;this.git='';this.providers=null;this.codexData=null;this.agentDetails={};
+  this.autoConfirm=tab==='agents' && c?.stream && c.cwd && ['work','studio'].includes(c.role)
+   ? {key:c.key,stream:c.stream,enabled:null,pending:false,error:''} : null;
+  this.refresh(cx,true);
+ }
  const colors=palette();
  const card=(title,body)=>v_flex().gap(5).p(10).rounded(9).bg(t.background).border_1().border_color(t.border).child(div().text_size(11).font_semibold().child(title)).child(body);
  let content=v_flex().id('info-scroll').flex_1().min_h(0).overflow_y_scrollbar().p(9).gap(9);
  if(tab==='agents'){
   const rows=scopedAgents(terminals(),c);content=content.child(h_flex().gap(5).flex_wrap().child(badge(rows.filter(r=>state(r)==='working').length+' WORKING',colors.blue)).child(badge(rows.filter(r=>state(r)==='blocked').length+' NEED INPUT',colors.amber))).child(caption('Lead conversation and scoped helpers'));
+  const hasLead=rows.some(r=>r.address===lead?.address);
+  if(this.autoConfirm && !hasLead)content=content.child(this.autoConfirmRow(this.autoConfirm,t));
   for(const {row:r,depth} of agentTree(rows,lead?.address)){
    const status=state(r)||'unknown',role=r.labels?.['repo-tools.role']||(depth?'helper':'agent'),d=this.agentDetails[r.address],ink={error:colors.red,attention:colors.amber,working:colors.blue,done:colors.green,idle:t.muted}[statusKind(r)];
    content=content.child(v_flex().id('info-agent-'+r.address).ml(Math.min(depth,3)*10).gap(4).p(8).rounded(8).bg(t.background).border_1().border_color(depth?t.accent+'40':t.border)
@@ -64,6 +112,8 @@ export default class Info extends View {
      .child(div().flex_none().text_size(10).text_color(colors.violet).child(d?.reasoning||'—').tooltip('Reasoning level · '+(d?.reasoning||'not reported'))))
     .child(div().text_size(10).truncate().text_color(t.muted).tooltip(r.title||c.stream).child(r.title||c.stream))
     .child(caption(activity(r).timing).tooltip(activity(r).detail)));
+   // Keep the switch outside the clickable card so a tap never focuses a terminal.
+   if(this.autoConfirm && r.address===lead?.address)content=content.child(this.autoConfirmRow(this.autoConfirm,t));
   }
   if(!rows.length)content=content.child(caption('No managed agents in this stream.'));
   const flow=(shared('repo.flow-status')||{})[c?.key];if(flow)content=content.child(card((flow.role ? flow.role+' workflow' : 'Workflow')+' · '+flow.state,caption(flow.message)));

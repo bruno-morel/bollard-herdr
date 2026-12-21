@@ -345,7 +345,7 @@ only the rail; Refresh reads current data.
 
 | Card | What it tells you |
 | --- | --- |
-| Agents & progress | Stream agents, activity and available model/reasoning details. Unreported details remain unknown. |
+| Agents & progress | Stream agents, activity, model and reasoning details, and the stream’s auto-confirm switch. Unreported details remain unknown. |
 | Conversation context | Available context-use information for the conversation. Not every provider reports the same data. |
 | Usage & limits | Reported allowance windows, usage meters, reset information and account setup links. |
 | Docker containers | Container state/health, uptime and memory usage/limit when reported. |
@@ -519,7 +519,7 @@ No extra reviewer calls or Claude allowance changes are involved.
 
 ### Auto-confirm safe commands
 
-Open **Actions → Auto-confirm safe commands** in Herdr Desktop or **Information → Agent → Auto-confirm safe commands** on iPhone and iPad. Both update the host setting for that worktree. Work and Studio share it. New worktrees start with it off.
+Open **Information → Agents & progress** in Herdr Desktop or **Information → Agent** on iPhone and iPad. **Auto-confirm safe commands** appears below the lead agent’s details. Both apps update the host setting for that worktree. Work and Studio share it. New worktrees start with it off.
 
 Managed Codex Work and Studio conversations pick up the native shell integration and stream tool on launch or resume. Both read the setting before each operation. Eligible ordinary shell commands run through the same bounded stream executor, including when the phone is disconnected. It supports local file listings and reads, process listings, grep, print-only sed ranges, health checks on a port published by the stream, and public Wikimedia Commons resources and Flickr photo pages saved to ignored scratch files (up to 16 MiB per download).
 
