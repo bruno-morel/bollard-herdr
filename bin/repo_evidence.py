@@ -12,17 +12,18 @@ from repo_test_report import summary
 
 # Deliberately not a blanket docs/ or *.md exception. Fixtures and product
 # documentation outside this small controller-owned set remain test inputs.
-HANDOFF = frozenset((
+ORIGINAL_HANDOFF = frozenset((
     "context.md", "acceptance.md", "implementation.md", "implementation-plan.md",
     "roles/work.md", "roles/studio.md", "review-guide.md", "validation-plan.json",
     "review-input.json", "tests-input.json",
 ))
+HANDOFF = ORIGINAL_HANDOFF | {"brief.md", "decisions.md", "references.md"}
 AGE_LIMIT = 6 * 3600
 
 
-def metadata(rel, stream):
+def metadata(rel, stream, *, legacy=False):
     prefix = "docs/handoffs/" + stream + "/"
-    return rel.startswith(prefix) and rel[len(prefix):] in HANDOFF
+    return rel.startswith(prefix) and rel[len(prefix):] in (ORIGINAL_HANDOFF if legacy else HANDOFF)
 
 
 def command(check):
@@ -31,10 +32,12 @@ def command(check):
     return definition
 
 
-def sensitive(check):
+def sensitive(check, *, legacy=False):
     """Inventory and direct handoff checks also depend on the exact Git snapshot."""
     args = " ".join(check["argv"] + [check.get("cwd", ".")])
-    return bool(re.search(r"\bgit\b|handoffs/|review-input\.json|tests-input\.json|validation-plan\.json", args))
+    if re.search(r"\bgit\b|handoffs/|review-input\.json|tests-input\.json|validation-plan\.json", args):
+        return True
+    return not legacy and any(name in args for name in HANDOFF)
 
 
 def digest(value):
@@ -51,10 +54,46 @@ def settings(root, stream, common):
     return [hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None for p in files]
 
 
-def test_inputs(source, checks, exact):
-    inputs = {x["id"]: digest([source, exact if sensitive(x) else None, command(x)])
+def source_hash(root, stream, common):
+    seed = ["git-tests-v1", str(root.resolve()), "codex/" + stream, settings(root, stream, common)]
+    return hashlib.sha256(json.dumps(seed, sort_keys=True).encode())
+
+
+def compatible_source(root, stream, git, head, current):
+    """Reconstruct a clean v1 index, never infer its contents from a list of edited paths."""
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+        return None
+    try:
+        common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        old = source_hash(root, stream, common)
+        projected = old.copy()
+        entries = []
+        for entry in git(root, "ls-tree", "-rz", head, raw=True).split(b"\0"):
+            if not entry:
+                continue
+            meta, name = entry.split(b"\t", 1)
+            mode, kind, oid = meta.split()
+            rel = os.fsdecode(name)
+            if rel.startswith(("scratch/", f"docs/handoffs/{stream}/reviews/")) or metadata(rel, stream, legacy=True):
+                continue
+            if kind != b"blob":
+                return None
+            entries.append((mode + b" " + oid + b" 0\t" + name, rel))
+        for entry, rel in sorted(entries):
+            old.update(b"INDEX" + entry + b"\0")
+            if not metadata(rel, stream):
+                projected.update(b"INDEX" + entry + b"\0")
+        if projected.hexdigest() == current:
+            return old.hexdigest()
+    except (OSError, RuntimeError, ValueError):
+        pass  # Pruned commit, unavailable worktree, etc. Run the check normally.
+    return None
+
+
+def test_inputs(source, checks, exact, *, legacy=False):
+    inputs = {x["id"]: digest([source, exact if sensitive(x, legacy=legacy) else None, command(x)])
               for x in checks}
-    return dict(algorithm="git-tests-v1", source=source, inputs=inputs,
+    return dict(algorithm="git-tests-v1" if legacy else "git-tests-v2", source=source, inputs=inputs,
                 digest=digest([source, inputs, list(inputs)]))
 
 
@@ -69,9 +108,10 @@ def reusable(row):
 class Receipts:
     """Only the latest attempt per ID can be reused. Workers are mutually exclusive."""
 
-    def __init__(self, runtime, root, fp, fresh, safe):
+    def __init__(self, runtime, root, fp, fresh, safe, *, compatible=None):
         self.file = runtime / "check-receipts.json"
         self.root, self.fp, self.fresh, self.safe = root, fp, fresh, safe
+        self.compatible = compatible
         try:
             rows = json.loads(self.file.read_text())
             self.rows = rows if isinstance(rows, dict) else {}
@@ -93,8 +133,14 @@ class Receipts:
             return None
         try:
             record = self.rows[ident]
-            if record["key"] != self.key(check) or not 0 <= time.time()-record["at"] <= AGE_LIMIT:
+            if not 0 <= time.time()-record["at"] <= AGE_LIMIT:
                 return None
+            if record["key"] != self.key(check):
+                if not self.compatible or sensitive(check):
+                    return None
+                previous = test_inputs(self.compatible, [check], None, legacy=True)
+                if record["key"] != digest([previous["inputs"][ident], command(check)]):
+                    return None
             row = record["result"]
             if (row["id"] != ident or row["argv"] != check["argv"] or row["kind"] != check["kind"]
                     or not reusable(row) or not row["log"].startswith(("scratch/tests/", "scratch/reviews/"))):

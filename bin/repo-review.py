@@ -124,15 +124,27 @@ def load_config(root,stream,base=None):
         d=root if x.get('cwd','.')=='.' else safe(root,x['cwd'])
         if not d.is_dir(): fail('check directory does not exist: '+str(d))
     packet=safe(root,'docs/handoffs/'+stream)
+    handoff={}
     for name in ('acceptance.md','implementation.md'):
         f=safe(root,str(packet.relative_to(root)/name))
-        if not f.is_file() or not f.read_text().strip(): fail('missing handoff source: '+name)
+        if not f.is_file(): fail('missing handoff source: '+name)
+        handoff[name]=f.read_text()
+        if not handoff[name].strip(): fail('missing handoff source: '+name)
+    # Studio embeds the acceptance document verbatim. Other handoffs (e.g.
+    # transferred work) need not use its template or duplicate those headings.
+    implementation=handoff['implementation.md']
+    if (implementation.startswith(f'# Implementation handoff — {stream}\n\nExpected branch: codex/{stream}\n')
+            and 'This document is agent-neutral.' in implementation
+            and '\n---\n' in implementation
+            and '\n\n---\n\n'+handoff['acceptance.md']+'\n\n---\n\n' not in implementation):
+        fail(f'Generated implementation.md is out of date with acceptance.md. Preserve any custom notes, '
+             f'run studio handoff build {stream} and check review-input.json before review.')
     return c
 
 def excluded(rel,stream):
     return rel.startswith('scratch/') or rel.startswith('docs/handoffs/'+stream+'/reviews/')
 
-def fingerprint(root,stream,c,*,tests=False):
+def fingerprint(root,stream,c,*,tests=False,legacy=False):
     """Use Git's stored object IDs for clean files; hash only dirty/untracked bytes.
 
     This is freshness bookkeeping, not a model context payload. Evidence reads
@@ -146,22 +158,22 @@ def fingerprint(root,stream,c,*,tests=False):
     if git(root,'ls-files','--unmerged'): fail('resolve merge conflicts before reviewing')
     if tests:
         common=Path(git(root,'rev-parse','--path-format=absolute','--git-common-dir'))
-        seed=['git-tests-v1',str(root.resolve()),branch,E.settings(root,stream,common)]
+        h=E.source_hash(root,stream,common)
     else:
         seed=['git-source-v2',head,base,merge,c]
-    h=hashlib.sha256(json.dumps(seed,sort_keys=True).encode())
+        h=hashlib.sha256(json.dumps(seed,sort_keys=True).encode())
     entries=git(root,'ls-files','--stage','-z',raw=True).split(b'\0')
     for entry in sorted(x for x in entries if x):
         meta,name=entry.split(b'\t',1)
         if excluded(os.fsdecode(name),stream): continue
         if meta.startswith(b'160000 '): fail('submodule-aware reviews are not supported yet; review is incomplete')
-        if tests and E.metadata(os.fsdecode(name),stream): continue
+        if tests and E.metadata(os.fsdecode(name),stream,legacy=legacy): continue
         h.update(b'INDEX'+entry+b'\0')
     dirty=git(root,'diff','--no-ext-diff','--no-textconv','--name-only','-z','--',raw=True)
     untracked=git(root,'ls-files','--others','--exclude-standard','-z',raw=True)
     for name in sorted(set((dirty+untracked).split(b'\0'))-{b''}):
         rel=os.fsdecode(name)
-        if excluded(rel,stream) or (tests and E.metadata(rel,stream)): continue
+        if excluded(rel,stream) or (tests and E.metadata(rel,stream,legacy=legacy)): continue
         if Path(rel).parent!=Path('.'): safe(root,str(Path(rel).parent))
         p=root/rel;h.update(b'WORKTREE'+name+b'\0')
         try: st=p.lstat()
@@ -176,9 +188,9 @@ def fingerprint(root,stream,c,*,tests=False):
             fail('source changed while checking freshness; try again')
     if tests:
         exact=None
-        if any(E.sensitive(x) for x in c['checks']):
+        if any(E.sensitive(x,legacy=legacy) for x in c['checks']):
             exact=fingerprint(root,stream,{'base':'HEAD'})['digest']
-        return E.test_inputs(h.hexdigest(),c['checks'],exact)
+        return E.test_inputs(h.hexdigest(),c['checks'],exact,legacy=legacy)
     fp={'algorithm':'git-source-v2','digest':h.hexdigest(),'head':head,'base':base,'merge_base':merge,'branch':branch}
     if c.get('criteria'):
         linked=packet_builder.linked_evidence(root,stream,git,safe)
@@ -274,6 +286,33 @@ def release_plan(root,stream,runtime,c):
     tests=runtime.parents[2]/'tests'/key/stream
     return gate.review_plan((root,stream,tests,runtime,config_path(root,stream).parent,key),c)
 
+def unresolved_criteria(config,result):
+    """Missing, duplicate and empty evidence must also be visible to the lead."""
+    rows=result.get('criteria',[])
+    missing=[]
+    for criterion in config.get('criteria',[]):
+        ident=criterion['id']
+        matches=[row for row in rows if row.get('id')==ident]
+        if len(matches)!=1 or matches[0].get('status')!='pass' or len(matches[0].get('evidence','').strip())<15:
+            missing.append(ident)
+    return missing
+
+def incomplete_reason(config,result):
+    missing=unresolved_criteria(config,result)
+    coverage=('Unverified criteria: '+', '.join(missing)+'. ') if missing else ''
+    return coverage+' '.join(result.get('summary','').split())[:500]
+
+def prior_test_head(state):
+    if (state.get('test_fingerprint') or {}).get('algorithm')=='git-tests-v1':
+        return (state.get('fingerprint') or {}).get('head')
+    return state.get('legacy_test_head')
+
+def review_receipts(tests,root,stream,test_fp,fresh,head):
+    compatible=None
+    if head and not fresh:
+        compatible=E.compatible_source(root,stream,git,head,test_fp['source'])
+    return E.Receipts(tests,root,test_fp,fresh,safe,compatible=compatible)
+
 def preflight(root,stream,runtime):
     """Pure preview. No locks, credentials, agents, checks or receipt updates."""
     preview={}
@@ -281,13 +320,14 @@ def preflight(root,stream,runtime):
         c=load_config(root,stream)
         fp=fingerprint(root,stream,c)
         tests=runtime.parents[2]/'tests'/runtime.parent.name/stream
-        cache=E.Receipts(tests,root,fingerprint(root,stream,c,tests=True),False,safe)
+        previous=read(runtime/'state.json',{})
+        cache=review_receipts(tests,root,stream,fingerprint(root,stream,c,tests=True),False,prior_test_head(previous))
         reuse=[]; run_checks=[]
         for check_def in c['checks']:
             (reuse if cache.candidate(check_def) else run_checks).append(check_def['id'])
         linked=fp.get('linked_evidence',{})
-        previous=read(runtime/'state.json',{})
-        unresolved=[r['id'] for r in (previous.get('result') or {}).get('criteria',[]) if r.get('status')!='pass']
+        prior=previous.get('result') or previous.get('previous_result')
+        unresolved=unresolved_criteria(c,prior) if prior else []
         groups=[[c['checks'][i]['id'] for i in batch if c['checks'][i]['id'] in run_checks]
                 for batch in runner.groups(root,c['checks'])]
         preview.update(base=fp['merge_base'],linked_evidence=list(linked),reuse=reuse,run=run_checks,
@@ -295,10 +335,14 @@ def preflight(root,stream,runtime):
                        prior_state=previous.get('state','not-reviewed'),prior_unresolved=unresolved,
                        report=previous.get('report'))
         plan=release_plan(root,stream,runtime,c)
+        warnings=[]
+        if unresolved: warnings.append('Previously unverified: '+', '.join(unresolved)+'.')
+        if plan.get('limitations'): warnings.append('Declared limitations: '+' '.join(plan['limitations']))
         return dict(preview,ready=True,plan=plan,
                     message=f"Inputs ready. {len(linked)} linked files verified. "
                             f"{len(reuse)} review checks reusable, {len(run_checks)} to run. "
-                            "This is an input check only. Prior findings still need resolution.")
+                            "This is an input check only. Prior findings still need resolution."
+                            + ''.join(' '+warning for warning in warnings))
     except (RuntimeError,OSError,ValueError) as e:
         return dict(preview,ready=False,message=str(e))
 
@@ -328,6 +372,10 @@ def state_set(runtime,s,**changes):
 
 def snapshot_status(root,stream,runtime):
     s=read(runtime/'state.json',{'state':'not-reviewed','rounds':[]})
+    prior_reason=s.get('reason')
+    if s['state']=='incomplete' and not prior_reason and s.get('result'):
+        prior_reason=incomplete_reason(s.get('config',{}),s['result'])
+        s=dict(s,reason=prior_reason)
     if s.get('state') in ('preflight','reviewing'):
         if time.time()-s.get('heartbeat',0)>90:
             s=dict(s,state='incomplete',reason='Review stopped responding; no approval was recorded.')
@@ -341,16 +389,19 @@ def snapshot_status(root,stream,runtime):
                 s=dict(s,reason=s.get('reason') or 'Incomplete review predates linked evidence checks. Inspect the prior findings before any recheck.')
             elif current!=s['fingerprint']:
                 s=dict(s,state='stale',reason='This report predates the updated Git freshness checks; revalidate before relying on it.' if s['fingerprint'].get('algorithm')!='git-source-v2' else 'Source, tests, requirements or base branch changed since this review.')
+                if current.get('head') and s['fingerprint'].get('head') and current['head']!=s['fingerprint']['head']:
+                    s['reason']=f"Reviewed {s['fingerprint']['head'][:7]}, current {current['head'][:7]}. "+s['reason']
             elif s['state']=='verified' and s.get('review_plan') and release_plan(root,stream,runtime,c)!=s['review_plan']:
                 s=dict(s,state='stale',reason='Release evidence has changed since independent review.')
-            elif s.get('test_fingerprint') and fingerprint(root,stream,c,tests=True)!=s['test_fingerprint']:
+            elif (s.get('test_fingerprint') and
+                  fingerprint(root,stream,c,tests=True,legacy=s['test_fingerprint'].get('algorithm')=='git-tests-v1')!=s['test_fingerprint']):
                 s=dict(s,state='stale',reason='Test environment or check inputs changed since this review.')
         except (RuntimeError,OSError,ValueError) as e: s=dict(s,state='stale',reason=str(e))
     if s.get('state') == 'stale':
         recorded=read(runtime/'state.json',{})
         s['previous_state']=recorded.get('state')
-        if recorded.get('reason') and recorded.get('reason') != s.get('reason'):
-            s=dict(s,reason=s['reason']+' Previous attempt: '+recorded['reason'])
+        if prior_reason and prior_reason!=s.get('reason'):
+            s=dict(s,reason=s['reason']+' Previous attempt: '+prior_reason)
     s=dict(s,title=STATES.get(s['state'],s['state']),stream=stream,root=str(root),remaining=None,review_policy='subscription',automatic_review_limit=4)
     report=s.get('report')
     if report:
@@ -431,7 +482,7 @@ Never invent evidence. Missing environment, manual/browser verification or budge
 Verified requires every acceptance criterion demonstrated, meaningful checks, no unresolved findings and no material limitations.
 Do not claim 100% correctness. Report verified only for this recorded version and scope.
 Plan coverage across all criteria before investigating any one finding. Inspect the implementation and assertions even when the approved comparison base already contains part of the feature. Use read_file with contains for literal matches and nearby lines in long files. Batch independent reads. Check linked evidence before reporting it missing. Cite code and checks for each criterion, and list specific unreviewed paths for follow-up.
-Stay concise: inspect relevant files and dependencies, not the whole repository. Use at most 24 agent turns. Read the required guidance and handoff first. Reserve your final turns for the structured verdict; stop early when evidence is sufficient.
+Use at most 24 agent turns. Read required guidance and handoff, then inspect source and test assertions immediately. A missing device check, stale note or other blocker prevents sign-off but must not end source review. Assess all remaining criteria independently. Separate observed code defects, missing proof and uninspected changes. Return one row for every current criterion, even on incomplete. Reserve final turns for the verdict.
 '''
 
 def verdict(result,c,evidence):
@@ -443,8 +494,7 @@ def verdict(result,c,evidence):
     if result['verdict']!='verified': return result['verdict']
     rows=result.get('criteria')
     if not isinstance(rows,list) or len(rows)!=len(c['criteria']): return 'incomplete'
-    if {r.get('id') for r in rows if isinstance(r,dict)}!={r['id'] for r in c['criteria']}: return 'incomplete'
-    if any(not isinstance(r,dict) or r.get('status')!='pass' or not isinstance(r.get('evidence'),str) or len(r['evidence'].strip())<15 for r in rows): return 'incomplete'
+    if unresolved_criteria(c,result): return 'incomplete'
     if result.get('requirements_covered') is not True or result.get('tests_meaningful') is not True: return 'changes-required'
     if result.get('findings')!=[] or result.get('limitations')!=[]: return 'changes-required'
     if not evidence or any(x['exit_code']!=0 for x in evidence): return 'changes-required'
@@ -457,7 +507,7 @@ def mcp(job):
     linked={**job['fingerprint'].get('linked_evidence',{}),**job.get('review_plan',{}).get('logs',{})}
     def charge(text):
         nonlocal used
-        if used+len(text)>220000: fail('review reading budget reached; return incomplete if evidence is insufficient')
+        if used+len(text)>packet_builder.READ_CHARS: fail('review reading budget reached; return incomplete if evidence is insufficient')
         used+=len(text)
         return text
     def handle(name,args):
@@ -552,7 +602,7 @@ def worker(runtime,token):
             tests=runtime.parents[2]/'tests'/runtime.parent.name/stream
             test_fp=fingerprint(root,stream,c,tests=True)
             s['test_fingerprint']=test_fp
-            receipts=E.Receipts(tests,root,test_fp,s.get('fresh',False),safe)
+            receipts=review_receipts(tests,root,stream,test_fp,s.get('fresh',False),s.get('legacy_test_head'))
             def progress(active,waiting):
                 phase='Waiting for host validation capacity' if waiting else 'Checking '+', '.join(active)
                 state_set(runtime,s,checks=evidence,heartbeat=time.time(),**({'phase':phase} if active or waiting else {}))
@@ -605,6 +655,8 @@ def worker(runtime,token):
                 state=verdict(result,c,evidence)
                 if not isinstance(result,dict) or not isinstance(result.get('summary'),str) or not result.get('summary','').strip() or not isinstance(result.get('criteria'),list) or not all(isinstance(x,dict) and all(isinstance(x.get(k),str) for k in ('id','status','evidence')) for x in result.get('criteria',[])) or not all(isinstance(result.get(k),list) and all(isinstance(x,str) for x in result[k]) for k in ('findings','limitations')):
                     result={}; state='incomplete'; reason='Reviewer returned an incomplete or invalid review record.'
+                if state=='incomplete' and result:
+                    reason=incomplete_reason(c,result)
                 if (fingerprint(root,stream,load_config(root,stream))!=s['fingerprint']
                         or fingerprint(root,stream,c,tests=True)!=test_fp
                         or release_plan(root,stream,runtime,c)!=s.get('review_plan',{})):
@@ -613,7 +665,11 @@ def worker(runtime,token):
         rel='docs/handoffs/'+stream+'/reviews/'+s['cycle']+'/round-'+str(s['attempt'])+'.md'
         report=safe(root,rel); report.parent.mkdir(parents=True,exist_ok=True)
         lines=['# Independent feature review','',STATES[state],'',f'Reviewed at: {now()}',f'Commit: {s["fingerprint"]["head"]}',f'Source fingerprint: {s["fingerprint"]["digest"]}',
-               f'Reviewer: {reviewer}', f'Review calls recorded this cycle: {s["calls"]}','',reason or result.get('summary','No complete independent verdict.'),'','## Acceptance evidence','']
+               f'Reviewer: {reviewer}', f'Review calls recorded this cycle: {s["calls"]}','']
+        if reason: lines.extend([reason,''])
+        if result.get('summary') and ' '.join(result['summary'].split()) not in reason:
+            lines.extend([result['summary'],''])
+        lines+=['## Acceptance evidence','']
         for x in result.get('criteria',[]): lines.append('- '+x['id']+': '+x['status']+' — '+x['evidence'])
         lines+=['','## Checks','']
         for x in evidence: lines.append('- '+x['id']+(' (reused from '+x['reused_from']+')' if x.get('reused_from') else '')+': exit '+str(x['exit_code'])+'; `'+x['log']+'` (SHA-256 '+x['sha256']+')')
@@ -656,7 +712,7 @@ def launch(root,stream,runtime,packet,key,args):
         attempt=len(s.get('rounds',[]))+1; token=uuid.uuid4().hex
         artifacts=safe(root,'scratch/reviews/'+s['cycle']+'/attempt-'+str(attempt)+'-'+token[:6]); artifacts.mkdir(parents=True)
         s=dict(s,review_plan=plan,fresh=getattr(args,'fresh',False),reviewer=reviewer,implemented_by=implementer,state='preflight',phase='Queued checks',root=str(root),stream=stream,config=c,fingerprint=fp,
-               test_fingerprint=None,previous_result=s.get('result') or s.get('previous_result'),artifacts=str(artifacts),token=token,attempt=attempt,heartbeat=time.time(),reason='',report=None,result=None,checks=[])
+               legacy_test_head=prior_test_head(s),test_fingerprint=None,previous_result=s.get('result') or s.get('previous_result'),artifacts=str(artifacts),token=token,attempt=attempt,heartbeat=time.time(),reason='',report=None,result=None,checks=[])
         write(runtime/'job.json',s); write(runtime/'state.json',s)
         try:
             rows=json.loads(run(['hc','ls','--all','--json'],capture_output=True,text=True,timeout=15).stdout).get('terminals',[])

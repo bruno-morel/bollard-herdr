@@ -402,6 +402,27 @@ class ReviewFailureDetails(WorkerFixture):
         self.assertEqual(status['state'],'stale')
         self.assertIn('Browser timed out; cleanup denied',status['reason'])
 
+    def test_early_exit_identifies_missing_rows_in_report_and_stale_status(self):
+        self.result.update(verdict="incomplete", summary="Device proof missing. Patch unread.", criteria=[])
+        state = self.run_worker()
+        self.assertEqual(state["state"], "incomplete")
+        self.assertEqual(state["calls"], 1)
+        self.assertIn("Unverified criteria: AC1", state["reason"])
+        self.assertIn("Patch unread", (self.root / state["report"]).read_text())
+        # Older workers only stored the summary in the structured result.
+        R.write(self.runtime / "state.json", dict(state, reason=""))
+        R.fingerprint.return_value = dict(self.fp, head="changed")
+        status = R.snapshot_status(self.root, "demo", self.runtime)
+        self.assertEqual(status["state"], "stale")
+        for fragment in ("abc", "changed", "AC1", "Patch unread"):
+            self.assertIn(fragment, status["reason"])
+
+    def test_missing_rows_cannot_be_signed_off(self):
+        self.result["criteria"] = []
+        state = self.run_worker()
+        self.assertEqual(state["state"], "incomplete")
+        self.assertIn("AC1", state["reason"])
+
     def test_large_diff_is_indexed_losslessly_in_one_bounded_review(self):
         diff = "diff --git a/one b/one\n+" + "é"*600000 + "\ndiff --git a/end b/end\n+end\n"
         with patch.object(R, "git", side_effect=lambda *a,**k: diff.encode() if k.get("raw") else "?? new.txt"):

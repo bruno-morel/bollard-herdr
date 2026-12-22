@@ -143,6 +143,92 @@ class Release(unittest.TestCase):
         (self.docs / "context.md").write_text("Update")
         self.assertEqual(T.snapshot(self.ctx)["state"], "stale")
 
+    def test_generated_handoff_drift_stops_before_checks_and_rebuild_restores_preflight(self):
+        agent = module("repo-agent")
+        for name in ("brief", "decisions", "references"):
+            (self.docs / (name + ".md")).write_text(name + "\n")
+        acceptance = self.docs / "acceptance.md"
+        acceptance.write_text("# Acceptance criteria\n\n- AC1. Existing requirement\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            agent.build(self.root, "demo")
+        self.assertTrue(R.preflight(self.root, "demo", self.review)["ready"])
+        acceptance.write_text(acceptance.read_text() + "\n---\n\n- AC2. Confirm persistence\n")
+        with patch.object(R, "fingerprint", side_effect=AssertionError("must stop before checks")):
+            preview = R.preflight(self.root, "demo", self.review)
+        self.assertFalse(preview["ready"])
+        self.assertIn("studio handoff build demo", preview["message"])
+        self.assertFalse(self.review.exists())
+        with contextlib.redirect_stdout(io.StringIO()):
+            agent.build(self.root, "demo")
+        self.assertTrue(R.preflight(self.root, "demo", self.review)["ready"])
+
+    def test_existing_pass_and_verdict_keep_original_inputs_across_upgrade(self):
+        (self.docs / "brief.md").write_text("Original")
+        self.commit()
+        original = R.fingerprint(self.root, "demo", self.config, tests=True, legacy=True)
+        self.assertEqual(original["algorithm"], "git-tests-v1")
+        self.assertNotEqual(original["source"], self.fp()["source"])
+        R.write(self.tests / "state.json", dict(state="passed", fingerprint=original))
+        R.write(self.review / "state.json", dict(state="verified", test_fingerprint=original,
+                fingerprint=R.fingerprint(self.root, "demo", self.config)))
+        self.assertEqual(T.recorded_run(self.ctx)["state"], "passed")
+        self.assertEqual(R.snapshot_status(self.root, "demo", self.review)["state"], "verified")
+        (self.docs / "brief.md").write_text("Updated")
+        self.assertEqual(T.recorded_run(self.ctx)["state"], "stale")
+        self.assertEqual(R.snapshot_status(self.root, "demo", self.review)["state"], "stale")
+
+    def test_handoff_edit_reuses_application_check_only(self):
+        checks = [self.check, dict(id="notes", kind="static", argv=["cat", "brief.md"]),
+                  dict(id="inventory", kind="static", argv=["git", "ls-files"])]
+        self.config["checks"] = checks
+        R.write(self.docs / "review-input.json", self.config)
+        self.receipts().publish(checks, [self.result(x) for x in checks])
+        for name in ("brief.md", "decisions.md", "references.md"):
+            (self.docs / name).write_text("Updated planning notes")
+        self.commit()
+        preview = R.preflight(self.root, "demo", self.review)
+        self.assertEqual(preview["reuse"], ["browser"])
+        self.assertEqual(preview["run"], ["notes", "inventory"])
+
+    def test_first_follow_up_after_upgrade_proves_old_inputs_before_reuse(self):
+        inventory = dict(id="files", kind="static", argv=["git", "diff", "--stat", "main"])
+        notes = dict(id="notes", kind="static", argv=["cat", "brief.md"])
+        checks = [self.check, inventory, notes]
+        self.config["checks"] = checks
+        R.write(self.docs / "review-input.json", self.config)
+        (self.docs / "brief.md").write_text("Original")
+        self.commit()
+        old = R.fingerprint(self.root, "demo", self.config, tests=True, legacy=True)
+        head = R.git(self.root, "rev-parse", "HEAD")
+        R.write(self.review / "state.json", dict(state="incomplete", fingerprint={"head": head},
+                test_fingerprint=old, result={"summary": "Early exit", "criteria": []}))
+        cache = E.Receipts(self.tests, self.root, old, False, R.safe)
+        cache.publish(checks, [self.result(x) for x in checks])
+        before = cache.file.read_bytes()
+        (self.docs / "brief.md").write_text("Revised")
+        self.commit()
+        def preview():
+            return R.preflight(self.root, "demo", self.review)
+        plan = preview()
+        self.assertEqual(plan["reuse"], ["browser"])
+        self.assertEqual(plan["run"], ["files", "notes"])
+        self.assertEqual(plan["prior_unresolved"], ["c"])
+        for fresh, expected in ((True, False), (False, True)):
+            receipts = R.review_receipts(self.tests, self.root, "demo", self.fp(), fresh, head)
+            self.assertEqual(bool(receipts.candidate(self.check)), expected)
+            self.assertIsNone(receipts.candidate(dict(self.check, timeout=8)))
+        self.assertEqual(before, cache.file.read_bytes())
+        with patch.object(E.time, "time", return_value=E.time.time()+E.AGE_LIMIT+1):
+            self.assertEqual(preview()["reuse"], [])
+        for path in (self.root/".env", self.root/"untracked", self.src):
+            path.write_text("changed")
+            self.assertEqual(preview()["reuse"], [], path)
+            path.unlink()
+        self.src.write_text("original\n")
+        self.assertEqual(preview()["reuse"], ["browser"])
+        (self.logs / "browser.log").write_text("changed")
+        self.assertEqual(preview()["reuse"], [])
+
     def test_retry_keeps_only_unchanged_successes_and_copies_logs(self):
         inventory = dict(id="files", kind="static", argv=["git", "diff", "--stat", "main"])
         failing = dict(id="unit", kind="unit", argv=["npm", "run", "unit"])
@@ -360,3 +446,28 @@ class Release(unittest.TestCase):
         self.assertIn(str(log.relative_to(self.root)), prompt)
         self.assertIn("patch-000001.txt", pages)
         self.assertLessEqual(len(prompt.encode()), packet.INLINE_BYTES)
+
+    def test_large_release_balances_inline_code_and_tests_and_preserves_all_changes(self):
+        self.src.write_text("new behavior é\n" * 5500 + "last code change\n")
+        spec = self.root / "tests/app.spec.ts"
+        spec.parent.mkdir()
+        spec.write_text("expect(value).toBe(true)\n" * 4100 + "final assertion\n")
+        self.git("add", ".")
+        fp = R.fingerprint(self.root, "demo", self.config)
+        prompt, manifest = packet.build(self.root, "demo", fp, self.config["criteria"], [],
+            None, self.dest, R.RULES, R.git, {"standalone_checks": ["https-browser"]})
+        self.assertIn("hash-validated logs: https-browser", prompt)
+        self.assertIn("+new behavior é\n", prompt)
+        self.assertIn("+expect(value).toBe(true)\n", prompt)
+        self.assertLessEqual(len(prompt.encode()), packet.INLINE_BYTES)
+        def joined(kind):
+            return "".join(packet.read_page(self.dest / name, manifest[name])
+                           for name in sorted(manifest) if name.startswith(kind + "-"))
+        self.assertIn("+last code change", joined("source"))
+        self.assertIn("+final assertion", joined("tests"))
+        self.assertLess(len(joined("source") + joined("tests")), packet.READ_CHARS)
+        self.assertEqual(joined("patch"), R.git(self.root, "diff", "--no-color", "main", raw=True).decode())
+        name = "tests-000001.txt"
+        (self.dest / name).write_text("forged")
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            packet.read_page(self.dest / name, manifest[name])

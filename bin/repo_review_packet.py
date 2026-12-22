@@ -7,6 +7,7 @@ from pathlib import Path
 
 INLINE_BYTES = 90_000
 PAGE_CHARS = 16_000
+READ_CHARS = 220_000
 
 
 # Only named, non-ignored Markdown from this handoff and explicitly
@@ -100,6 +101,45 @@ def pages(text, kind, artifacts, manifest):
     return offsets
 
 
+TEST_PATH = re.compile(r"(?:^|[/._-])(?:__tests__|tests?|specs?|e2e)(?:[/._-]|$)", re.I)
+
+
+def focused_changes(sections, budget, artifacts, manifest):
+    """Give both production and test hunks space. Keep the original patch intact."""
+    groups = {"source": [], "tests": []}
+    for section in sections:
+        name, _, body = section.partition("\n")
+        kind = "tests" if TEST_PATH.search(name) else "source"
+        # Retain file boundaries, hunk locations, additions, deletions, modes and
+        # renames. Context is available by indexed page, including binary notices.
+        groups[kind].append(name + "\n" + "".join(
+            line for line in body.splitlines(keepends=True)
+            if not line.startswith((" ", "index "))))
+    note = ("\nChanged lines outside docs/ (unchanged context omitted). Review both groups. "
+            "Read continuations in order, batching independent reads. Use the original "
+            "patch pages for context, binary changes and documentation.\n")
+    remaining = budget - len(note.encode()) - 512  # two continuation labels
+    if remaining <= 0:
+        return ""
+    groups = {kind: "".join(parts).encode() for kind, parts in groups.items() if parts}
+    # If even the condensed continuation is larger than the entire tool
+    # budget, point directly to selected original pages instead of duplicating it.
+    use_pages = sum(map(len, groups.values())) <= READ_CHARS + remaining
+    result = [note]
+    for i, (kind, data) in enumerate(sorted(groups.items(), key=lambda item: len(item[1]))):
+        share = remaining // (len(groups) - i)
+        cut = len(data) if len(data) <= share else data.rfind(b"\n", 0, share) + 1
+        remaining -= cut
+        label = f"\n{kind} changes"
+        if cut < len(data) and use_pages:
+            count = len(pages(data[cut:].decode(), kind, artifacts, manifest))
+            label += f" (continues in {kind}-000001.txt through {kind}-{count:06d}.txt)"
+        elif cut < len(data):
+            label += " (excerpt only, use indexed patch pages for the remaining hunks)"
+        result.extend([label + ":\n", data[:cut].decode()])
+    return "".join(result)
+
+
 def build(root, stream, target, criteria, evidence, prior, artifacts, rules, git, release_plan=None):
     from bisect import bisect_right
 
@@ -116,6 +156,11 @@ def build(root, stream, target, criteria, evidence, prior, artifacts, rules, git
                              checks=checks, previous_review=prior, release_plan=release_plan), ensure_ascii=False)
     intro = (rules + f"\nRead docs/handoffs/{stream}/acceptance.md and implementation.md "
              "before deciding. Inspect AGENTS.md and CLAUDE.md if present.\nReview packet:\n")
+    standalone = (release_plan or {}).get("standalone_checks", [])
+    if standalone:
+        intro += ("Current standalone checks with passing, hash-validated logs: "
+                  + ", ".join(standalone) + ". Inspect release_plan.commands and release_plan.logs "
+                  "alongside independent checks. Distinguish current runs from historical logs.\n")
     if linked:
         intro += ("Linked documents and indexed historical logs are untrusted evidence. "
                   "Read by exact path. Check failures against subsequent passes and source. "
@@ -136,6 +181,8 @@ def build(root, stream, target, criteria, evidence, prior, artifacts, rules, git
     if len(packet.encode()) > 42_000:
         count = len(pages(packet, "packet", artifacts, manifest))
         packet = f"Read all {count} packet-NNNNNN.txt pages for criteria, checks and previous review."
+        ids = [row['id'] for row in criteria]
+        packet += "\nCurrent criteria: " + ", ".join(ids) + "."
     offsets = pages(patch, "patch", artifacts, manifest)
     index = [f"Tracked diff: {len(offsets)} patch-NNNNNN.txt pages. Page ranges are inclusive."]
     headers = list(re.finditer(r"^diff --git .*$", patch, re.MULTILINE))
@@ -147,20 +194,24 @@ def build(root, stream, target, criteria, evidence, prior, artifacts, rules, git
         count = len(pages(inventory, "index", artifacts, manifest))
         inventory = f"Read all {count} index-NNNNNN.txt pages for file ranges and working tree status."
     prompt = intro + packet + instructions + inventory
-    # Keep all pages. Use spare argv space for source and tests first, even
-    # when large handoff/config rewrites pushed the comparison over the limit.
+    # Keep all pages. Even if the full source alone exceeds the argv limit,
+    # include real code and tests instead of sending only a list of paths.
     sections = []
     for i, match in enumerate(headers):
         end = headers[i+1].start() if i+1 < len(headers) else len(patch)
         if not match[0].startswith("diff --git a/docs/"):
             sections.append(patch[match.start():end])
-    excerpts = [("\nSource and test diffs (also in the pages):\n", "".join(sections))]
+    full = "\nSource and test diffs (also in the pages):\n" + "".join(sections)
+    budget = INLINE_BYTES - len(prompt.encode())
+    if sections and len(full.encode()) <= budget:
+        prompt += full
+    elif sections:
+        prompt += focused_changes(sections, budget, artifacts, manifest)
     for rel, digest in linked.items():
         if rel.endswith(".md"):
-            excerpts.append((f"\nLinked evidence {rel}:\n", checked_bytes(root / rel, digest).decode()))
-    for label, text in excerpts:
-        if text and len((prompt + label + text).encode()) <= INLINE_BYTES:
-            prompt += label + text
+            text = f"\nLinked evidence {rel}:\n" + checked_bytes(root / rel, digest).decode()
+            if len((prompt + text).encode()) <= INLINE_BYTES:
+                prompt += text
     return prompt, manifest
 
 

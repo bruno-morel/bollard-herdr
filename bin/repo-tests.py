@@ -63,6 +63,15 @@ def validate_checks(root,c):
 def fingerprint(root,stream,c):
     # Test reruns send no source to a model; use Git-backed freshness checks.
     return R.fingerprint(root,stream,c,tests=True)
+
+def recorded_inputs(root,stream,c,previous):
+    """Verify previously saved runs under their original freshness rules."""
+    if previous.get('algorithm')=='git-source-v2':
+        return R.fingerprint(root,stream,c)
+    if previous.get('algorithm')=='git-tests-v1':
+        return R.fingerprint(root,stream,c,tests=True,legacy=True)
+    return fingerprint(root,stream,c)
+
 def active_guard(root,stream,review,key):
     rs=R.read(review/'state.json',{})
     if rs.get('state') in ('preflight','reviewing'):fail('Review is active; wait for its checks to finish')
@@ -220,7 +229,7 @@ def recorded_run(ctx):
         if previous and s['state'] not in ('queued','preparing','running'):
             # Old receipts had no test-only digest. Never infer what they tested.
             legacy=previous.get('algorithm')=='git-source-v2'
-            current=R.fingerprint(root,stream,c) if legacy else fingerprint(root,stream,c)
+            current=recorded_inputs(root,stream,c,previous)
             if current!=previous:
                 s['state']='stale'
                 changed=[ident for ident,key in current.get('inputs',{}).items()
@@ -283,8 +292,7 @@ def worker(stream,token):
         try:
             active_guard(root,stream,review,key)
             c,_=config(root,stream)
-            requested=R.fingerprint if s['fingerprint'].get('algorithm')=='git-source-v2' else fingerprint
-            if requested(root,stream,c)!=s['fingerprint']:fail('Files changed after test request; rerun against the current version')
+            if recorded_inputs(root,stream,c,s['fingerprint'])!=s['fingerprint']:fail('Files changed after test request; rerun against the current version')
             R.scratch(root)
             # Adding scratch exclusion can change .gitignore. Capture the actual version that runs.
             s['fingerprint']=fingerprint(root,stream,c)

@@ -70,8 +70,18 @@ No configured checks? Define them first; an empty list isn't a passing test suit
 Keep the agreed base branch. Large comparisons go into numbered pages under
 the current review's ignored artifact directory. The file index points to the
 original hunks, including deleted files. The reviewer also gets working tree
-status and must inspect untracked changes. One review still has one bounded
-reviewer call. Insufficient coverage leaves the verdict incomplete.
+status and must inspect untracked changes. When code and tests exceed the
+prompt budget, both get space up front. Numbered continuations contain changed
+lines without unchanged context. The original patch pages remain available
+for context. One review still has one bounded reviewer call. Missing device
+evidence blocks sign-off while the reviewer assesses the other criteria.
+
+Use `work review my-feature --preflight` before starting. It lists earlier
+coverage gaps and declared limitations without launching checks or a reviewer.
+When a Studio-generated handoff contains outdated acceptance criteria, preserve
+any custom notes, run `studio handoff build my-feature` and check the updated
+scope against `review-input.json`. An incomplete review remains visible in
+`--status` even after a new commit makes it stale.
 
 Tests and Review share recent passing checks in the same stream. Keep the same
 check ID, kind, arguments, working directory and timeout in both input files.
@@ -82,10 +92,12 @@ A retry runs the missing, changed or failed checks. An older pass cannot
 replace a failed attempt. Existing pre-upgrade runs keep their original
 freshness rules until a new run records per-check evidence.
 
-Editing this stream's handoff notes, criteria or validation plan does not
+Editing this stream's brief, decisions, references, criteria or validation plan does not
 invalidate ordinary application tests. Git inventory and handoff checks also
 track the exact checkout. Source, fixtures, lockfiles and other documentation
 remain in scope. A change to acceptance still needs a new independent verdict.
+For older receipts, review can reuse a passing command only when it can prove
+the original inputs still match. Reuse never extends the six-hour lifetime.
 The automatic workflow stops if a repair repeats an earlier candidate and
 remains bounded at four rounds. Explicit follow-ups remain available.
 
