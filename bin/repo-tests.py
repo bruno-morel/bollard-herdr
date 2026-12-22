@@ -320,6 +320,8 @@ def worker(stream,token):
             receipts.publish(c['checks'],s['results'],after)
             if after!=s['fingerprint']:
                 s.update(state='stale',message='Test inputs changed during the run. Refresh affected checks.')
+            elif any(x['id']==R.ios.CHECK and x.get('runner_error') for x in s['results']):
+                s.update(state='incomplete',message=next(x['runner_error'] for x in s['results'] if x['id']==R.ios.CHECK))
             else:
                 reused=sum(bool(x.get('reused_from')) for x in s['results'])
                 s['message']=f'Configured checks finished ({reused} reused). This is not independent review or full feature verification.'

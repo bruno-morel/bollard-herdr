@@ -131,6 +131,15 @@ class WorkerFixture(unittest.TestCase):
 
 
 class ReviewWorker(WorkerFixture):
+    def test_unavailable_simulator_blocks_without_model_or_automatic_app_repair(self):
+        self.config["checks"].append(dict(id=R.ios.CHECK, kind="e2e", timeout=3,
+            argv=[sys.executable, "-c", "print('Host busy'); raise SystemExit(75)"]))
+        state = self.run_worker()
+        self.assertEqual(state["state"], "incomplete")
+        self.assertIn("Host busy", state["reason"])
+        self.assertEqual(self.model_argv, [])
+        self.assertEqual(state["calls"], 0)
+
     def test_protected_demo_changes_scope_only_and_never_rewrites_an_incomplete_verdict(self):
         plan = dict(target=R.demo.DEMO, accepted_device_limits=R.demo.ACCEPTED,
                     acceptance_record="decision.md", limitations=[])

@@ -18,6 +18,7 @@ import uuid
 HERE = Path(__file__).resolve()
 SCRIPT = HERE.with_name("repo_ios_safari.js")
 CHECK = "bollard-ios-safari"
+UNAVAILABLE = 75
 TOPIC = re.compile(r"\b(?:iOS|iPhone|iPad(?:OS)?|mobile Safari|PWA|Apple installation|Add to Home Screen)\b", re.I)
 TENANTS = ("tengays", "tenhumans", "tenlez")
 
@@ -35,12 +36,22 @@ def settings():
     return value
 
 
+def configured_checkout(root, profile):
+    # Git stores the path used when adding the worktree. On case-insensitive
+    # APFS, getcwd() can return a different spelling of that same directory.
+    parent = profile.get("worktrees")
+    try:
+        return bool(parent and Path(parent).is_absolute() and root.resolve().parent.samefile(parent))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def configure(root, stream, config, safe):
     """Never persist the generated check into authored handoff files."""
     if any(x["id"] == CHECK for x in config["checks"]):
         raise RuntimeError("Reserved controller check ID: " + CHECK)
     profile = settings()
-    if str(root.resolve().parent) != profile.get("worktrees"):
+    if not configured_checkout(root, profile):
         return config
     packet = "docs/handoffs/" + stream + "/"
     plan_file = safe(root, packet + "validation-plan.json")
@@ -218,7 +229,7 @@ def exercise(output, tenant, profile):
 def main(stream, tenant):
     profile = settings()
     root = Path.cwd().resolve()
-    if tenant not in TENANTS or str(root.parent) != profile.get("worktrees") or root.name != stream:
+    if tenant not in TENANTS or not configured_checkout(root, profile) or root.name != stream:
         raise RuntimeError("iOS check requires the configured Work checkout")
     os.environ["DEVELOPER_DIR"] = "/Applications/Xcode.app/Contents/Developer"
     if (os.getloadavg()[0] >= int(run("/usr/sbin/sysctl", "-n", "hw.logicalcpu"))
@@ -241,4 +252,6 @@ if __name__ == "__main__":
     try:
         main(*sys.argv[1:])
     except (OSError, ValueError, RuntimeError, KeyError, sp.SubprocessError) as exc:
-        sys.exit("iOS simulator check incomplete: " + str(exc))
+        print("iOS simulator check incomplete: " + str(exc), file=sys.stderr)
+        # Infrastructure errors must not send an agent to edit passing app code.
+        sys.exit(1 if str(exc).startswith(("Safari assertion failed:", "Isolated simulator build failed:")) else UNAVAILABLE)

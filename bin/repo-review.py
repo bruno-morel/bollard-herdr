@@ -459,6 +459,8 @@ def check(root,config,ident,artifacts,serial,tick=None):
         code=-1; runner_error=ident+': '+str(exc)
         if not log.exists(): log.write_text('')
     text=log.read_text(errors='replace')
+    if ident==ios.CHECK and code in (ios.UNAVAILABLE,-1):
+        runner_error=runner_error or (text.strip().splitlines() or ["Simulator check timed out"])[-1][:350]
     return {'id':ident,'kind':x['kind'],'argv':x['argv'],'exit_code':code,'started':started,'finished':now(),
             'log':str(log.relative_to(root)),'sha256':hashlib.sha256(log.read_bytes()).hexdigest(),
             'tail':text[-12000:],'truncated':len(text)>12000,'native_summary':native_summary(text),'runner_error':runner_error}

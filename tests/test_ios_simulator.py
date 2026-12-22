@@ -38,6 +38,18 @@ class IOSChecks(unittest.TestCase):
         self.profile["worktrees"] = "/different/project"
         self.assertEqual(self.effective(), self.config)
 
+    def test_alias_of_worktree_parent_is_accepted_but_not_another_directory(self):
+        base = self.root.parent
+        alias = base / "alternate-spelling"
+        alias.symlink_to(base, target_is_directory=True)
+        self.profile["worktrees"] = str(alias)
+        self.plan.write_text('{"scope":"PWA installation"}')
+        self.assertTrue(ios.configured_checkout(self.root, self.profile))
+        self.assertEqual(self.effective()["checks"][-1]["id"], ios.CHECK)
+        other = base / "different"
+        other.mkdir()
+        self.assertFalse(ios.configured_checkout(other / "app", self.profile))
+
     def test_invalid_target_and_reserved_id_fail_closed(self):
         self.plan.write_text('{"ios_simulator":"https://example.invalid"}')
         with self.assertRaisesRegex(RuntimeError, "supported web tenant"):
