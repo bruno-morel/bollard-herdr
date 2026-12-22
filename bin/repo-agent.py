@@ -189,6 +189,11 @@ Follow the file-review instructions for this session when asked to show the plan
     elif role == 'studio':
         rules += "\n\nWhen preparing a validation plan or handoff, flag which checks are independent. " + SCHEDULING
     rules += (
+        "\nRecord outstanding manual observations in validation-plan.json limitations. Continue "
+        "assessing independently testable criteria. Report missing proof separately from code defects. "
+        "Use review --preflight to see what will run. During a guided workflow the controller "
+        "collects missing or stale selected checks. Never start a competing Tests job. "
+        "A partial review cannot approve a release."
         "\nFor iOS web and PWA handoffs, name the tenant in validation-plan.json (ios_simulator: "
         "tengays, tenhumans or tenlez). On configured hosts the shared Tests and Review runners "
         "add bollard-ios-safari automatically. Check the preflight list. Keep feature-specific tests "

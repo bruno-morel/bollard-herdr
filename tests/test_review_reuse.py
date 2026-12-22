@@ -5,6 +5,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
+import sys
+from types import SimpleNamespace
 from pathlib import Path
 import subprocess
 import tempfile
@@ -74,6 +77,150 @@ class Release(unittest.TestCase):
         path.write_bytes(b"one assertion\n")
         return dict(id=check["id"], argv=check["argv"], kind=check["kind"], exit_code=code,
                     log=str(path.relative_to(self.root)), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def setup_guided(self, *, limitation=False, fail=False):
+        self.check["argv"] = [sys.executable, "-c", "print('independent assertions')"]
+        guard = dict(id="guard", kind="static", argv=[sys.executable, "-c",
+            "print('release guard'); raise SystemExit(" + str(int(fail)) + ")"])
+        R.write(self.docs / "review-input.json", self.config)
+        R.write(self.docs / "tests-input.json", dict(version=1, checks=[guard, self.check]))
+        self.plan = dict(version=1, risk="medium", scope="Browser behavior", rationale="Shared layout change",
+                         coverage="Browser plus guard", checks=["browser", "guard"],
+                         limitations=["Keyboard on an actual device"] if limitation else [])
+        R.write(self.docs / "validation-plan.json", self.plan)
+        self.flow = self.tests.parents[2] / "agents/key/demo/workflow"
+        self.step = SimpleNamespace(token="handoff", step=1)
+        self.job = dict(token="handoff", step=1, state="implementing", lead="lead", action="implement")
+        R.write(self.flow / "state.json", self.job)
+
+    def submit(self):
+        with patch.dict(os.environ, {"HC_TERMINAL_ID":"lead"}), \
+                patch.object(F, "details", return_value=(self.root, [])), \
+                patch.object(F.A, "checkout", return_value=self.root), \
+                patch.object(F.G.T, "context", return_value=self.ctx), contextlib.redirect_stdout(io.StringIO()):
+            F.record_ready(self.step, self.root, "demo", self.flow, "key")
+        self.assertTrue(F.receipt_valid(self.root, "demo", self.flow, self.job))
+        with self.assertRaisesRegex(RuntimeError, "workflow is active"):
+            T.active_guard(self.root, "demo", self.review, "key")
+
+    def guided_worker(self, before=None):
+        self.submit()
+        config = R.load_config(self.root,"demo")
+        plan = R.release_plan(self.root,"demo",self.review,config,"production",allow_refresh=True)
+        state = dict(root=str(self.root), stream="demo", config=config, review_plan=plan,
+                     state="preflight", token="req", cycle="cycle", attempt=1, calls=0,
+                     fingerprint=R.fingerprint(self.root,"demo",config), artifacts=str(self.dest))
+        R.write(self.review/"state.json",state)
+        R.write(self.review/"job.json",state)
+        if before:
+            before()
+        real = R.process
+        self.prompts = []
+        def process(argv, cwd, log, seconds, **kw):
+            if argv[0] != "claude":
+                return real(argv,cwd,log,seconds,**kw)
+            self.prompts.append(argv[-1])
+            log.write_text(json.dumps(dict(subtype="success", structured_output=dict(
+                verdict="verified", summary="Checked the code and tests.",
+                requirements_covered=True, tests_meaningful=True, findings=[], limitations=[],
+                criteria=[dict(id="c", status="pass", evidence="Browser tested the full title.")]))))
+            return 0
+        with patch.object(R,"process",side_effect=process), patch.object(R,"auth",return_value={}), \
+                patch.dict(os.environ, {"HC_TERMINAL_ID":""}), contextlib.redirect_stdout(io.StringIO()):
+            R.worker(self.review, "req")
+        return R.read(self.review/"state.json")
+
+    def test_guided_refreshes_standalone_and_distinguishes_source_from_release(self):
+        self.setup_guided(limitation=True)
+        state = self.guided_worker()
+        self.assertEqual(len(self.prompts), 1, state["reason"])
+        self.assertEqual(state["state"], "incomplete")
+        self.assertIn("actual device", state["reason"])
+        self.assertIn("reused_from", state["checks"][0])
+        self.assertEqual(state["coverage"]["passed"], ["c"])
+        self.assertNotIn("refresh", state["review_plan"])
+        log, = state["review_plan"]["logs"]
+        self.assertIn(log, self.prompts[0])
+        self.assertEqual(R.read(self.review/"job.json")["review_plan"], state["review_plan"])
+        status = F.G.snapshot(self.ctx,target="production")
+        self.assertEqual(status["state"],"blocked")
+        self.assertEqual(status["review_coverage"]["passed"], ["c"])
+        preview = R.preflight(self.root,"demo",self.review,"production")
+        self.assertEqual(preview["prior_coverage"], state["coverage"])
+        self.assertEqual(preview["release_blockers"], self.plan["limitations"])
+        self.assertFalse((self.tests/"completion.json").exists())
+
+    def test_guided_stale_pass_refreshes_affected_checks_only_and_validates_result(self):
+        self.setup_guided()
+        local, _ = T.config(self.root,"demo")
+        old = T.fingerprint(self.root,"demo",local)
+        self.receipts().publish([self.check],[self.result(self.check)])
+        R.write(self.tests / "state.json", dict(state="passed", fingerprint=old,
+                results=[self.result(x) for x in local["checks"]]))
+        local["checks"][0]["argv"][-1] = "print('revised guard')"
+        R.write(self.docs/"tests-input.json", local)
+        state = self.guided_worker()
+        self.assertEqual(state["state"],"verified",state["reason"])
+        self.assertEqual(len(self.prompts),1)
+        run = R.read(self.tests/"state.json")
+        self.assertEqual([bool(x.get("reused_from")) for x in run["results"]],[False,True])
+        self.assertEqual(F.G.evaluate(self.ctx,target="production")["state"],"completed")
+
+    def test_missing_uncited_log_collects_new_proof_under_a_new_run(self):
+        self.setup_guided()
+        checks = T.config(self.root,"demo")[0]["checks"]
+        rows = [self.result(x) for x in checks]
+        self.receipts().publish(checks, rows)
+        R.write(self.tests/"state.json", dict(state="passed", fingerprint=self.fp(), results=rows))
+        lost = self.logs / "guard.log"
+        lost.unlink()
+        with self.assertRaisesRegex(RuntimeError, "evidence log"):
+            F.G.review_plan(self.ctx, self.config)
+        preview = R.preflight(self.root,"demo",self.review)
+        self.assertTrue(preview["ready"], preview.get("message"))
+        self.assertEqual(preview["refresh"], ["guard"])
+        state = self.guided_worker()
+        self.assertEqual(state["state"], "verified", state["reason"])
+        self.assertFalse(lost.exists())
+        path, = state["review_plan"]["logs"]
+        self.assertIn("release guard", (self.root / path).read_text())
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_stale_pass_cannot_mask_a_modified_log(self):
+        self.setup_guided()
+        local, _ = T.config(self.root,"demo")
+        R.write(self.tests / "state.json", dict(state="passed", fingerprint=self.fp(),
+                results=[self.result(x) for x in local["checks"]]))
+        (self.logs / "guard.log").write_text("edited")
+        self.src.write_text("revised source\n")
+        preview = R.preflight(self.root, "demo", self.review)
+        self.assertFalse(preview["ready"])
+        self.assertIn("guard",preview["message"])
+
+    def test_guided_failure_spends_no_review_call_or_retry(self):
+        self.setup_guided(fail=True)
+        state = self.guided_worker()
+        self.assertEqual(state["state"],"incomplete")
+        self.assertIn("guard",state["reason"])
+        self.assertEqual(state["calls"],0)
+        self.assertEqual(self.prompts,[])
+        self.assertEqual(R.read(self.tests/"state.json")["state"],"failed")
+        self.assertFalse(R.preflight(self.root,"demo",self.review)["ready"])
+
+    def test_changed_queue_does_not_overwrite_another_worker(self):
+        self.setup_guided()
+        state = self.guided_worker(lambda: R.write(self.tests/"state.json",dict(state="queued",token="other")))
+        self.assertEqual(state["state"],"incomplete")
+        self.assertEqual(self.prompts,[])
+        self.assertEqual(R.read(self.tests/"state.json")["token"],"other")
+
+    def test_explicit_deferral_still_stops_guided_review(self):
+        self.setup_guided()
+        self.plan["review_deferred_reason"]="User requested independent review at a later date."
+        R.write(self.docs/"validation-plan.json",self.plan)
+        with self.assertRaisesRegex(RuntimeError, "deferred"):
+            self.submit()
+        self.assertFalse((self.flow/"ready-handoff.json").exists())
 
     def test_preflight_groups_only_uncached_checks_and_preserves_serial_barriers(self):
         self.config["checks"] = [dict(self.check,id=ident) for ident in ("browser","two","three","four","five")]

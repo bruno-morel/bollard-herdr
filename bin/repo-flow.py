@@ -277,7 +277,7 @@ def task_prompt(job, fix=False):
 Read the current handoff, context, implementation plan, repository instructions and actual code. Preserve others' changes. {'Fix the concrete findings in the latest review report and failed check logs.' if fix else 'Implement the agreed feature and meaningful tests.'}
 User task: {task or 'Use the existing implementation handoff; ask if its scope is incomplete.'}
 Update implementation-plan.md and context.md; fill review-input.json with every acceptance criterion in the agreed review scope and real integration/e2e checks. Preserve earlier acceptance criteria and blockers; do not silently narrow an existing review. For a visual-only task, avoid adjacent behavioral refactors and historical full-stream regression. Inspect actual behavior and run focused development checks as needed. The controller runs the declared validation suite after your ready receipt. Do not run that full suite separately unless project instructions require it. Include required browser evidence in the declared commands, since the reviewer cannot rely on ignored scratch logs.
-Do not weaken assertions, skip tests, reduce acceptance criteria, add fake success, or claim 100% correctness. If evidence or a decision is missing, ask the user and stop.
+Do not weaken assertions, skip tests, reduce acceptance criteria, add fake success, or claim 100% correctness. Stop for a decision that changes the implementation or scope. Record unavailable manual checks in validation-plan.json limitations and continue through source review. The controller refreshes missing or stale selected standalone tests once. Do not launch a separate Tests job during this workflow.
 A separate workflow controller owns the final review. Finish and verify delegated work before the ready receipt. Do not launch the independent reviewer yourself. Do not edit the review counter or workflow state. No merges, pushes or deployment.
 When implementation, documentation and focused development checks are complete, run `{receipt}` as your LAST operation, then end your turn and wait. If that command fails, resolve the stated issue or report a blocker. Do not modify files after that receipt. The controller will run the bounded independent review and, if appropriate, send a focused fix task back to this same conversation within the automatic round limit.
 """
@@ -321,11 +321,11 @@ def record_ready(args, root, stream, runtime, key):
         fail("A stream helper has not finished. Collect its result or resolve its blocker before review.")
     c = R.load_config(target, stream)
     plan = G.assessment(target, stream)
-    scope = G.review_plan(G.T.context(stream), c, plan)
-    if scope.get("limitations") or plan.get("review_deferred_reason"):
-        fail(
-            "Resolve declared limitations before requesting verified workflow completion"
-        )
+    if plan.get("review_deferred_reason"):
+        fail("Independent review was explicitly deferred. Resolve the deferral before using the guided review.")
+    scope = G.review_plan(G.T.context(stream), c, plan, allow_refresh=True)
+    if scope.get("limitations"):
+        print("Source review can proceed. Release still requires " + " ".join(scope["limitations"]))
     write(
         runtime / ("ready-" + args.token + ".json"),
         {"step": args.step, "fingerprint": R.fingerprint(target, stream, c), "target": scope.get("target", "production")},
@@ -383,7 +383,9 @@ def review_wait(root, stream, runtime, job, key):
     terminal_name = "review-" + key[:8] + "-" + expected[:10]
     # Account for bounded contention separately from command and model time.
     simulator = any(x["id"] == R.ios.CHECK for x in state.get("config", {}).get("checks", []))
-    deadline = time.monotonic() + 2400 + R.runner.WAIT_SECONDS + (300 if simulator else 0)
+    refresh = state.get("review_plan", {}).get("refresh")
+    extra = refresh["budget"] + R.runner.WAIT_SECONDS if refresh else 0
+    deadline = time.monotonic() + 2400 + R.runner.WAIT_SECONDS + (300 if simulator else 0) + extra
     while time.monotonic() < deadline:
         check_cancel(runtime, job)
         state = R.snapshot_status(root, stream, review_dir)

@@ -421,6 +421,50 @@ class Completion(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unknown"):
             C.review_plan(self.ctx, config)
 
+    def test_preflight_separates_review_from_release_and_never_spends_a_call(self):
+        config, _ = self.prepare_split_plan()
+        self.plan["limitations"] = ["Check the physical keyboard on device."]
+        self.save_plan()
+        state = self.runtime / "state.json"
+        state.unlink()
+        preview = C.R.preflight(self.root, "demo", self.review)
+        self.assertTrue(preview["ready"], preview)
+        self.assertEqual(preview["release_blockers"], self.plan["limitations"])
+        self.assertEqual(preview["refresh"], ["browser", "guard"])
+        self.assertIn("Source review", preview["message"])
+        self.assertFalse(state.exists())
+        self.assertFalse(self.review.exists())
+        with self.assertRaisesRegex(RuntimeError, "standalone evidence"):
+            C.review_plan(self.ctx, config)
+        self.assertEqual(C.snapshot(self.ctx, target="production")["state"], "blocked")
+
+    def test_preflight_never_replays_unselected_commands_failures_or_modified_logs(self):
+        config, _ = self.prepare_split_plan()
+        path = self.runtime / "state.json"
+        old = C.R.read(path)
+        for name in ("queued", "running", "incomplete", "failed"):
+            C.R.write(path, dict(old, state=name))
+            self.assertFalse(C.R.preflight(self.root, "demo", self.review)["ready"])
+        C.R.write(path, old)
+        (self.root / "scratch/tests/browser.log").write_text("tampered")
+        self.assertFalse(C.R.preflight(self.root, "demo", self.review)["ready"])
+        path.unlink()
+        self.plan["checks"].remove("guard")
+        self.save_plan()
+        preview = C.R.preflight(self.root, "demo", self.review)
+        self.assertFalse(preview["ready"])
+        self.assertIn("guard", preview["message"])
+
+    def test_blocked_demo_explains_accepted_and_remaining_gaps_separately(self):
+        self.prepare_demo()
+        status = C.snapshot(self.ctx, target=C.demo.DEMO)
+        self.assertEqual(status["state"], "blocked")
+        self.assertEqual(status["accepted_device_limits"], C.demo.ACCEPTED)
+        self.assertEqual(status["limitations"], [C.demo.REMAINDER])
+        strict = C.snapshot(self.ctx, target="production")
+        self.assertEqual(strict["limitations"], [C.demo.LEGACY])
+        self.assertFalse(strict.get("accepted_device_limits"))
+
     def test_validation_plan_change_preserves_tests_but_requires_a_new_receipt(self):
         previous = C.snapshot(self.ctx, record=True)
         self.plan["scope"] = "Document the new title spacing"

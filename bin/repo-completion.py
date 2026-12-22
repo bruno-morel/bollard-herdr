@@ -172,7 +172,40 @@ def coverage(root, stream, plan, review_config):
     return standalone, supplemental
 
 
-def review_plan(ctx, config, plan=None, target=None):
+def refresh_request(ctx, plan, standalone, state):
+    """Describe one finite collection. Never repair or rewrite an old log."""
+    root, stream, runtime, _, _, _ = ctx
+    if state["state"] not in ("not-run", "stale", "passed"):
+        return None
+    rows = state.get("results", [])
+    if state["state"] == "passed" and all(R.safe(root, row.get("log")).exists() for row in rows):
+        return None
+    previous = R.read(runtime / "state.json", {})
+    if previous and previous.get("state") != "passed":
+        fail(f"Previous standalone run was {previous.get('state')}. Inspect work tests status {stream} before retrying.")
+    for row in previous.get("results", []):
+        if (not R.E.reusable(row) or not str(row.get("log")).startswith("scratch/tests/")
+                or not row["log"].endswith(".log")):
+            fail("Invalid previous standalone evidence. Inspect work tests status " + stream)
+        log = R.safe(root, row["log"])
+        if log.exists():
+            try:
+                R.packet_builder.checked_bytes(log, row.get("sha256"))
+            except RuntimeError:
+                fail("Changed evidence log: " + str(row.get("id")) + ". Inspect work tests status " + stream)
+    checks = standalone["checks"]
+    unselected = [x["id"] for x in checks if x["id"] not in plan["checks"] and x["id"] != R.ios.CHECK]
+    if unselected:
+        fail("Standalone suite includes unselected checks: " + ", ".join(unselected)
+             + f". Inspect work tests status {stream} before running the suite explicitly.")
+    fp = T.fingerprint(root, stream, standalone)
+    cache = R.E.Receipts(runtime, root, fp, False, R.safe)
+    return dict(inputs=fp, previous=R.E.digest(previous),
+                run=[x["id"] for x in checks if not cache.candidate(x)],
+                budget=sum(x.get("timeout", 120) for x in checks))
+
+
+def review_plan(ctx, config, plan=None, target=None, *, allow_refresh=False):
     """Check release-only requirements before spending a review call."""
     root, stream, _, _, _, _ = ctx
     if plan is None:
@@ -188,6 +221,12 @@ def review_plan(ctx, config, plan=None, target=None):
     if extra:
         state = T.recorded_run(ctx)
         rows = state.get("results", [])
+        # Only an explicit review or its preview can schedule this. A status
+        # check, completion or verdict recheck must require the actual logs.
+        if allow_refresh:
+            request = refresh_request(ctx, plan, standalone, state)
+            if request:
+                return dict(result, refresh=request)
         try:
             if not (state.get("fingerprint") or {}).get("digest"):
                 fail("Missing test fingerprint")
@@ -303,11 +342,16 @@ def snapshot(ctx, record=False, target=None):
         plan = assessment(root, stream)
         out.update({k: plan.get(k, "") for k in ("risk", "scope", "coverage")})
         out["limitations"] = plan.get("limitations", [])
+        if target == demo.DEMO:
+            out.update(demo.scope(R, ctx, R.load_config(root, stream), plan, target))
     except (RuntimeError, OSError, ValueError, KeyError) as e:
         plan = None
         out["missing"].append(str(e))
     try:
         reviewed = R.snapshot_status(root, stream, review)
+        out["review_state"] = reviewed["state"]
+        if reviewed["state"] in ("verified", demo.VERIFIED, "incomplete", "changes-required") and reviewed.get("result"):
+            out["review_coverage"] = R.criterion_coverage(reviewed.get("config", {}), reviewed["result"])
         extra = []
         if reviewed["state"] in ("verified", demo.VERIFIED):
             evidence = reviewed

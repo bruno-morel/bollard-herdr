@@ -278,33 +278,50 @@ def implementation_agent(runtime, explicit=None):
     return actual or explicit
 
 
-def release_plan(root,stream,runtime,c,target=None):
+def completion_gate(stream,runtime,root):
     """Load completion lazily: its standalone runner imports this module too."""
-    if not safe(root,f'docs/handoffs/{stream}/validation-plan.json').exists():
-        if target==demo.DEMO: fail('A protected demo review requires a validation plan')
-        return {}
     spec=importlib.util.spec_from_file_location('review_completion',BIN/'repo-completion.py')
     gate=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gate)
     key=runtime.parent.name
     tests=runtime.parents[2]/'tests'/key/stream
-    return gate.review_plan((root,stream,tests,runtime,config_path(root,stream).parent,key),c,target=target)
+    return gate, (root,stream,tests,runtime,config_path(root,stream).parent,key)
 
-def unresolved_criteria(config,result):
-    """Missing, duplicate and empty evidence must also be visible to the lead."""
+def release_plan(root,stream,runtime,c,target=None,*,allow_refresh=False):
+    if not safe(root,f'docs/handoffs/{stream}/validation-plan.json').exists():
+        if target==demo.DEMO: fail('A protected demo review requires a validation plan')
+        return {}
+    gate,ctx=completion_gate(stream,runtime,root)
+    return gate.review_plan(ctx,c,target=target,allow_refresh=allow_refresh)
+
+def criterion_coverage(config,result):
+    """Report only the current reviewer's evidence. Never roll forward a pass."""
     rows=result.get('criteria',[])
-    missing=[]
+    rows=rows if isinstance(rows,list) else []
+    coverage=dict(passed=[],failed=[],unverified=[])
     for criterion in config.get('criteria',[]):
         ident=criterion['id']
-        matches=[row for row in rows if row.get('id')==ident]
-        if len(matches)!=1 or matches[0].get('status')!='pass' or len(matches[0].get('evidence','').strip())<15:
-            missing.append(ident)
-    return missing
+        matches=[row for row in rows if isinstance(row,dict) and row.get('id')==ident]
+        row=matches[0] if len(matches)==1 else {}
+        evidence=row.get('evidence')
+        kind='unverified'
+        if isinstance(evidence,str) and len(evidence.strip())>=15:
+            kind={'pass':'passed','fail':'failed'}.get(str(row.get('status')),'unverified')
+        coverage[kind].append(ident)
+    return coverage
+
+def unresolved_criteria(config,result):
+    passed=criterion_coverage(config,result)['passed']
+    return [x['id'] for x in config.get('criteria',[]) if x['id'] not in passed]
 
 def incomplete_reason(config,result):
-    missing=unresolved_criteria(config,result)
-    coverage=('Unverified criteria: '+', '.join(missing)+'. ') if missing else ''
-    return coverage+' '.join(result.get('summary','').split())[:500]
+    rows=criterion_coverage(config,result)
+    coverage=''.join(label+': '+', '.join(rows[key])+'. ' for key,label in
+                     [('failed','Failed criteria'),('unverified','Unverified criteria')] if rows[key])
+    count=len(config.get('criteria',[]))
+    score=f"{len(rows['passed'])}/{count} criteria supported. " if count else ''
+    gaps=' '.join(x for x in (result.get('limitations') or []) if isinstance(x,str))
+    return score+coverage+('Missing evidence: '+gaps[:320]+' ' if gaps else '')+' '.join(str(result.get('summary','')).split())[:500]
 
 def prior_test_head(state):
     if (state.get('test_fingerprint') or {}).get('algorithm')=='git-tests-v1':
@@ -337,14 +354,21 @@ def preflight(root,stream,runtime,target=None):
         preview.update(base=fp['merge_base'],linked_evidence=list(linked),reuse=reuse,run=run_checks,
                        parallel_candidates=[group for group in groups if len(group)>1],
                        prior_state=previous.get('state','not-reviewed'),prior_unresolved=unresolved,
+                       prior_coverage=criterion_coverage(c,prior) if prior else None,
                        report=previous.get('report'))
-        plan=release_plan(root,stream,runtime,c,target)
+        plan=release_plan(root,stream,runtime,c,target,allow_refresh=True)
         warnings=[]
+        refresh=plan.get('refresh')
+        if refresh:
+            warnings.append("Review will collect standalone evidence first: "+(', '.join(refresh['run']) or 'reuse matching logs')+
+                            '. Matching review checks can reuse those passes.')
         if plan.get('accepted_device_limits'):
             warnings.append('Protected TenGays demo only. Accepted and still untested: '+', '.join(plan['accepted_device_limits'])+'.')
-        if unresolved: warnings.append('Previously unverified: '+', '.join(unresolved)+'.')
-        if plan.get('limitations'): warnings.append('Declared limitations: '+' '.join(plan['limitations']))
-        return dict(preview,ready=True,plan=plan,
+        if unresolved: warnings.append('Previously unresolved: '+', '.join(unresolved)+'.')
+        blockers=plan.get('limitations',[])
+        if blockers: warnings.append('Source review can proceed. Release remains blocked by: '+' '.join(blockers))
+        return dict(preview,ready=True,plan=plan,release_blockers=blockers,
+                    refresh=(refresh or {}).get('run',[]),
                     message=f"Inputs ready. {len(linked)} linked files verified. "
                             f"{len(reuse)} review checks reusable, {len(run_checks)} to run. "
                             "This is an input check only. Prior findings still need resolution."
@@ -491,6 +515,7 @@ Verified requires every acceptance criterion demonstrated, meaningful checks, no
 Do not claim 100% correctness. Report verified only for this recorded version and scope.
 Plan coverage across all criteria before investigating any one finding. Inspect the implementation and assertions even when the approved comparison base already contains part of the feature. Use read_file with contains for literal matches and nearby lines in long files. Batch independent reads. Check linked evidence before reporting it missing. Cite code and checks for each criterion, and list specific unreviewed paths for follow-up.
 Use at most 24 agent turns. Read required guidance and handoff, then inspect source and test assertions immediately. A missing device check, stale note or other blocker prevents sign-off but must not end source review. Assess all remaining criteria independently. Separate observed code defects, missing proof and uninspected changes. Return one row for every current criterion, even on incomplete. Reserve final turns for the verdict.
+Mark each independently demonstrated criterion pass even when the overall review is incomplete. For a partially demonstrated criterion mark it unverified, cite what passed and name the smallest missing observation and how to collect it. Use changes-required for concrete defects or failing assertions. Missing proof alone means incomplete. Recheck previous claims against current evidence.
 '''
 
 def verdict(result,c,evidence):
@@ -499,12 +524,16 @@ def verdict(result,c,evidence):
     if not all(isinstance(result.get(k),list) and all(isinstance(x,str) for x in result[k]) for k in ('findings','limitations')): return 'incomplete'
     if not isinstance(result.get('criteria'),list) or not all(isinstance(x,dict) and all(isinstance(x.get(k),str) for k in ('id','status','evidence')) for x in result['criteria']): return 'incomplete'
     if result.get('verdict') not in ('verified','changes-required','incomplete'): return 'incomplete'
+    if (result['verdict']=='changes-required' and result['limitations'] and not result['findings']
+            and not any(row['status']=='fail' for row in result['criteria'])):
+        return 'incomplete'
     if result['verdict']!='verified': return result['verdict']
     rows=result.get('criteria')
     if not isinstance(rows,list) or len(rows)!=len(c['criteria']): return 'incomplete'
     if unresolved_criteria(c,result): return 'incomplete'
     if result.get('requirements_covered') is not True or result.get('tests_meaningful') is not True: return 'changes-required'
-    if result.get('findings')!=[] or result.get('limitations')!=[]: return 'changes-required'
+    if result.get('findings')!=[]: return 'changes-required'
+    if result.get('limitations')!=[]: return 'incomplete'
     if not evidence or any(x['exit_code']!=0 for x in evidence): return 'changes-required'
     return 'verified'
 
@@ -588,6 +617,36 @@ def mcp(job):
             print(json.dumps({'jsonrpc':'2.0','id':ident,'result':value}),flush=True)
         except (ValueError,KeyError): continue
 
+def collect_standalone(runtime,s,root,stream,c,plan,tick):
+    gate,ctx=completion_gate(stream,runtime,root)
+    target=plan.get('target')
+    def notify(run):
+        ids=run.get('current_ids') or []
+        phase='Standalone checks: '+(', '.join(ids) if ids else run['message'])
+        if s.get('phase')!=phase:
+            state_set(runtime,s,phase=phase,heartbeat=time.time())
+        else:
+            tick()
+    request=plan['refresh']
+    current=gate.review_plan(ctx,c,target=target,allow_refresh=True)
+    # Cache expiry changes the estimate, never which commands are authorized.
+    refreshed=current.get('refresh',{})
+    if (any(refreshed.get(key)!=value for key,value in request.items() if key!='run')
+            or dict(current,refresh=request)!=plan):
+        fail('Standalone checks or scope changed before collection. Check work review --preflight.')
+    tested=gate.T.collect_for_review(ctx,s['token'],request,s.get('fresh',False),notify)
+    if tested['state']!='passed':
+        failures=', '.join(x['id'] for x in tested['results'] if x['exit_code'])
+        fail(f"Standalone checks {tested['state']}. "+(failures or tested['message'])+
+             f". Inspect work tests status {stream}. No reviewer started.")
+    if fingerprint(root,stream,load_config(root,stream))!=s['fingerprint']:
+        fail('Source changed during standalone checks. Inspect work review --preflight.')
+    bound=gate.review_plan(ctx,c,target=target)
+    if any(bound.get(k)!=v for k,v in plan.items() if k!='refresh') or bound.get('tests')!=request['inputs']['digest']:
+        fail('Standalone release evidence changed before review.')
+    state_set(runtime,s,review_plan=bound,heartbeat=time.time(),phase='Standalone checks passed')
+    return bound
+
 def worker(runtime,token):
     with lock(runtime/'worker.lock'):
         s=read(runtime/'state.json')
@@ -607,6 +666,8 @@ def worker(runtime,token):
                     if k.startswith('COMPOSE_'): del os.environ[k]
                 os.environ.update(json.loads(saved.stdout))
             if fingerprint(root,stream,c)!=s['fingerprint']: fail('source changed before review started')
+            if plan.get('refresh'):
+                plan=collect_standalone(runtime,s,root,stream,c,plan,tick)
             if release_plan(root,stream,runtime,c,target)!=plan:
                 fail('Release evidence changed before review started. Check work review --preflight.')
             tests=runtime.parents[2]/'tests'/runtime.parent.name/stream
@@ -616,11 +677,14 @@ def worker(runtime,token):
             def progress(active,waiting):
                 phase='Waiting for host validation capacity' if waiting else 'Checking '+', '.join(active)
                 state_set(runtime,s,checks=evidence,heartbeat=time.time(),**({'phase':phase} if active or waiting else {}))
-            runner.run(root,c['checks'],receipts,artifacts,evidence,
-                       lambda x,i,heartbeat: check(root,c,x['id'],artifacts,i,tick=heartbeat),
-                       progress,tick,review=True)
-            current=fingerprint(root,stream,c,tests=True)
-            receipts.publish(c['checks'],evidence,current)
+            try:
+                runner.run(root,c['checks'],receipts,artifacts,evidence,
+                           lambda x,i,heartbeat: check(root,c,x['id'],artifacts,i,tick=heartbeat),
+                           progress,tick,review=True)
+            finally:
+                # A later runner outage must not discard earlier matching passes.
+                current=fingerprint(root,stream,c,tests=True)
+                receipts.publish(c['checks'],evidence,current)
             if fingerprint(root,stream,c)!=s['fingerprint']: fail('Checks or review inputs changed during preflight. Matching passes are saved for the next review.')
             if current!=test_fp: fail('Test inputs changed during preflight')
             if any(e['exit_code'] for e in evidence):
@@ -633,7 +697,7 @@ def worker(runtime,token):
                 prompt,pages=packet_builder.build(root,stream,s['fingerprint'],c['criteria'],evidence,
                                                  s.get('previous_result'),artifacts,RULES+demo.rules(plan),git,plan)
                 job=read(runtime/'job.json')
-                job.update(evidence=evidence,pages=pages,receipt_dir=str(tests))
+                job.update(evidence=evidence,pages=pages,receipt_dir=str(tests),review_plan=plan)
                 write(runtime/'job.json',job)
                 server={'mcpServers':{'review':{'command':sys.executable,'args':[str(BIN/'repo-review.py'),'_mcp',str(runtime/'job.json')]}}}
                 argv=['claude','-p','--model','sonnet','--effort','medium','--max-turns',str(MAX_TURNS),
@@ -668,7 +732,7 @@ def worker(runtime,token):
                 if state=='incomplete' and result:
                     reason=incomplete_reason(c,result)
                 if state=='verified' and plan.get('limitations'):
-                    state='incomplete'; reason='Remaining limitations: '+' '.join(plan['limitations'])
+                    state='incomplete'; reason=f"All {len(c['criteria'])} criteria supported. Remaining limitations: "+' '.join(plan['limitations'])
                 elif state=='verified' and target==demo.DEMO:
                     state=demo.VERIFIED
                 if (fingerprint(root,stream,load_config(root,stream))!=s['fingerprint']
@@ -683,13 +747,18 @@ def worker(runtime,token):
         if target==demo.DEMO:
             lines+=['## Protected TenGays demo only','', 'Accepted for this demo and still unverified on hardware. Production checks remain required.','']
             lines+=['- '+gap for gap in plan['accepted_device_limits']]+['', 'Decision record: '+plan['acceptance_record'],'']
+        coverage=criterion_coverage(c,result)
         if state=='incomplete' and result and reason==incomplete_reason(c,result):
-            missing=unresolved_criteria(c,result)
-            if missing: lines.extend(['Unverified criteria: '+', '.join(missing),''])
+            for key,label in [('failed','Failed criteria'),('unverified','Unverified criteria')]:
+                if coverage[key]: lines.extend([label+': '+', '.join(coverage[key]),''])
         elif reason:
             lines.extend([reason,''])
         if result.get('summary'): lines.extend([result['summary'],''])
-        lines+=['## Acceptance evidence','']
+        lines+=['## Acceptance evidence','',
+                f"{len(coverage['passed'])}/{len(c['criteria'])} criteria supported in this attempt. "
+                "Only a verified verdict approves the declared scope.",'']
+        if plan.get('limitations'):
+            lines+=['Open release requirements:']+['- '+x for x in plan['limitations']]+['']
         for x in result.get('criteria',[]): lines.append('- '+x['id']+': '+x['status']+' — '+x['evidence'])
         lines+=['','## Checks','']
         for x in evidence: lines.append('- '+x['id']+(' (reused from '+x['reused_from']+')' if x.get('reused_from') else '')+': exit '+str(x['exit_code'])+'; `'+x['log']+'` (SHA-256 '+x['sha256']+')')
@@ -700,7 +769,7 @@ def worker(runtime,token):
                 lines.append('- `'+path+'` (SHA-256 '+digest+')')
         lines+=['','## Findings','']+['- '+x for x in result.get('findings',[])]+['','## Limitations','']+['- '+x for x in result.get('limitations',[])]+['','Verification applies only to the recorded version and declared scope. Agent activity status is not a quality verdict.','']
         report.write_text('\n'.join(lines))
-        state_set(runtime,s,state=state,phase=STATES[state],reason=reason,result=result,checks=evidence,report=rel,finished=now(),heartbeat=time.time(),rounds=s.get('rounds',[])+[{'report':rel,'state':state}])
+        state_set(runtime,s,state=state,phase=STATES[state],reason=reason,result=result,coverage=coverage,checks=evidence,report=rel,finished=now(),heartbeat=time.time(),rounds=s.get('rounds',[])+[{'report':rel,'state':state}])
         print(STATES[state]+': '+str(report),flush=True)
         print('REPO_REVIEW_FINISHED:'+token,flush=True)
 
@@ -727,7 +796,7 @@ def launch(root,stream,runtime,packet,key,args):
     scratch(root); fp=fingerprint(root,stream,c)
     with lock(runtime/'launch.lock'):
         ensure_tests_idle(runtime)
-        plan=release_plan(root,stream,runtime,c,getattr(args,'target',None))
+        plan=release_plan(root,stream,runtime,c,getattr(args,'target',None),allow_refresh=True)
         previous=read(runtime/'state.json')
         if previous and previous.get('state') in ('preflight','reviewing'):
             try:
@@ -736,6 +805,7 @@ def launch(root,stream,runtime,packet,key,args):
                     previous=dict(previous,state='incomplete')
             except RuntimeError: fail('a review is already active; use --status')
         s=reserve(previous,args.follow_up,args.new_cycle)
+        s.pop('coverage',None)
         attempt=len(s.get('rounds',[]))+1; token=uuid.uuid4().hex
         artifacts=safe(root,'scratch/reviews/'+s['cycle']+'/attempt-'+str(attempt)+'-'+token[:6]); artifacts.mkdir(parents=True)
         s=dict(s,review_plan=plan,fresh=getattr(args,'fresh',False),reviewer=reviewer,implemented_by=implementer,state='preflight',phase='Queued checks',root=str(root),stream=stream,config=c,fingerprint=fp,

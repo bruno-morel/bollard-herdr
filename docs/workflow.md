@@ -78,6 +78,11 @@ evidence blocks sign-off while the reviewer assesses the other criteria.
 
 Use `work review my-feature --preflight` before starting. It lists earlier
 coverage gaps and declared limitations without launching checks or a reviewer.
+An open manual observation can travel with the handoff. The reviewer examines
+the source and reports passed, failed and unverified criteria separately, with
+the missing observations for a follow-up. A missing observation alone does
+not trigger an application repair. Prior results guide the review but grant
+no credit on a new candidate. An explicit deferral still stops guided review.
 The review packet and report identify which standalone test runs apply to
 the candidate and which linked logs are historical. Different runs can
 produce different log hashes even when their commands match.
@@ -214,7 +219,18 @@ with matching hashes. Give new observations their own run IDs and digests.
 
 A selected validation ID defined in both inputs refers to the standalone
 command. If the two definitions differ, both commands must pass. A release
-with extra standalone checks needs an intact passing run before review.
+with extra standalone checks needs intact passing logs before the reviewer starts.
+When the run or an uncited log is missing, or a previous pass is stale, an
+authorized review can collect the selected suite once under the Tests lock.
+New evidence gets a new run ID. Linked historical logs still require the
+original bytes matching the recorded hashes. Collection also works during
+a guided handoff, when a separate Tests job cannot start. Preflight lists
+the expected work in `refresh` and open observations in `release_blockers`.
+The runner reuses valid matching passes and saves them even if the simulator
+later becomes unavailable. A failed run, modified evidence, competing job
+or unselected command requires attention before automatic collection.
+Use `work tests status my-feature` to inspect the run. No reviewer call
+is spent on a failed collection. Status and completion never launch checks.
 The reviewer gets those logs and the check list. The completion gate verifies
 the same release evidence again and still requires an independent verdict.
 For an authorized recheck use `--follow-up` in the same cycle. A new cycle

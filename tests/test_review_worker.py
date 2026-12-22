@@ -131,14 +131,50 @@ class WorkerFixture(unittest.TestCase):
 
 
 class ReviewWorker(WorkerFixture):
+    def test_missing_device_proof_does_not_trigger_automatic_application_edits(self):
+        self.result["limitations"] = ["Only the physical keyboard is untested."]
+        state = self.run_worker()
+        self.assertEqual(state["state"], "incomplete")
+        self.assertIn("physical keyboard", state["reason"])
+        self.assertEqual(state["calls"], 1)
+
+    def test_partial_coverage_and_specific_follow_up_survive_incomplete_review(self):
+        self.config["criteria"].append(dict(id="AC2", requirement="Test the device keyboard", checks=["browser"]))
+        self.result.update(verdict="incomplete", requirements_covered=False,
+                           limitations=["Hardware is unavailable."])
+        self.result["criteria"].append(dict(id="AC2", status="unverified", evidence="Needs a hardware test."))
+        state = self.run_worker()
+        self.assertEqual(state["state"], "incomplete")
+        self.assertEqual(state["coverage"], dict(passed=["AC1"], failed=[], unverified=["AC2"]))
+        self.assertIn("1/2", state["reason"])
+        self.assertIn("Needs a hardware test", (self.root / state["report"]).read_text())
+        self.assertEqual(len(self.model_argv), 1)
+
     def test_unavailable_simulator_blocks_without_model_or_automatic_app_repair(self):
         self.config["checks"].append(dict(id=R.ios.CHECK, kind="e2e", timeout=3,
             argv=[sys.executable, "-c", "print('Host busy'); raise SystemExit(75)"]))
+        self.fp.update(R.E.test_inputs("source", self.config["checks"], None))
         state = self.run_worker()
         self.assertEqual(state["state"], "incomplete")
         self.assertIn("Host busy", state["reason"])
         self.assertEqual(self.model_argv, [])
         self.assertEqual(state["calls"], 0)
+        cache = self.runtime.parents[2] / "tests/repo-key/demo/check-receipts.json"
+        self.assertEqual(set(R.read(cache, {})), {"browser"})
+
+    def test_evidence_gap_alone_never_requests_code_repair(self):
+        self.result.update(verdict="changes-required", requirements_covered=False,
+                           limitations=["The hardware observation is missing."])
+        self.result["criteria"][0]["status"] = "unverified"
+        self.assertEqual(self.run_worker()["state"], "incomplete")
+        self.result["criteria"][0]["status"] = "fail"
+        self.assertEqual(self.run_worker()["state"], "changes-required")
+
+    def test_coverage_never_credits_duplicate_or_unsupported_rows(self):
+        row = self.result["criteria"][0]
+        for rows in ([row, row], [dict(row, evidence="")], [], [dict(row, id="old")]):
+            self.assertEqual(R.criterion_coverage(self.config, {"criteria": rows}),
+                             dict(passed=[], failed=[], unverified=["AC1"]))
 
     def test_protected_demo_changes_scope_only_and_never_rewrites_an_incomplete_verdict(self):
         plan = dict(target=R.demo.DEMO, accepted_device_limits=R.demo.ACCEPTED,

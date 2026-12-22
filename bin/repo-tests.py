@@ -287,47 +287,78 @@ def worker(stream,token):
     with R.lock(runtime/'worker.lock'):
         s=R.read(runtime/'state.json',{})
         if s.get('token')!=token or s.get('state')!='queued':fail('Test request changed; nothing ran')
-        def tick():
-            s['heartbeat']=time.time();R.write(runtime/'state.json',s)
-        try:
-            active_guard(root,stream,review,key)
-            c,_=config(root,stream)
-            if recorded_inputs(root,stream,c,s['fingerprint'])!=s['fingerprint']:fail('Files changed after test request; rerun against the current version')
+        run_checks(ctx,s)
+
+def collect_for_review(ctx,review_token,request,fresh,notify):
+    """Called synchronously by the review worker while it holds the review lock."""
+    root,stream,runtime,review,packet,key=ctx
+    with R.lock(runtime/'worker.lock'):
+        job=R.read(review/'state.json',{})
+        previous=R.read(runtime/'state.json',{})
+        if (job.get('state')!='preflight' or not review_token or job.get('token')!=review_token
+                or job.get('review_plan',{}).get('refresh')!=request
+                or job.get('root')!=str(root) or job.get('stream')!=stream):
+            fail('Review no longer owns this test request')
+        if R.E.digest(previous)!=request['previous'] or (previous and previous.get('state')!='passed'):
+            fail('Standalone test state changed. Inspect Tests before review.')
+        c,path=config(root,stream)
+        fp=fingerprint(root,stream,c)
+        if fp!=request['inputs']: fail('Standalone inputs changed before collection')
+        s=dict(state='queued',token=uuid.uuid4().hex[:12],fresh=fresh,stream=stream,root=str(root),
+               head=R.git(root,'rev-parse','HEAD'),fingerprint=fp,config=c,config_path=path,
+               results=[],heartbeat=time.time(),started=R.now(),review_token=review_token)
+        R.write(runtime/'state.json',s)
+        run_checks(ctx,s,owner=notify)
+        return s
+
+def run_checks(ctx,s,owner=None):
+    """One finite suite under the Tests worker lock, including review-owned runs."""
+    root,stream,runtime,review,packet,key=ctx
+    token=s['token']
+    def tick():
+        s['heartbeat']=time.time();R.write(runtime/'state.json',s)
+        if owner: owner(s)
+    try:
+        if not owner: active_guard(root,stream,review,key)
+        c,_=config(root,stream)
+        if recorded_inputs(root,stream,c,s['fingerprint'])!=s['fingerprint']:fail('Files changed after test request; rerun against the current version')
+        if not owner:
             R.scratch(root)
-            # Adding scratch exclusion can change .gitignore. Capture the actual version that runs.
-            s['fingerprint']=fingerprint(root,stream,c)
-            artifacts=R.safe(root,'scratch/tests/'+token);artifacts.mkdir(parents=True,exist_ok=False)
-            # Reuse saved Compose settings only; this never creates or starts Docker resources.
+        # Adding scratch exclusion can change .gitignore. Capture the actual version that runs.
+        s['fingerprint']=fingerprint(root,stream,c)
+        artifacts=R.safe(root,'scratch/tests/'+token);artifacts.mkdir(parents=True,exist_ok=False)
+        # Reuse saved Compose settings only; this never creates or starts Docker resources.
+        if not owner:  # A review already loaded its saved environment.
             env=sp.run([str(BIN/'work'),'_herdr-env',stream],cwd=root,capture_output=True,text=True,timeout=15)
             if env.returncode:fail((env.stderr or env.stdout).strip() or 'Cannot load saved Work environment')
             values=json.loads(env.stdout)
             for k in list(os.environ):
                 if k.startswith('COMPOSE_'):del os.environ[k]
             os.environ.update({k:v for k,v in values.items() if isinstance(v,str)})
-            s.update(state='running',message='Running configured checks. No Claude usage.');tick()
-            receipts=R.E.Receipts(runtime,root,s['fingerprint'],s.get('fresh',False),R.safe)
-            def progress(active,waiting):
-                s.update(current=active[0] if active else None,current_ids=active,
-                         message='Waiting for host validation capacity' if waiting else 'Running configured checks.')
-                tick()
-            def execute(x,i,heartbeat):
-                print('Running '+x['id']+' '+json.dumps(x['argv']),flush=True)
-                return R.check(root,c,x['id'],artifacts,i,tick=heartbeat)
-            R.runner.run(root,c['checks'],receipts,artifacts,s['results'],execute,progress,tick,review=False)
-            s['state']='passed' if all(x['exit_code']==0 for x in s['results']) else 'failed'
-            current,_=config(root,stream)
-            after=fingerprint(root,stream,current)
-            receipts.publish(c['checks'],s['results'],after)
-            if after!=s['fingerprint']:
-                s.update(state='stale',message='Test inputs changed during the run. Refresh affected checks.')
-            elif any(x['id']==R.ios.CHECK and x.get('runner_error') for x in s['results']):
-                s.update(state='incomplete',message=next(x['runner_error'] for x in s['results'] if x['id']==R.ios.CHECK))
-            else:
-                reused=sum(bool(x.get('reused_from')) for x in s['results'])
-                s['message']=f'Configured checks finished ({reused} reused). This is not independent review or full feature verification.'
-        except (RuntimeError,OSError,ValueError,sp.SubprocessError) as e:s.update(state='incomplete',message=str(e))
-        finally:s.update(finished=R.now(),current=None,current_ids=[]);tick()
-        print(s['state']+': '+s['message'],flush=True)
+        s.update(state='running',message='Running configured checks. No Claude usage.');tick()
+        receipts=R.E.Receipts(runtime,root,s['fingerprint'],s.get('fresh',False),R.safe)
+        def progress(active,waiting):
+            s.update(current=active[0] if active else None,current_ids=active,
+                     message='Waiting for host validation capacity' if waiting else 'Running configured checks.')
+            tick()
+        def execute(x,i,heartbeat):
+            print('Running '+x['id']+' '+json.dumps(x['argv']),flush=True)
+            return R.check(root,c,x['id'],artifacts,i,tick=heartbeat)
+        R.runner.run(root,c['checks'],receipts,artifacts,s['results'],execute,progress,tick,review=False)
+        s['state']='passed' if all(x['exit_code']==0 for x in s['results']) else 'failed'
+        current,_=config(root,stream)
+        after=fingerprint(root,stream,current)
+        receipts.publish(c['checks'],s['results'],after)
+        if after!=s['fingerprint']:
+            s.update(state='stale',message='Test inputs changed during the run. Refresh affected checks.')
+        elif any(x['id']==R.ios.CHECK and x.get('runner_error') for x in s['results']):
+            s.update(state='incomplete',message=next(x['runner_error'] for x in s['results'] if x['id']==R.ios.CHECK))
+        else:
+            reused=sum(bool(x.get('reused_from')) for x in s['results'])
+            s['message']=f'Configured checks finished ({reused} reused). This is not independent review or full feature verification.'
+    except (RuntimeError,OSError,ValueError,sp.SubprocessError) as e:s.update(state='incomplete',message=str(e))
+    finally:s.update(finished=R.now(),current=None,current_ids=[]);tick()
+    print(s['state']+': '+s['message'],flush=True)
 
 def retry_rejected(ctx,old,diagnosis):
     """Migrate only a legacy, explicitly rejected send and its exact receipt."""
