@@ -50,6 +50,11 @@ explicit configuration error rather than silently changing the agent's role.
 4. The same stream stays selected. The destination gets a fresh conversation
    with the shared handoff and its own role instructions.
 
+When moving from Studio to Work, **Opening Work · Docker setup** can take a few
+minutes on the first build. Studio may show its resume menu during that time.
+Leave the menu alone. The stream switches automatically when the controller
+verifies the Work terminal. Open **Checkpoint details** to see the elapsed time.
+
 Progress and errors use the existing checkpoint display and notifications.
 A failed save/commit/push keeps the current conversation. Retry preserves verified
 steps. An uncertain launch acknowledgement is never automatically replayed:

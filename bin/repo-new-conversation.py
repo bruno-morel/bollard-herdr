@@ -311,6 +311,54 @@ def restart(target, start=True):
     )
 
 
+def launch_handoff(root, stream, flow, job):
+    """Wait for this one launch, keeping its logs on the checkpoint terminal."""
+    handoff = job["handoff"]
+    command = [
+        sys.executable, str(BIN / "repo_herdr.py"), handoff["base"], stream,
+        "--profile", handoff["id"], "--agent", handoff["agent"], "--new-chat",
+    ]
+    # Work may spend minutes in compose up --build before it creates a pane.
+    # Only the controller writes the heartbeat. A dead controller still expires.
+    with sp.Popen(command, cwd=root) as launcher:
+        while True:
+            try:
+                code = launcher.wait(timeout=15)
+                break
+            except sp.TimeoutExpired:
+                job["heartbeat"] = time.time()
+                R.write(flow / "new-chat.json", job)
+    if code:
+        raise RuntimeError(
+            f"Checkpoint saved. The {handoff['id']} launcher exited with status {code}. "
+            "Inspect the checkpoint terminal before opening the destination."
+        )
+
+
+def handoff_terminal(root, stream, target, handoff):
+    """Confirm the launcher's recorded terminal, even if its current directory changed."""
+    import repo_herdr as H
+
+    pref = H.agent_api().preferences(root, stream, handoff["base"])
+    address = H.read_record(pref).get("address")
+    if address != target and re.fullmatch(r"t[0-9a-z]+", address or ""):
+        row = hc("get", address)
+        labels = row.get("labels") or {}
+        if (row.get("address") == address and row.get("state") == "live"
+                and labels.get("repo-tools.repo") == pref.parents[1].name
+                and labels.get("repo-tools.stream") == stream
+                and labels.get("repo-tools.role") == handoff["base"]
+                and labels.get("repo-tools.profile") == handoff["id"]
+                and labels.get("repo-tools.agent") == handoff["agent"]
+                and H.same_path(labels.get("repo-tools.checkout") or "/", root)
+                and shutdown.managed_lead(row, root, handoff["base"], stream)):
+            return address
+    raise RuntimeError(
+        "Checkpoint saved, but the destination terminal could not be verified. "
+        "Inspect the stream before opening another conversation."
+    )
+
+
 def finish_checkpoint(root, stream, flow, job, at_menu=False):
     handoff = job.get("handoff")
     if not handoff:
@@ -334,37 +382,18 @@ def finish_checkpoint(root, stream, flow, job, at_menu=False):
         restart(job["target"], start=False)
     # Persist dispatch before the side effect: uncertain acknowledgements must not replay.
     job["handoff_dispatched"] = True
-    R.write(flow / "new-chat.json", job)
+    message = f"Checkpoint verified. Opening {handoff['id']} in this stream."
+    if handoff["base"] == "work" and handoff["source_base"] != "work":
+        message += " Preparing Docker services if configured."
+    state(flow, job, "restarting", message)
     if handoff["base"] == handoff["source_base"]:
         pref = api.preferences(root, stream, handoff["base"])
         profiles.select(root, pref, handoff["base"], handoff["id"])
         hc("send", job["target"], "n")
         job["destination_terminal"] = job["target"]
     else:
-        sp.run(
-            [
-                sys.executable,
-                str(BIN / "repo_herdr.py"),
-                handoff["base"],
-                stream,
-                "--profile",
-                handoff["id"],
-                "--agent",
-                handoff["agent"],
-                "--new-chat",
-            ],
-            cwd=root,
-            check=True,
-        )
-        rows = H.local_terminals(root)
-        matches = [
-            r
-            for r in rows
-            if r.get("state") == "live"
-            and (r.get("labels") or {}).get("repo-tools.profile") == handoff["id"]
-        ]
-        if len(matches) == 1:
-            job["destination_terminal"] = matches[0]["address"]
+        launch_handoff(root, stream, flow, job)
+        job["destination_terminal"] = handoff_terminal(root, stream, job["target"], handoff)
 
 
 def receipt(a, ctx, flow):
@@ -445,7 +474,11 @@ def retry_job(a, ctx, flow):
                 raise RuntimeError(
                     "New chat menu is not available; inspect the terminal before retrying"
                 )
-            finish_checkpoint(root, stream, flow, job, at_menu=True)
+            try:
+                finish_checkpoint(root, stream, flow, job, at_menu=True)
+            except Exception as exc:
+                state(flow, job, "needs-you", str(exc))
+                raise
             state(
                 flow,
                 job,

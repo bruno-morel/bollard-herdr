@@ -723,6 +723,94 @@ if __name__ == "__main__":
 
 
 class RoleCheckpointTests(unittest.TestCase):
+    def test_slow_work_launch_keeps_checkpoint_alive_and_switches_once(self):
+        import repo_herdr as H
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flow = root / "agents/key/sample/workflow"
+            pref = flow.parent / "work.agent"
+            job = dict(token="abc", target="t1", state="restarting", stage="restarting",
+                       handoff=dict(id="work", base="work", source_base="studio", agent="codex"))
+            labels = H.terminal_labels("work", "key", "sample", root, "codex", "space", "tab")
+            labels["repo-tools.profile"] = "work"
+            row = dict(address="t2", state="live", labels=labels,
+                       argv=["work", "_herdr-pane", "sample"], cwd=str(root / "subdir"))
+            now = 1000
+
+            def wait(timeout):
+                nonlocal now
+                saved = N.R.read(flow / "new-chat.json")
+                self.assertTrue(saved["handoff_dispatched"])
+                self.assertNotIn("destination_terminal", saved)
+                self.assertEqual(saved["heartbeat"], now)
+                report = N.O.describe("checkpoint", saved, now=now + timeout)
+                self.assertTrue(report["operation"]["active"])
+                self.assertIsNone(report["operation"]["notification"])
+                self.assertIn("Opening Work", report["operation"]["label"])
+                self.assertIn("Docker", report["message"])
+                self.assertIn("Opening Work", N.O.stream_activity(report, {}, {}, {}, now)["current"])
+                if now < 1180:
+                    now += timeout
+                    raise sp.TimeoutExpired("launcher", timeout)
+                H.write_record(pref, {"address": "t2"})
+                return 0
+
+            with patch.object(N.time, "time", side_effect=lambda: now), patch.object(
+                N, "hc", side_effect=[{"address": "t1"}, row]
+            ) as hc, patch.object(H, "agent_api") as api, patch.object(
+                H, "local_terminals", return_value=[]
+            ), patch.object(N.handoffs, "validate"), patch.object(N.handoffs, "prepare"), patch.object(
+                N, "restart"
+            ) as restart, patch.object(N.sp, "Popen") as launch:
+                api.return_value.preferences.return_value = pref
+                launch.return_value.__enter__.return_value.wait.side_effect = wait
+                N.finish_checkpoint(root, "sample", flow, job)
+                restart.assert_called_once_with("t1", start=False)
+                launch.assert_called_once()
+                hc.assert_called_with("get", "t2")
+                self.assertEqual(job["destination_terminal"], "t2")
+                self.assertEqual(now, 1180)
+                N.state(flow, job, "started", "Done")
+                report = N.O.describe("checkpoint", job, now=now)
+                self.assertTrue(report["operation"]["success"])
+                self.assertIn("Work opened", report["message"])
+
+    def test_handoff_refuses_unverified_or_wrong_stream_terminal(self):
+        import repo_herdr as H
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pref = root / "agents/key/sample/work.agent"
+            pref.parent.mkdir(parents=True)
+            handoff = dict(id="work", base="work", agent="codex")
+            with patch.object(H, "agent_api") as api, patch.object(N, "hc") as hc:
+                api.return_value.preferences.return_value = pref
+                with self.assertRaisesRegex(RuntimeError, "could not be verified"):
+                    N.handoff_terminal(root, "sample", "t1", handoff)
+                hc.assert_not_called()
+                H.write_record(pref, {"address": "t2"})
+                labels = H.terminal_labels("work", "key", "other", root, "codex", "space", "tab")
+                labels["repo-tools.profile"] = "work"
+                hc.return_value = dict(address="t2", state="live", labels=labels,
+                                       argv=["work", "_herdr-pane", "sample"])
+                with self.assertRaisesRegex(RuntimeError, "could not be verified"):
+                    N.handoff_terminal(root, "sample", "t1", handoff)
+
+    def test_failed_destination_launch_is_not_success_or_replayable(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(N.sp, "Popen") as launch:
+            root = Path(tmp)
+            job = dict(state="restarting", token="abc", target="t1", handoff_dispatched=True,
+                       handoff=dict(id="work", base="work", source_base="studio", agent="codex"))
+            launch.return_value.__enter__.return_value.wait.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "launcher exited"):
+                N.launch_handoff(root, "sample", root, job)
+            N.state(root, job, "needs-you", "Launch failed")
+            self.assertFalse(N.O.describe("checkpoint", job)["operation"]["can_retry"])
+            with self.assertRaises(RuntimeError):
+                N.O.require_retry("checkpoint", job, "abc")
+            launch.assert_called_once()
+
     def test_shutdown_accepts_exit_that_did_not_start_a_model_turn(self):
         with patch.object(N, "hc", side_effect=[{"state": "live", "status": {"state": "done"}}, {"started": False}, {"state": "live"}]) as hc, patch.object(
             N, "agent_running", side_effect=[True, False]

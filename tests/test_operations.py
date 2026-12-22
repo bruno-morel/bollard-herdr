@@ -26,6 +26,17 @@ class Operations(unittest.TestCase):
         self.assertTrue(result["operation"]["stalled"])
         self.assertFalse(result["operation"]["can_retry"])
 
+    def test_dead_handoff_still_stalls_and_same_base_does_not_claim_docker_setup(self):
+        job = dict(token="a", state="restarting", heartbeat=100, updated=100, handoff_dispatched=True,
+                   handoff=dict(id="design", base="studio", source_base="studio"))
+        progress = O.describe("checkpoint", job, now=120)
+        self.assertNotIn("Docker", progress["message"])
+        self.assertIn("Opening design", progress["message"])
+        expired = O.describe("checkpoint", job, now=191)
+        self.assertTrue(expired["operation"]["stalled"])
+        self.assertFalse(expired["operation"]["can_retry"])
+        self.assertIn("Lost contact", expired["message"])
+
     def test_completion_elapsed_time_stops(self):
         result = O.describe(
             "checkpoint",

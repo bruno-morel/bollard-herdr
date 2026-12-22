@@ -71,6 +71,7 @@ def retry_allowed(kind, job):
     """Display eligibility only. Controllers still revalidate locks and evidence."""
     return bool(
         not job.get("close_stream")
+        and not job.get("handoff_dispatched")
         and job.get("token")
         and job.get("state") == "needs-you"
         and (kind == "checkpoint" or job.get("action") == "open")
@@ -118,6 +119,25 @@ def describe(kind, job, *, now=None):
     )
     if job.get("close_stream"):
         stages = (*CHECKPOINT_STAGES[:-2], "closing", "closed")
+    labels = CHECKPOINT_LABELS
+    handoff = job.get("handoff")
+    if kind == "checkpoint" and handoff and handoff.get("id"):
+        destination = handoff["id"]
+        if destination in ("work", "studio"):
+            destination = destination.title()
+        opening = "Opening " + destination
+        if handoff.get("base") == "work" and handoff.get("source_base") == "studio":
+            opening += " · Docker setup"
+        confirmed = (job.get("destination_terminal") and job.get("destination_terminal") != job.get("target"))
+        finish = destination + (" opened" if confirmed else " requested")
+        labels = dict(labels, restarting=opening, started=finish)
+        if out.get("state") == "started" and confirmed:
+            out["message"] = f"Checkpoint verified. {destination} opened in the same stream."
+        elif out.get("state") == "restarting" and job.get("handoff_dispatched"):
+            seconds = max(0, int(now - timestamp(job.get("updated"), now)))
+            out["message"] = f"{opening} · {seconds // 60}m {seconds % 60}s. The view will switch when the terminal is ready."
+        elif stalled and job.get("handoff_dispatched"):
+            out["message"] = f"Lost contact with the handoff controller. Check {destination} before opening another conversation."
     index = stages.index(stage) if stage in stages else -1
     steps = []
     for i, name in enumerate(stages):
@@ -134,7 +154,7 @@ def describe(kind, job, *, now=None):
         steps.append(
             {
                 "stage": name,
-                "label": CHECKPOINT_LABELS.get(name, name.title()),
+                "label": labels.get(name, name.title()),
                 "status": status,
             }
         )
@@ -143,7 +163,7 @@ def describe(kind, job, *, now=None):
         "version": 1,
         "kind": kind,
         "stage": stage,
-        "label": CHECKPOINT_LABELS.get(stage, stage.replace("-", " ").title()),
+        "label": labels.get(stage, stage.replace("-", " ").title()),
         "active": active and not stalled,
         "stalled": stalled,
         "failed": failed,
@@ -205,6 +225,8 @@ def stream_activity(checkpoint, receipt, tests, workflow, now):
     if op:
         title = "Shutdown" if checkpoint.get("close_stream") else "Checkpoint"
         current = title + " · " + op["label"] if op["active"] or op["failed"] else ""
+        if checkpoint.get("handoff") and op["active"] and op["stage"] == "restarting":
+            current = op["label"]
         last = ""
         if receipt.get("head") and receipt.get("token") == checkpoint.get("token"):
             last = "Checkpoint verified · " + receipt["head"][:8]
