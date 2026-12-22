@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import repo_auto_confirm as policy
 
 spec = importlib.util.spec_from_file_location('transfer', Path(__file__).with_name('repo-transfer.py'))
 T = importlib.util.module_from_spec(spec)
@@ -74,6 +75,14 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(self.git(self.src, 'status', '--porcelain'), before)
         self.assertEqual(self.prepare, [])
         self.assertIn('Preview only', self.output.getvalue())
+
+    def test_host_default_applies_only_to_new_transfer_destination(self):
+        with patch.object(policy, "new_stream_default", return_value=True) as default:
+            self.transfer()
+            default.assert_not_called()
+            self.transfer(apply=True)
+            self.assertTrue(policy.Stream(self.target, "demo").enabled())
+            default.assert_called_once_with()
 
     def test_apply_preserves_brief_and_source_and_marks_old_implementation(self):
         before = self.git(self.src, 'status', '--porcelain')

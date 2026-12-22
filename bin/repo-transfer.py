@@ -307,7 +307,10 @@ def transfer(a):
     ):
         fail("destination changed during preview; retry")
     target.parent.mkdir(parents=True, exist_ok=True)
+    from repo_auto_confirm import initialize_new_stream
+
     git(dest, "worktree", "add", "-b", branch, str(target), tip)
+    initialize_new_stream(target, a.stream)
     print(
         "Created " + str(target) + "; this path is retained if a later step fails.",
         flush=True,

@@ -519,7 +519,11 @@ No extra reviewer calls or Claude allowance changes are involved.
 
 ### Auto-confirm safe commands
 
-Open **Information → Agents & progress** in Herdr Desktop or **Information → Agent** on iPhone and iPad. **Auto-confirm safe commands** appears below the lead agent’s details. Both apps update the host setting for that worktree. Work and Studio share it. New worktrees start with it off.
+Open **Information → Agents & progress** in Herdr Desktop or **Information → Agent** on iPhone and iPad. **Auto-confirm safe commands** appears below the lead agent’s details. Turning it on or off in either app changes that worktree for both Work and Studio. Your choice survives retries, role changes and restarts.
+
+On JumpBox, new Work and Studio streams start with auto-confirm on. The launcher applies this default once when it creates a new branch, including a transfer into a new destination stream. Existing worktrees keep their settings. Recovering an old branch into a fresh checkout starts with auto-confirm off.
+
+The host opts in with a private file at `~/.config/bollard/auto-confirm-new` containing `1` followed by a newline (mode `0600`). Removing the file changes the default for future streams only. Hosts without this file start with auto-confirm off.
 
 Managed Codex Work and Studio conversations pick up the native shell integration and stream tool on launch or resume. Both read the setting before each operation. Eligible ordinary shell commands run through the same bounded stream executor, including when the phone is disconnected. It supports local file listings and reads, process listings, grep, print-only sed ranges, health checks on a port published by the stream, and public Wikimedia Commons resources and Flickr photo pages saved to ignored scratch files (up to 16 MiB per download).
 

@@ -292,6 +292,10 @@ def prepare(path, source, stream, folder=None, ref=None, checkout=None, retry=Fa
                         str(destination),
                         ref,
                     )
+                if source == "new":
+                    from repo_auto_confirm import initialize_new_stream
+
+                    initialize_new_stream(destination, stream)
                 target = dict(path=str(destination), branch=branch, stream=stream)
         # Keep original port allocation, environment source, Docker and recovery behavior.
         p = sp.run(

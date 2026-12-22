@@ -44,6 +44,28 @@ class AutoConfirm(unittest.TestCase):
         plan = pipeline.parse(command)
         return pipeline.evaluate(plan, policy.Stream(self.tree, "demo"), self.tree, check_only=True)
 
+    def test_only_private_login_account_setting_enables_new_streams(self):
+        setting = self.base / ".config/bollard/auto-confirm-new"
+        setting.parent.mkdir(parents=True)
+        with patch.dict(os.environ, HOME=str(self.base)), patch.object(policy.pwd, "getpwuid") as account:
+            account.return_value.pw_dir = str(self.base)
+            self.assertFalse(policy.new_stream_default())
+            setting.write_bytes(b"1\n")
+            setting.chmod(0o600)
+            self.assertTrue(policy.new_stream_default())
+            with patch.dict(os.environ, HOME=str(self.tree)):
+                self.assertFalse(policy.new_stream_default())
+            setting.chmod(0o644)
+            self.assertFalse(policy.new_stream_default())
+            setting.chmod(0o600)
+            setting.write_bytes(b"1\nextra")
+            self.assertFalse(policy.new_stream_default())
+            other = setting.with_name("other")
+            setting.rename(other)
+            other.write_bytes(b"1\n")
+            setting.symlink_to(other)
+            self.assertFalse(policy.new_stream_default())
+
     def test_setting_is_shared_live_and_expires_with_worktree(self):
         self.assertFalse(self.switch("status"))
         with self.assertRaises(policy.Manual):

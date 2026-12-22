@@ -2,9 +2,11 @@
 import hashlib
 import os
 from pathlib import Path
+import pwd
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import tempfile
 from urllib.parse import urlsplit
@@ -76,6 +78,40 @@ class Stream:
         if any(part.casefold() == ".git" for part in path.relative_to(self.root).parts) or not (path.is_file() or directory and path.is_dir()):
             raise Manual("Use a regular file or directory in this worktree")
         return str(path)
+
+
+def new_stream_default():
+    # A checkout or alternate HOME must never supply the host's consent.
+    uid = os.getuid()
+    home = Path(pwd.getpwuid(uid).pw_dir)
+    if Path.home() != home:
+        return False
+    config = home / ".config" / "bollard"
+    try:
+        for parent in (config.parent, config):
+            info = parent.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
+                return False
+        path = config / "auto-confirm-new"
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            info = os.fstat(f.fileno())
+            return (stat.S_ISREG(info.st_mode) and info.st_uid == uid
+                    and not info.st_mode & 0o077 and f.read(3) == b"1\n")
+    except OSError:
+        return False
+
+
+def initialize_new_stream(cwd, name):
+    # Only called at branch creation. A missing marker later means Off, even
+    # on a host that starts new streams with auto-confirm enabled.
+    if new_stream_default():
+        stream = Stream(cwd, name)
+        try:
+            fd = os.open(stream.marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"1\n")
 
 
 def bounded(argv, cwd, seconds=30, *, max_bytes=65536, require_complete=False, env=None):

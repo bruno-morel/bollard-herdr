@@ -2,9 +2,13 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess as sp
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import repo_auto_confirm as policy
 
 RECOVER = Path(__file__).with_name('work-recover.py')
 
@@ -41,6 +45,22 @@ class RecoveryTests(unittest.TestCase):
 
     def existing_tree(self):
         self.git('worktree', 'add', '-b', 'codex/demo', str(self.target), 'main')
+
+    def prepare_with_default_on(self):
+        argv = [str(RECOVER), str(self.root), str(self.state), str(self.trees), str(self.runtime), 'demo']
+        self.addCleanup(os.umask, os.umask(0o077))
+        with patch.object(os.sys, 'argv', argv), patch.object(policy, 'new_stream_default', return_value=True):
+            runpy.run_path(str(RECOVER), run_name='__main__')
+
+    def test_direct_creation_uses_host_default(self):
+        self.prepare_with_default_on()
+        self.assertTrue(policy.Stream(self.target, 'demo').enabled())
+
+    def test_pushed_branch_recovery_does_not_inherit_host_default(self):
+        self.git('push', 'origin', 'main:refs/heads/codex/demo')
+        self.git('update-ref', '-d', 'refs/remotes/origin/codex/demo')
+        self.prepare_with_default_on()
+        self.assertFalse(policy.Stream(self.target, 'demo').enabled())
 
     def test_new_stream_uses_origin_main_and_writes_private_state(self):
         result = self.recover()

@@ -221,6 +221,10 @@ with (runtime / "recovery.lock").open("a") as lock:
         target.parent.mkdir(parents=True, exist_ok=True)
         if base:
             git("worktree", "add", "-b", branch, str(target), base)
+            if base == "refs/remotes/origin/main":
+                from repo_auto_confirm import initialize_new_stream
+
+                initialize_new_stream(target, slug)
         else:
             git("worktree", "add", str(target), branch)
 
