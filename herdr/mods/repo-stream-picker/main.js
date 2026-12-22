@@ -10,6 +10,9 @@ import {
 import {
   v_flex,
   h_flex,
+  Progress,
+  ProgressTrack,
+  ProgressIndicator,
   Input,
   InputState,
   VirtualListScrollHandle
@@ -429,6 +432,11 @@ export default class StreamPicker extends View {
         .child(div().font_semibold().child('Hand off to…'))
         .child(caption('Save progress, commit and push this stream, then start the destination role. The current agent must be idle.'))
         .child(select('handoff-role', 'Destination role', this.role, choices, (id, cx) => {this.role=id;cx.notify();}))
+        .when(this.busy, e => e.child(Progress.new('handoff-request').indeterminate(true)
+          .accessibility_label('Requesting handoff').w_full()
+          .child(ProgressTrack.new().w_full().h(4).rounded(2).bg(t.border)
+            .child(ProgressIndicator.new().w_full().h_full().rounded(2).bg(t.accent)
+              .loop('opacity', {from:0.25, to:1, period:1500})))))
         .when(!!this.error, e => e.child(div().text_color(t.danger || t.foreground).child(this.error)))
         .child(this.button('handoff-submit', this.busy ? 'Starting checkpoint…' : 'Save checkpoint & hand off', cx => this.submit(cx), {strong:true}));
     }

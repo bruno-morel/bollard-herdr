@@ -53,7 +53,8 @@ explicit configuration error rather than silently changing the agent's role.
 When moving from Studio to Work, **Opening Work · Docker setup** can take a few
 minutes on the first build. Studio may show its resume menu during that time.
 Leave the menu alone. The stream switches automatically when the controller
-verifies the Work terminal. Open **Checkpoint details** to see the elapsed time.
+verifies the Work terminal. On desktop, the stream header shows the current
+step and elapsed time. Click the progress bar for **Checkpoint details**.
 
 Progress and errors use the existing checkpoint display and notifications.
 A failed save/commit/push keeps the current conversation. Retry preserves verified

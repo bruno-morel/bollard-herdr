@@ -2,6 +2,7 @@ import {AttachmentStrip, PictureViewer} from './attachments.js';
 import {mobileRequests,publishViews,placeMobile} from './mobile-sync.js';
 import Move, {receiveMove} from './move.js';
 import {streamStatus} from './activity.js';
+import {checkpointProgress, checkpointBar} from './checkpoint.js';
 import {attentionRows,focusAttention,requestAttention} from './attention.js';
 import {
   operation,
@@ -91,8 +92,10 @@ import {
 function laneStatus(context, lead) {
   const key = JSON.stringify([context?.on, context?.cwd]);
   const report = (shared('repo.checkpoint-status') || {})[key];
-  return streamStatus(lead, relatives(context), report?.activity_by_role?.[context?.role] || report?.activity,
+  const health = streamStatus(lead, relatives(context), report?.activity_by_role?.[context?.role] || report?.activity,
     (shared('repo.operation-errors') || {})[key]);
+  const progress = checkpointProgress(report, {...context, terminal:lead?.address || context?.terminal}, health.bad);
+  return {...health, progress};
 }
 
 function find(n, id) {
@@ -638,10 +641,11 @@ export default class Portrait extends View {
       const key = JSON.stringify([c?.on, c?.cwd]);
       const job = (shared('repo.checkpoint-status') || {})[key];
       return v_flex().p(12).gap(6).bg(t.background).text_color(t.foreground)
-        .child(div().font_semibold().child(summary.current))
+        .child(summary.progress ? checkpointBar(summary.progress, t) : div().font_semibold().child(summary.current))
+        .when(!!summary.progress?.message, e => e.child(div().text_size(12).child(summary.progress.message)))
         .child(div().text_size(12).child('Last confirmed · ' + summary.last))
-        .child(div().text_size(12).text_color(summary.attention ? t.blocked : t.muted).child(summary.action))
-        .child(div().text_size(10).text_color(t.muted).child(summary.timing))
+        .when(!summary.progress || summary.attention, e => e.child(div().text_size(12).text_color(summary.attention ? t.blocked : t.muted).child(summary.action)))
+        .when(!summary.progress, e => e.child(div().text_size(10).text_color(t.muted).child(summary.timing)))
         .when(!!job?.state, e => e.child(control('checkpoint-details', 'Checkpoint details', () => {
           closeOverlay(p.overlay);
           openOverlay({mod:'repo-portrait', kind:'dialog', width:430, props:{kind:'progress', key}});
@@ -650,11 +654,14 @@ export default class Portrait extends View {
     if (this.kind === 'progress') {
       const job = (shared('repo.checkpoint-status') || {})[p.key] || {},
         op = operation(job),
-        bad = op.failed;
+        error = (shared('repo.operation-errors') || {})[p.key],
+        progress = checkpointProgress(job, null, error);
       return v_flex().p(16).gap(10).bg(t.background).text_color(t.foreground)
-        .child(div().font_semibold().child('Conversation checkpoint'))
-        .children((op.steps || []).map(step => div().text_size(12).text_color(step.status === 'failed' ? t.blocked : step.status === 'active' ? t.accent : t.muted).child(stepText(step))))
-        .child(div().text_size(12).text_color(bad ? t.blocked : t.foreground).child(job.message || 'Waiting for checkpoint status…'))
+        .child(div().font_semibold().child(job.handoff ? 'Role handoff' : 'Conversation checkpoint'))
+        .when(!!progress, e => e.child(checkpointBar(progress, t)))
+        .children((op.steps || []).map(step => div().text_size(12).text_color(step.status === 'failed' ? t.blocked : step.status === 'active' ? t.accent : t.muted)
+          .child(stepText(progress && step.status === 'active' ? {...step, label:progress.label} : step))))
+        .child(div().text_size(12).text_color(op.failed || error ? t.blocked : t.foreground).child(error || progress?.message || job.message || 'Waiting for checkpoint status…'))
         .when(op.can_retry, e => e.child(control('retry-checkpoint', 'Retry unfinished step', () => {
           const c = Object.values(shared(KEY) || {}).find(c => JSON.stringify([c.on, c.cwd]) === p.key);
           if (c) this.newConversation({
@@ -744,11 +751,20 @@ export default class Portrait extends View {
           compact: true
         }));
     }
-    if (this.kind === 'empty') return v_flex().size_full().justify_center().items_center().gap(12).bg(t.background).text_color(t.muted)
-      .child(div().text_size(16).child((c?.repo || 'Repository') + ' · ' + (c?.stream || '')))
-      .child(div().text_size(12).child('No live ' + (c?.role === 'studio' ? 'Studio' : 'Work') + ' conversation in Herdr.'))
-      .child(this.button('empty-open', c ? 'Open conversation' : 'Choose stream', () => c ? dialog(lane, 'open') : picker(lane)))
-      .child(div().text_size(11).child('Your checkout and saved conversations remain available.'));
+    if (this.kind === 'empty') {
+      const empty = v_flex().size_full().justify_center().items_center().gap(12).bg(t.background).text_color(t.muted)
+        .child(div().text_size(16).child((c?.repo || 'Repository') + ' · ' + (c?.stream || '')));
+      // The source terminal may disappear before the new one is verified.
+      // Offering Open here would invite a second launch.
+      const progress = c && laneStatus(c, lead).progress;
+      if (progress) return empty.child(v_flex().w_full().max_w(360).px(12).gap(8)
+        .child(checkpointBar(progress, t))
+        .when(!!progress.message, e => e.child(div().text_size(12).child(progress.message))));
+      return empty
+        .child(div().text_size(12).child('No live ' + (c?.role === 'studio' ? 'Studio' : 'Work') + ' conversation in Herdr.'))
+        .child(this.button('empty-open', c ? 'Open conversation' : 'Choose stream', () => c ? dialog(lane, 'open') : picker(lane)))
+        .child(div().text_size(11).child('Your checkout and saved conversations remain available.'));
+    }
     if (this.kind === 'layout-menu') {
       const ids = laneIds(layout()),
         configs = shared(KEY) || {};
@@ -766,13 +782,16 @@ export default class Portrait extends View {
         .child(control('cancel-remove-view', 'Keep view', (_e, cx) => { this.confirmRemove=null; cx.notify(); }));
       if (p.operation === 'remove' && this.shutdown) {
         const {id, context, token} = this.shutdown;
-        const job = (shared('repo.checkpoint-status') || {})[JSON.stringify([context.on, context.cwd])];
+        const key = JSON.stringify([context.on, context.cwd]);
+        const job = (shared('repo.checkpoint-status') || {})[key];
         const result = token && job?.token === token ? job : null;
+        const progress = checkpointProgress(result, context, (shared('repo.operation-errors') || {})[key]);
         el = el.child(div().font_semibold().child(context.repo + ' / ' + context.stream));
         if (result?.state === 'closed') return el
           .child(div().text_size(12).child(result.message))
           .child(control('finish-close', 'Close saved view', (_e, cx) => this.finishShutdown(cx), {strong:true}));
         if (this.busy || token && !result?.operation?.failed) return el
+          .when(!!progress, e => e.child(checkpointBar(progress, t)))
           .child(div().text_size(12).child(result?.message || 'Requesting shutdown…'))
           .when(!!token, e => e.child(control('continue-background', 'Return to conversation', () => closeOverlay(p.overlay))));
         const back = control('back-shutdown', 'Back', (_e, cx) => { this.shutdown=null; this.error=''; cx.notify(); });
@@ -1001,6 +1020,7 @@ export default class Portrait extends View {
       failed = panels => panelFailed(lane, c, panels);
     const health = laneStatus(c, lead);
     const compact = (this.width || 1500) < 1250;
+    const statusWidth = compact ? (health.progress ? 110 : 100) : 190;
     return h_flex().id('stream-controls').size_full().px(8).gap(4).items_center().bg(t.chrome).text_color(t.foreground)
       .on_size_change((size, cx) => {
         if ((size.width < 1250) !== ((this.width || 1500) < 1250)) {
@@ -1020,11 +1040,15 @@ export default class Portrait extends View {
         icon: 'refresh',
         compact: true
       })))
-      .child(div().id('stream-status').max_w(compact ? 100 : 190).truncate().text_size(11)
+      .child(div().id('stream-status').max_w(statusWidth).min_w(0).text_size(11)
+        .when(!!health.progress, e => e.w(statusWidth))
+        .when(!health.progress, e => e.truncate())
         .text_color(health.bad || health.attention ? t.blocked : t.muted).cursor_pointer()
         .on_click(() => openOverlay({mod:'repo-portrait', kind:'popup', width:335, props:{kind:'stream-status', lane}}))
-        .tooltip([health.current, 'Last confirmed · ' + health.last, health.action, health.timing].join('\n'))
-        .child(health.label))
+        .tooltip([health.progress?.description || health.current, 'Last confirmed · ' + health.last, health.action, health.timing].join('\n'))
+        .child(health.progress ? checkpointBar(health.progress, t, {
+          header:true, compact, attention:health.attention ? health.label : ''
+        }) : health.label))
       .child(div().flex_1().min_w(8))
       .child(this.attachments.render(c,lead,cx))
       .child(control('view-agent', picked === 'questions' ? 'Questions' : 'Conversation', () => openOverlay({

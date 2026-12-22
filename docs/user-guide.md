@@ -309,9 +309,14 @@ permission to merge or publish automatically.
 | Add scoped helper | Give a separate agent a bounded task; choose read-only research or isolated coding. |
 | Pause workflow | Request a pause of the managed workflow. A current bounded operation may finish first; this is not a container stop or branch deletion. |
 
-Checkpoint and opening progress show their current step. On failure, read the
-message, fix the cause and use **Retry unfinished step** / **Retry**. Retrying
-revalidates state; it does not blindly repeat a successful commit or open more windows.
+During **Hand off to…**, the stream header shows the current step and total
+elapsed time. Each segment represents one checkpoint step. The active segment
+pulses while work continues, including while Docker starts. Click the bar for
+the latest update and choose **Checkpoint details** for the full checklist.
+The conversation switches automatically when the destination is ready.
+
+On failure, read the message, fix the cause and use **Retry unfinished step**
+or **Retry** when available. Bollard checks the saved state before retrying.
 
 ### Parallel work in Studio and Work
 
