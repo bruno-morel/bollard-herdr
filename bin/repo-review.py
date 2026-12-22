@@ -5,6 +5,8 @@ import repo_agents as agents
 import repo_evidence as E
 import repo_check_runner as runner
 import repo_review_packet as packet_builder
+import repo_ios_simulator as ios
+import repo_demo_scope as demo
 from repo_checks import validate_commands
 from contextlib import contextmanager
 import fcntl
@@ -29,7 +31,8 @@ MAX_TURNS, CLAUDE_SECONDS = 24, 1200
 MAX_FILE = 256_000
 STATES = {'not-reviewed':'Not reviewed','preflight':'Running checks','reviewing':'Independent review',
           'changes-required':'Changes required','incomplete':'Blocked / incomplete',
-          'verified':'Verified for this version','stale':'Stale'}
+          'verified':'Verified for this version','stale':'Stale',
+          demo.VERIFIED:'Verified for the protected TenGays demo only'}
 
 
 def fail(s): raise RuntimeError(s)
@@ -139,7 +142,7 @@ def load_config(root,stream,base=None):
             and '\n\n---\n\n'+handoff['acceptance.md']+'\n\n---\n\n' not in implementation):
         fail(f'Generated implementation.md is out of date with acceptance.md. Preserve any custom notes, '
              f'run studio handoff build {stream} and check review-input.json before review.')
-    return c
+    return ios.configure(root,stream,c,safe)
 
 def excluded(rel,stream):
     return rel.startswith('scratch/') or rel.startswith('docs/handoffs/'+stream+'/reviews/')
@@ -275,16 +278,17 @@ def implementation_agent(runtime, explicit=None):
     return actual or explicit
 
 
-def release_plan(root,stream,runtime,c):
+def release_plan(root,stream,runtime,c,target=None):
     """Load completion lazily: its standalone runner imports this module too."""
     if not safe(root,f'docs/handoffs/{stream}/validation-plan.json').exists():
+        if target==demo.DEMO: fail('A protected demo review requires a validation plan')
         return {}
     spec=importlib.util.spec_from_file_location('review_completion',BIN/'repo-completion.py')
     gate=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gate)
     key=runtime.parent.name
     tests=runtime.parents[2]/'tests'/key/stream
-    return gate.review_plan((root,stream,tests,runtime,config_path(root,stream).parent,key),c)
+    return gate.review_plan((root,stream,tests,runtime,config_path(root,stream).parent,key),c,target=target)
 
 def unresolved_criteria(config,result):
     """Missing, duplicate and empty evidence must also be visible to the lead."""
@@ -313,7 +317,7 @@ def review_receipts(tests,root,stream,test_fp,fresh,head):
         compatible=E.compatible_source(root,stream,git,head,test_fp['source'])
     return E.Receipts(tests,root,test_fp,fresh,safe,compatible=compatible)
 
-def preflight(root,stream,runtime):
+def preflight(root,stream,runtime,target=None):
     """Pure preview. No locks, credentials, agents, checks or receipt updates."""
     preview={}
     try:
@@ -334,8 +338,10 @@ def preflight(root,stream,runtime):
                        parallel_candidates=[group for group in groups if len(group)>1],
                        prior_state=previous.get('state','not-reviewed'),prior_unresolved=unresolved,
                        report=previous.get('report'))
-        plan=release_plan(root,stream,runtime,c)
+        plan=release_plan(root,stream,runtime,c,target)
         warnings=[]
+        if plan.get('accepted_device_limits'):
+            warnings.append('Protected TenGays demo only. Accepted and still untested: '+', '.join(plan['accepted_device_limits'])+'.')
         if unresolved: warnings.append('Previously unverified: '+', '.join(unresolved)+'.')
         if plan.get('limitations'): warnings.append('Declared limitations: '+' '.join(plan['limitations']))
         return dict(preview,ready=True,plan=plan,
@@ -391,7 +397,7 @@ def snapshot_status(root,stream,runtime):
                 s=dict(s,state='stale',reason='This report predates the updated Git freshness checks; revalidate before relying on it.' if s['fingerprint'].get('algorithm')!='git-source-v2' else 'Source, tests, requirements or base branch changed since this review.')
                 if current.get('head') and s['fingerprint'].get('head') and current['head']!=s['fingerprint']['head']:
                     s['reason']=f"Reviewed {s['fingerprint']['head'][:7]}, current {current['head'][:7]}. "+s['reason']
-            elif s['state']=='verified' and s.get('review_plan') and release_plan(root,stream,runtime,c)!=s['review_plan']:
+            elif s['state'] in ('verified',demo.VERIFIED) and s.get('review_plan') and release_plan(root,stream,runtime,c,s['review_plan'].get('target'))!=s['review_plan']:
                 s=dict(s,state='stale',reason='Release evidence has changed since independent review.')
             elif (s.get('test_fingerprint') and
                   fingerprint(root,stream,c,tests=True,legacy=s['test_fingerprint'].get('algorithm')=='git-tests-v1')!=s['test_fingerprint']):
@@ -586,6 +592,8 @@ def worker(runtime,token):
         if not s or s.get('token')!=token: fail('review launch token no longer matches')
         root=Path(s['root']); stream=s['stream']; c=s['config']; artifacts=Path(s['artifacts'])
         reviewer=s.get('reviewer','claude')
+        plan=s.get('review_plan',{})
+        target=plan.get('target')
         evidence=[]; result={}; state='incomplete'; reason=''
         def tick():
             if time.time()-s.get('heartbeat',0)>10: state_set(runtime,s,heartbeat=time.time())
@@ -597,7 +605,7 @@ def worker(runtime,token):
                     if k.startswith('COMPOSE_'): del os.environ[k]
                 os.environ.update(json.loads(saved.stdout))
             if fingerprint(root,stream,c)!=s['fingerprint']: fail('source changed before review started')
-            if release_plan(root,stream,runtime,c)!=s.get('review_plan',{}):
+            if release_plan(root,stream,runtime,c,target)!=plan:
                 fail('Release evidence changed before review started. Check work review --preflight.')
             tests=runtime.parents[2]/'tests'/runtime.parent.name/stream
             test_fp=fingerprint(root,stream,c,tests=True)
@@ -616,12 +624,12 @@ def worker(runtime,token):
             if any(e['exit_code'] for e in evidence):
                 state='changes-required'; reason='Routine checks failed. Fix them before review; no model call used.'
             else:
-                if release_plan(root,stream,runtime,c)!=s.get('review_plan',{}):
+                if release_plan(root,stream,runtime,c,target)!=plan:
                     fail('Release evidence changed during checks. Check work review --preflight.')
                 env=auth() if reviewer=='claude' else review_env(reviewer)
                 if s.get('implemented_by'): independent(reviewer,s['implemented_by'])
                 prompt,pages=packet_builder.build(root,stream,s['fingerprint'],c['criteria'],evidence,
-                                                 s.get('previous_result'),artifacts,RULES,git,s.get('review_plan'))
+                                                 s.get('previous_result'),artifacts,RULES+demo.rules(plan),git,plan)
                 job=read(runtime/'job.json')
                 job.update(evidence=evidence,pages=pages,receipt_dir=str(tests))
                 write(runtime/'job.json',job)
@@ -657,15 +665,22 @@ def worker(runtime,token):
                     result={}; state='incomplete'; reason='Reviewer returned an incomplete or invalid review record.'
                 if state=='incomplete' and result:
                     reason=incomplete_reason(c,result)
+                if state=='verified' and plan.get('limitations'):
+                    state='incomplete'; reason='Remaining limitations: '+' '.join(plan['limitations'])
+                elif state=='verified' and target==demo.DEMO:
+                    state=demo.VERIFIED
                 if (fingerprint(root,stream,load_config(root,stream))!=s['fingerprint']
                         or fingerprint(root,stream,c,tests=True)!=test_fp
-                        or release_plan(root,stream,runtime,c)!=s.get('review_plan',{})):
+                        or release_plan(root,stream,runtime,c,target)!=plan):
                     state='stale'; reason='The reviewed files or requirements changed during the review.'
         except (RuntimeError,OSError,ValueError,sp.SubprocessError) as e: reason=str(e); state='incomplete'
         rel='docs/handoffs/'+stream+'/reviews/'+s['cycle']+'/round-'+str(s['attempt'])+'.md'
         report=safe(root,rel); report.parent.mkdir(parents=True,exist_ok=True)
         lines=['# Independent feature review','',STATES[state],'',f'Reviewed at: {now()}',f'Commit: {s["fingerprint"]["head"]}',f'Source fingerprint: {s["fingerprint"]["digest"]}',
                f'Reviewer: {reviewer}', f'Review calls recorded this cycle: {s["calls"]}','']
+        if target==demo.DEMO:
+            lines+=['## Protected TenGays demo only','', 'Accepted for this demo and still unverified on hardware. Production checks remain required.','']
+            lines+=['- '+gap for gap in plan['accepted_device_limits']]+['', 'Decision record: '+plan['acceptance_record'],'']
         if state=='incomplete' and result and reason==incomplete_reason(c,result):
             missing=unresolved_criteria(c,result)
             if missing: lines.extend(['Unverified criteria: '+', '.join(missing),''])
@@ -704,11 +719,13 @@ def launch(root,stream,runtime,packet,key,args):
     if not account['ready']: fail(account['message']+' Next: '+account['command'])
     if not config_path(root,stream).exists(): fail('Prepare review inputs first: work review --prepare. Then fill the acceptance criteria and project test commands.')
     c=load_config(root,stream,args.base)
-    if args.base: write(config_path(root,stream),c)
+    if args.base:
+        path=config_path(root,stream)
+        write(path,dict(read(path),base=args.base))
     scratch(root); fp=fingerprint(root,stream,c)
     with lock(runtime/'launch.lock'):
         ensure_tests_idle(runtime)
-        plan=release_plan(root,stream,runtime,c)
+        plan=release_plan(root,stream,runtime,c,getattr(args,'target',None))
         previous=read(runtime/'state.json')
         if previous and previous.get('state') in ('preflight','reviewing'):
             try:
@@ -757,15 +774,18 @@ def main():
     mode.add_argument('--follow-up',action='store_true'); mode.add_argument('--new-cycle',action='store_true',help='start a new review history cycle; prior reports are preserved')
     mode.add_argument('--preflight',action='store_true',help='Preview inputs, linked evidence, release coverage and reuse without running checks or a reviewer')
     p.add_argument('--fresh',action='store_true',help='Run all checks again even when matching passing logs exist')
+    p.add_argument('--target',choices=('production',demo.DEMO),help='Production always requires all device evidence. Demo scope requires prior host authorization.')
     p.add_argument('--reviewer',choices=agents.AGENTS,help='Independent reviewer; defaults to Claude or the current cycle reviewer')
     p.add_argument('--implemented-by',choices=agents.AGENTS,help='Implementation provider when no saved Work preference exists')
     p.add_argument('--json',action='store_true',help='machine-readable status')
     args=p.parse_args()
+    if args.target and (args.prepare or args.status or args.doctor):
+        p.error('--target applies only to preflight or a review run')
     if args.fresh and (args.prepare or args.status or args.doctor or args.preflight): p.error('--fresh requires a review run')
     if args.json and not (args.status or args.doctor or args.preflight): p.error('--json requires --status, --preflight or --doctor')
     root,stream,runtime,packet,key=resolve(args.stream)
     if args.preflight:
-        result=preflight(root,stream,runtime)
+        result=preflight(root,stream,runtime,args.target)
         print(json.dumps(result) if args.json else result['message'])
         if not result['ready']: sys.exit(1)
     elif args.doctor:

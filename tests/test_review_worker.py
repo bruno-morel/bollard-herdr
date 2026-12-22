@@ -131,6 +131,28 @@ class WorkerFixture(unittest.TestCase):
 
 
 class ReviewWorker(WorkerFixture):
+    def test_protected_demo_changes_scope_only_and_never_rewrites_an_incomplete_verdict(self):
+        plan = dict(target=R.demo.DEMO, accepted_device_limits=R.demo.ACCEPTED,
+                    acceptance_record="decision.md", limitations=[])
+        self.state["review_plan"] = plan
+        with patch.object(R, "release_plan", return_value=plan):
+            state = self.run_worker()
+            self.assertEqual(state["state"], R.demo.VERIFIED)
+            self.assertIn("Review only the protected TenGays demo", self.model_argv[0][-1])
+            self.assertIn(R.demo.ACCEPTED[0], (self.root / state["report"]).read_text())
+            self.result["verdict"] = "incomplete"
+            self.assertEqual(self.run_worker()["state"], "incomplete")
+            self.result["verdict"] = "verified"
+            plan["limitations"] = ["An unrelated keyboard problem"]
+            self.assertEqual(self.run_worker()["state"], "incomplete")
+
+    def test_production_cannot_verify_over_unresolved_device_evidence(self):
+        plan = dict(target="production", limitations=R.demo.ACCEPTED)
+        self.state["review_plan"] = plan
+        with patch.object(R, "release_plan", return_value=plan):
+            self.assertEqual(self.run_worker()["state"], "incomplete")
+            self.assertNotIn("Review only the protected TenGays demo", self.model_argv[0][-1])
+
     def test_parallel_failure_cannot_start_review_or_scramble_logs(self):
         first = self.config["checks"][0]
         first.update(parallel_group="isolated", argv=[sys.executable, "-c",

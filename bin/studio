@@ -1,4 +1,8 @@
 #!/bin/zsh
+# Use the same checkout, receipts and validation limits from either role.
+if [[ "${1:-}" == (tests|review|complete) ]]; then
+    exec "${0:A:h}/work" "$@"
+fi
 # Previewed branch integration, before repository setup and shorthand.
 if [[ "${1:-}" == sync ]]; then
     shift
@@ -26,6 +30,7 @@ for _studio_arg in "$@"; do
         print -r -- '      --new-chat starts fresh context; --attach opens it in a terminal.'
         print -r -- ''
         print -r -- '  studio flow              Open the shared Herdr workflow menu'
+        print -r -- '  studio {tests|review|complete}  Use the shared Work validation commands'
         print -r -- '  studio flow --help       Workflow actions, helpers and review'
         print -r -- '  studio open <stream>     Open/create a Zellij stream'
         print -r -- '  studio close <stream>    Close its Studio Zellij session'

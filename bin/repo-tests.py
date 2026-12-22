@@ -47,7 +47,7 @@ def config(root,stream):
     if not path.exists():fail('Define finite checks in '+packet+'tests-input.json (or review-input.json).')
     if path.stat().st_size>100000:fail('Test configuration is too large')
     c=R.read(path)
-    return validate_checks(root,c),str(path.relative_to(root))
+    return R.ios.configure(root,stream,validate_checks(root,c),R.safe),str(path.relative_to(root))
 
 def validate_checks(root,c):
     # Apply the same finite-command limits without requiring review acceptance setup.

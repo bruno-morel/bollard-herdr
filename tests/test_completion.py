@@ -279,6 +279,81 @@ class Completion(unittest.TestCase):
         self.log.write_text("changed log\n")
         self.assertEqual(C.snapshot(self.ctx)["state"], "blocked")
 
+    def prepare_demo(self):
+        self.plan.update(risk="high", risk_controls="Tenant guards and rollback kept in place.",
+                         limitations=[C.demo.LEGACY])
+        self.save_plan()
+        config = dict(self.config, base="HEAD", criteria=[dict(
+            id="AC1", requirement="Test iPhone installation guidance", checks=["browser"])])
+        C.R.write(self.packet / "review-input.json", config)
+        (self.packet / "acceptance.md").write_text("iOS [decision](reviews/demo.md)")
+        (self.packet / "implementation.md").write_text("Demo installation")
+        (self.packet / "reviews").mkdir()
+        (self.packet / "reviews/demo.md").write_text("Physical iPhone installation and storage remain open.")
+        profile = dict(tenant="tengays", worktrees=str(self.root.parent))
+        mock = patch.object(C.R.ios, "settings", return_value=profile)
+        mock.start()
+        self.addCleanup(mock.stop)
+        config = C.R.load_config(self.root, "demo")
+        pin = C.demo.binding(C.R, self.root, "demo", self.ctx[-1], config, self.plan, "demo.md")
+        path = C.demo.authorization_path(self.ctx[-1], "demo")
+        self.addCleanup(path.unlink, missing_ok=True)
+        C.R.write(path, pin)
+        return config, path
+
+    def test_host_decision_keeps_unaccepted_parts_and_never_applies_to_production(self):
+        config, path = self.prepare_demo()
+        self.assertEqual(C.T.config(self.root, "demo")[0]["checks"], config["checks"])
+        plan = C.review_plan(self.ctx, config)
+        self.assertEqual(plan["accepted_device_limits"], C.demo.ACCEPTED)
+        self.assertEqual(plan["limitations"], [C.demo.REMAINDER])
+        strict = C.review_plan(self.ctx, config, target="production")
+        self.assertEqual(strict["limitations"], [C.demo.LEGACY])
+        self.assertNotIn("accepted_device_limits", strict)
+        other = C.demo.LEGACY + " A new storage regression is unresolved."
+        self.plan["limitations"] = [other]
+        self.save_plan()
+        self.assertEqual(C.review_plan(self.ctx, config)["limitations"], [other])
+        path.chmod(0o644)
+        self.assertNotIn("target", C.review_plan(self.ctx, config))
+        path.chmod(0o600)
+        (self.root / "app.txt").write_text("changed source")
+        self.assertNotIn("target", C.review_plan(self.ctx, config))
+        with self.assertRaisesRegex(RuntimeError, "authorization"):
+            C.review_plan(self.ctx, config, target=C.demo.DEMO)
+
+    def test_demo_receipt_is_separate_and_needs_current_independent_and_simulator_evidence(self):
+        config, path = self.prepare_demo()
+        self.plan["limitations"] = list(C.demo.ACCEPTED)
+        self.save_plan()
+        plan = C.review_plan(self.ctx, config)
+        self.assertEqual(plan["limitations"], [])
+        self.assertEqual(plan["target"], C.demo.DEMO)
+        sim = config["checks"][-1]
+        sim_log = self.log.with_name("ios.log")
+        sim_log.write_bytes(self.log.read_bytes())
+        row = dict(self.row, id=sim["id"], argv=sim["argv"], log="scratch/ios.log")
+        state = dict(state=C.demo.VERIFIED, checks=[self.row, row], review_plan=plan,
+                     fingerprint=C.R.fingerprint(self.root, "demo", config))
+        C.R.write(self.review / "state.json", state)
+        for target in (None, "production"):
+            with self.assertRaisesRegex(RuntimeError, "Production"):
+                C.evaluate(self.ctx, target=target)
+        demo = C.snapshot(self.ctx, record=True, target=C.demo.DEMO)
+        self.assertEqual(demo["state"], "completed-demo", demo)
+        self.assertEqual(demo["limitations"], C.demo.ACCEPTED)
+        self.assertTrue((self.runtime / "completion-demo.json").exists())
+        self.assertFalse((self.runtime / "completion.json").exists())
+        for invalid in (dict(state, state="incomplete"), dict(state, state="verified"),
+                        dict(state, checks=[self.row]), dict(state, checks=[self.row, dict(row, exit_code=1)])):
+            C.R.write(self.review / "state.json", invalid)
+            self.assertEqual(C.snapshot(self.ctx, target=C.demo.DEMO)["state"], "blocked")
+        C.R.write(self.review / "state.json", state)
+        sim_log.write_text("tampered")
+        self.assertEqual(C.snapshot(self.ctx, target=C.demo.DEMO)["state"], "blocked")
+        path.unlink()
+        self.assertEqual(C.R.snapshot_status(self.root, "demo", self.review)["state"], "stale")
+
     def prepare_split_plan(self):
         # WebKit names match but the two commands exercise different journeys.
         self.plan.update(risk="high", checks=["browser", "guard", "feature"],

@@ -110,6 +110,48 @@ or `work review my-feature --fresh` for an intentional full rerun. Include
 required evidence in check output so the reviewer can read it without access
 to unrelated scratch files.
 
+### iPhone Safari checks
+
+For configured TenHumans worktrees, Work and Studio add `bollard-ios-safari`
+to Tests and Review when the acceptance criteria or plan mention iOS, iPhone,
+iPad or PWA. A documentation-only plan skips detection. Select a tenant
+explicitly with `"ios_simulator": "tengays"`, `"tenhumans"` or `"tenlez"`
+in the validation plan. The serial controller check has a separate five-minute
+budget. It keeps all eight project check slots and uses the same host lock,
+source checks, six-hour reuse window and log verification as other checks.
+Preflight and status never boot a simulator. Studio accepts the same
+`tests`, `review` and `complete` commands as Work.
+
+The host profile at `~/.config/bollard/ios-simulator.json` contains
+`version` 1, `worktrees` (absolute worktree parent), default `tenant`,
+`runtime` (iOS runtime identifier) and `template` (UDID of a clean,
+powered-off iPhone named with the prefix `Bollard iOS clean template `).
+Keep the template empty. Each run clones it and deletes its own copy.
+The check builds current sources in the local Work image without networking,
+serves temporary assets on loopback with a synthetic access response and
+checks the English onboarding install prompt, viewport, instructions and
+focus return in Mobile Safari. Keep the project's own tenant, browser,
+access-control, device and feature tests. This smoke check cannot certify
+OS installation or storage isolation on a physical device.
+
+### Protected demo decisions
+
+Only an operator decision stored outside the checkout can scope a review
+to the protected TenGays demo. The private file under
+`bollard/demo-acceptance/<repository-key>/<stream>.json` binds the
+checkout, candidate and base, code, handoff, test definitions, risk plan
+and linked decision. The controller recognizes only the two named physical
+iPhone gaps, installation and installed storage separation. Other limitations
+stay open, including keyboard and browser controls. Never edit a review or
+write a decision to make checks pass. Removing the decision revokes it.
+
+Use `work review my-feature --preflight --json` to inspect the scope.
+`--target production` always uses the full plan. A successful scoped review
+is `verified-demo`. Only `work complete my-feature --target protected-tengays-demo`
+can consume it, writing a separate local `completion-demo.json` receipt.
+All project checks, current logs and independent approval are required.
+No receipt authorizes publishing.
+
 ### Running independent checks together
 
 In either input file, use the same optional group name on adjacent independent

@@ -188,6 +188,15 @@ Follow the file-review instructions for this session when asked to show the plan
         rules += "\n\n" + RISK_POLICY
     elif role == 'studio':
         rules += "\n\nWhen preparing a validation plan or handoff, flag which checks are independent. " + SCHEDULING
+    rules += (
+        "\nFor iOS web and PWA handoffs, name the tenant in validation-plan.json (ios_simulator: "
+        "tengays, tenhumans or tenlez). On configured hosts the shared Tests and Review runners "
+        "add bollard-ios-safari automatically. Check the preflight list. Keep feature-specific tests "
+        "and physical-device requirements separate. A verified-demo result covers only the protected "
+        "TenGays demo. Only host-approved physical observations are out of scope there. Use "
+        "--target production for full verification. Never create your own acceptance or claim a "
+        "simulator proves hardware installation, storage separation or permission to deploy."
+    )
     rules += f'\n\nROLE PROFILE: {profile_id}. Read docs/handoffs/{stream}/roles/{profile_id}.md if present. Maintain your own role progress there; preserve other role notes and keep shared context.md current.'
     handoff = (
         str(implementation.relative_to(root))

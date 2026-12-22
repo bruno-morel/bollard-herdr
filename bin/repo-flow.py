@@ -321,14 +321,14 @@ def record_ready(args, root, stream, runtime, key):
         fail("A stream helper has not finished. Collect its result or resolve its blocker before review.")
     c = R.load_config(target, stream)
     plan = G.assessment(target, stream)
-    G.review_plan(G.T.context(stream), c, plan)
-    if plan.get("limitations") or plan.get("review_deferred_reason"):
+    scope = G.review_plan(G.T.context(stream), c, plan)
+    if scope.get("limitations") or plan.get("review_deferred_reason"):
         fail(
             "Resolve declared limitations before requesting verified workflow completion"
         )
     write(
         runtime / ("ready-" + args.token + ".json"),
-        {"step": args.step, "fingerprint": R.fingerprint(target, stream, c)},
+        {"step": args.step, "fingerprint": R.fingerprint(target, stream, c), "target": scope.get("target", "production")},
     )
     print(
         "Risk assessment and source receipt recorded. End your turn; checks and independent review still must pass."
@@ -361,6 +361,7 @@ def review_wait(root, stream, runtime, job, key):
     before = R.snapshot_status(root, stream, review_dir)
     args = argparse.Namespace(
         base=None,
+        target=read(runtime / ("ready-" + job["token"] + ".json"), {}).get("target", "production"),
         follow_up=before.get("calls", 0) > 0,
         new_cycle=False,
         reviewer=job.get("reviewer", "claude"),
@@ -381,7 +382,8 @@ def review_wait(root, stream, runtime, job, key):
     )
     terminal_name = "review-" + key[:8] + "-" + expected[:10]
     # Account for bounded contention separately from command and model time.
-    deadline = time.monotonic() + 2400 + R.runner.WAIT_SECONDS
+    simulator = any(x["id"] == R.ios.CHECK for x in state.get("config", {}).get("checks", []))
+    deadline = time.monotonic() + 2400 + R.runner.WAIT_SECONDS + (300 if simulator else 0)
     while time.monotonic() < deadline:
         check_cancel(runtime, job)
         state = R.snapshot_status(root, stream, review_dir)
@@ -524,14 +526,15 @@ def perform(runtime, job):
                  "Stopped before repeating validation. Inspect the previous findings and logs.")
         seen.add(progress)
         result = review_wait(target, stream, runtime, job, key)
-        if result["state"] == "verified":
-            completion = G.evaluate(G.T.context(stream), require_review=True)
-            write(runtime / "completion.json", completion)
+        if result["state"] in ("verified", R.demo.VERIFIED):
+            target_scope = R.demo.DEMO if result["state"] == R.demo.VERIFIED else "production"
+            completion = G.evaluate(G.T.context(stream), require_review=True, target=target_scope)
+            write(runtime / G.receipt_name(target_scope), completion)
             phase(
                 runtime,
                 job,
-                "verified",
-                "Verified for this version. Review the changes; merging remains your decision.",
+                result["state"],
+                R.STATES[result["state"]] + ". No merge or deployment authorized.",
             )
             return
         if result["state"] != "changes-required":
@@ -685,7 +688,7 @@ def worker(runtime, token):
             perform(runtime, job)
         except (RuntimeError, OSError, ValueError, sp.SubprocessError) as e:
             phase(runtime, job, "needs-you", str(e))
-    if job.get("state") in ("ready", "verified"):
+    if job.get("state") in ("ready", "verified", R.demo.VERIFIED):
         print(
             "Workflow complete. Continue in the agent conversation or Review.",
             flush=True,
@@ -990,10 +993,10 @@ def main(argv=None):
                 "message": "No workflow started.",
             },
         )
-        if a.action == "status" and s.get("state") == "verified":
+        if a.action == "status" and s.get("state") in ("verified", R.demo.VERIFIED):
             rr = R.resolve(stream)
             review = R.snapshot_status(rr[0], stream, rr[2])
-            if review["state"] != "verified":
+            if review["state"] != s["state"]:
                 s = dict(
                     s,
                     state="stale",

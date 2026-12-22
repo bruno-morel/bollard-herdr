@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import repo_demo_scope as demo
 
 BIN = Path(__file__).resolve().parent
 
@@ -126,7 +127,7 @@ def validate_evidence(
     result_ids = {x["id"] for x in rows}
     # A review may rerun a check up to three times. Each attempt must retain
     # its own passing log; never silently overwrite the earlier evidence.
-    if expected_state != "verified" and len(result_ids) != len(rows):
+    if expected_state not in ("verified", demo.VERIFIED) and len(result_ids) != len(rows):
         fail("Duplicate evidence IDs")
     logs = [x.get("log") for x in rows]
     if any(not isinstance(log, str) for log in logs) or len(set(logs)) != len(logs):
@@ -171,16 +172,19 @@ def coverage(root, stream, plan, review_config):
     return standalone, supplemental
 
 
-def review_plan(ctx, config, plan=None):
+def review_plan(ctx, config, plan=None, target=None):
     """Check release-only requirements before spending a review call."""
     root, stream, _, _, _, _ = ctx
     if plan is None:
         if not R.safe(root, f"docs/handoffs/{stream}/validation-plan.json").exists():
+            if target == demo.DEMO:
+                fail("A protected demo review requires a validation plan")
             return {}
         plan = assessment(root, stream)
     standalone, extra = coverage(root, stream, plan, config)
     result = dict(risk=plan["risk"], scope=plan["scope"], limitations=plan.get("limitations", []),
                   review_checks=[x["id"] for x in config["checks"]], standalone_checks=extra)
+    result.update(demo.scope(R, ctx, config, plan, target))
     if extra:
         state = T.recorded_run(ctx)
         rows = state.get("results", [])
@@ -202,17 +206,25 @@ def review_plan(ctx, config, plan=None):
     return result
 
 
-def evaluate(ctx, require_review=False):
+def evaluate(ctx, require_review=False, target=None):
     root, stream, runtime, review, packet, key = ctx
+    require_review = require_review or target is not None
     plan = assessment(root, stream)
     reviewed = R.snapshot_status(root, stream, review)
-    if reviewed["state"] == "verified":
+    restricted = reviewed["state"] == demo.VERIFIED
+    if restricted and target != demo.DEMO:
+        fail("This review covers only the protected TenGays demo. Production still needs full verification.")
+    if target == demo.DEMO and not restricted:
+        fail("Independent protected demo verification is required")
+    if reviewed["state"] == "verified" or restricted:
         c = R.load_config(root, stream)
-        details = review_plan(ctx, c, plan)
+        details = review_plan(ctx, c, plan, target=reviewed.get("review_plan", {}).get("target"))
+        if restricted != (details.get("target") == demo.DEMO):
+            fail("Review target mismatch")
         if "review_plan" in reviewed and details != reviewed["review_plan"]:
             fail("Release evidence has changed since independent review")
         validate_evidence(root, {"checks": details["review_checks"]}, reviewed,
-                          c, reviewed.get("checks", []), "verified")
+                          c, reviewed.get("checks", []), reviewed["state"])
         evidence = reviewed
         source = "review"
         if details["standalone_checks"]:
@@ -227,7 +239,7 @@ def evaluate(ctx, require_review=False):
                 "Independent review must verify this version before the workflow accepts completion"
             )
         if reviewed.get("previous_state", reviewed["state"]) in (
-            "changes-required", "incomplete", "preflight", "reviewing",
+            "changes-required", "incomplete", "preflight", "reviewing", demo.VERIFIED,
         ):
             fail("Resolve the outstanding/active review before accepting completion: "
                  + reviewed["state"] + ". " + (reviewed.get("reason") or
@@ -242,6 +254,15 @@ def evaluate(ctx, require_review=False):
             fail(
                 "Medium/high risk needs current independent review, or an explicit review_deferred_reason for completion with limitations; no Claude call was made"
             )
+    if restricted:
+        if details["limitations"] or plan.get("review_deferred_reason"):
+            fail("Unaccepted limitations remain in the protected demo plan")
+        return dict(state="completed-demo", target=demo.DEMO, risk=plan["risk"],
+                    scope=details["scope"], coverage=plan["coverage"], checks=plan["checks"],
+                    limitations=details["accepted_device_limits"], evidence_source="review",
+                    independent_review=True, standalone_checks=details["standalone_checks"],
+                    fingerprint=dict(evidence["fingerprint"], release=R.E.digest(details)),
+                    at=R.now(), message="Protected TenGays demo only. Physical checks remain open. No production approval.")
     limitations = list(plan.get("limitations", []))
     if source != "review" and plan.get("review_deferred_reason"):
         limitations.append(plan["review_deferred_reason"])
@@ -266,7 +287,7 @@ def evaluate(ctx, require_review=False):
     )
 
 
-def snapshot(ctx, record=False):
+def snapshot(ctx, record=False, target=None):
     root, stream, runtime, review, packet, key = ctx
     out = dict(
         state="blocked",
@@ -288,11 +309,11 @@ def snapshot(ctx, record=False):
     try:
         reviewed = R.snapshot_status(root, stream, review)
         extra = []
-        if reviewed["state"] == "verified":
+        if reviewed["state"] in ("verified", demo.VERIFIED):
             evidence = reviewed
             c = R.load_config(root, stream)
             rows = evidence.get("checks", [])
-            passed_state = "verified"
+            passed_state = reviewed["state"]
             if plan:
                 standalone, extra = coverage(root, stream, plan, c)
                 if extra:
@@ -302,7 +323,9 @@ def snapshot(ctx, record=False):
             c, _ = T.config(root, stream)
             rows = evidence.get("results", [])
             passed_state = "passed"
-        selected = plan["checks"] if plan else [x["id"] for x in c["checks"]]
+        selected = list(plan["checks"]) if plan else [x["id"] for x in c["checks"]]
+        if any(x["id"] == R.ios.CHECK for x in c["checks"]) and R.ios.CHECK not in selected:
+            selected.append(R.ios.CHECK)
         for ident in selected:
             item = dict(
                 id=ident,
@@ -333,13 +356,13 @@ def snapshot(ctx, record=False):
     except (RuntimeError, OSError, ValueError, KeyError) as e:
         out["missing"].append(str(e))
     try:
-        result = evaluate(ctx)
+        result = evaluate(ctx, target=target)
         out.update({k: v for k, v in result.items() if k != "checks"})
         if record:
-            if evaluate(ctx)["fingerprint"] != result["fingerprint"]:
+            if evaluate(ctx, target=target)["fingerprint"] != result["fingerprint"]:
                 fail("Files changed while checking completion")
-            R.write(runtime / "completion.json", result)
-        receipt = R.read(runtime / "completion.json", {})
+            R.write(runtime / receipt_name(target), result)
+        receipt = R.read(runtime / receipt_name(target), {})
         out["recorded_at"] = (
             receipt.get("at")
             if receipt.get("fingerprint") == result["fingerprint"]
@@ -356,11 +379,16 @@ def snapshot(ctx, record=False):
     return out
 
 
+def receipt_name(target):
+    return "completion-demo.json" if target == demo.DEMO else "completion.json"
+
+
 def main():
     p = argparse.ArgumentParser(prog="work complete", description=__doc__)
     p.add_argument("stream", nargs="?")
     p.add_argument("--init", action="store_true")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--target", choices=("production", demo.DEMO), help="Only the explicit demo target accepts a demo-only verdict")
     p.add_argument(
         "--status",
         action="store_true",
@@ -404,15 +432,15 @@ def main():
         )
         return
     if a.status:
-        print(json.dumps(snapshot(ctx, record=a.record)))
+        print(json.dumps(snapshot(ctx, record=a.record, target=a.target)))
         return
     if a.record:
         p.error("--record requires --status")
-    result = evaluate(ctx)
+    result = evaluate(ctx, target=a.target)
     # Recheck immediately before writing a runtime-only receipt.
-    if result["fingerprint"] != evaluate(ctx)["fingerprint"]:
+    if result["fingerprint"] != evaluate(ctx, target=a.target)["fingerprint"]:
         fail("Files changed while checking completion")
-    R.write(runtime / "completion.json", result)
+    R.write(runtime / receipt_name(a.target), result)
     print(
         json.dumps(result)
         if a.json

@@ -175,7 +175,8 @@ def main():
             key=lambda entry: entry[0].name
             not in ("repo_operations.py", "repo_delegation.py", "operations.js",
                     "repo_evidence.py", "repo_review_packet.py", "repo_checks.py",
-                    "repo_check_runner.py", "repo_risk_policy.py")
+                    "repo_check_runner.py", "repo_risk_policy.py", "repo_demo_scope.py",
+                    "repo_ios_simulator.py", "repo_ios_safari.js")
         )
         for destination, data, old, mode in changes:
             atomic_write(destination, data, mode)
