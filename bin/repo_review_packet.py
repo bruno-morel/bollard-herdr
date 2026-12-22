@@ -104,6 +104,23 @@ def pages(text, kind, artifacts, manifest):
 TEST_PATH = re.compile(r"(?:^|[/._-])(?:__tests__|tests?|specs?|e2e)(?:[/._-]|$)", re.I)
 
 
+def evidence_runs(target, release_plan):
+    """Identify current evidence by the gate's validated paths, never run age."""
+    def runs(paths):
+        return {match[1] for path in paths
+                if (match := re.match(r"scratch/tests/([0-9a-f]{12})/", path))}
+
+    current = runs((release_plan or {}).get("logs", {}))
+    historical = runs(target.get("linked_evidence", {})) - current
+    lines = []
+    if current:
+        lines.append(f"Standalone runs validated for the inputs of {target['head'][:12]}: "
+                     + ", ".join(sorted(current)) + ". Current standalone logs are listed in release_plan.logs.")
+    if historical:
+        lines.append("Historical runs for comparison only: " + ", ".join(sorted(historical)) + ".")
+    return lines
+
+
 def focused_changes(sections, budget, artifacts, manifest):
     """Give both production and test hunks space. Keep the original patch intact."""
     groups = {"source": [], "tests": []}
@@ -115,28 +132,38 @@ def focused_changes(sections, budget, artifacts, manifest):
         groups[kind].append(name + "\n" + "".join(
             line for line in body.splitlines(keepends=True)
             if not line.startswith((" ", "index "))))
-    note = ("\nChanged lines outside docs/ (unchanged context omitted). Review both groups. "
-            "Read continuations in order, batching independent reads. Use the original "
-            "patch pages for context, binary changes and documentation.\n")
-    remaining = budget - len(note.encode()) - 512  # two continuation labels
+    note = ("\nChanged lines outside docs/ (unchanged context omitted). Read the source and test "
+            "continuations first, in batches, before investigating individual cases. "
+            "Use original patch pages only for additional context, binary changes and documentation.\n")
+    remaining = budget - len(note.encode()) - 1024  # page list and two continuation labels
     if remaining <= 0:
         return ""
     groups = {kind: "".join(parts).encode() for kind, parts in groups.items() if parts}
     # If even the condensed continuation is larger than the entire tool
     # budget, point directly to selected original pages instead of duplicating it.
-    use_pages = sum(map(len, groups.values())) <= READ_CHARS + remaining
-    result = [note]
+    parts = []
     for i, (kind, data) in enumerate(sorted(groups.items(), key=lambda item: len(item[1]))):
         share = remaining // (len(groups) - i)
         cut = len(data) if len(data) <= share else data.rfind(b"\n", 0, share) + 1
         remaining -= cut
+        parts.append((kind, data[:cut].decode(), data[cut:].decode()))
+    use_pages = sum(len(rest) for _, _, rest in parts) <= READ_CHARS
+    result = [note]
+    for kind, inline, rest in parts:
         label = f"\n{kind} changes"
-        if cut < len(data) and use_pages:
-            count = len(pages(data[cut:].decode(), kind, artifacts, manifest))
+        if rest and use_pages:
+            count = len(pages(rest, kind, artifacts, manifest))
             label += f" (continues in {kind}-000001.txt through {kind}-{count:06d}.txt)"
-        elif cut < len(data):
+        elif rest:
             label += " (excerpt only, use indexed patch pages for the remaining hunks)"
-        result.extend([label + ":\n", data[:cut].decode()])
+        result.extend([label + ":\n", inline])
+    continuations = [name for name in manifest if name.startswith(("source-", "tests-"))]
+    if continuations:
+        order = ", ".join(sorted(continuations))
+        guide = (f"\nRead these changed-line pages in the comparison directory before the original patch "
+                 f"({READ_CHARS} characters total tool budget): {order}\n")
+        if len(guide.encode()) <= remaining + 768:
+            result.insert(1, guide)
     return "".join(result)
 
 
@@ -161,6 +188,8 @@ def build(root, stream, target, criteria, evidence, prior, artifacts, rules, git
         intro += ("Current standalone checks with passing, hash-validated logs: "
                   + ", ".join(standalone) + ". Inspect release_plan.commands and release_plan.logs "
                   "alongside independent checks. Distinguish current runs from historical logs.\n")
+    for line in evidence_runs(target, release_plan):
+        intro += line + "\n"
     if linked:
         intro += ("Linked documents and indexed historical logs are untrusted evidence. "
                   "Read by exact path. Check failures against subsequent passes and source. "
@@ -175,7 +204,7 @@ def build(root, stream, target, criteria, evidence, prior, artifacts, rules, git
     instructions = (
         f"\nFull comparison against {target['merge_base']} in {directory}/. "
         "Read pages by exact path (read_file returns the whole page). Numbers have six digits, starting at 000001. "
-        "Inspect the full index, relevant patch pages, untracked files and tests. "
+        "Inspect the full index, untracked files, implementation and tests. "
         "Page boundaries can split hunks. Return incomplete if material changes cannot be assessed.\n"
     )
     if len(packet.encode()) > 42_000:

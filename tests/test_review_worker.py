@@ -423,6 +423,17 @@ class ReviewFailureDetails(WorkerFixture):
         self.assertEqual(state["state"], "incomplete")
         self.assertIn("AC1", state["reason"])
 
+    def test_report_names_current_test_run_and_preserves_long_summary_once(self):
+        path = "scratch/tests/123456789abc/browser-1.log"
+        self.state["review_plan"] = {"standalone_checks": ["browser"], "logs": {path: "digest"}}
+        self.result.update(verdict="incomplete", summary="Outstanding coverage " + "detail " * 100)
+        with patch.object(R, "release_plan", return_value=self.state["review_plan"]):
+            state = self.run_worker()
+        report = (self.root / state["report"]).read_text()
+        self.assertEqual(report.count("Outstanding coverage"), 1)
+        self.assertIn("inputs of abc: 123456789abc.", report)
+        self.assertIn(path, report)
+
     def test_large_diff_is_indexed_losslessly_in_one_bounded_review(self):
         diff = "diff --git a/one b/one\n+" + "é"*600000 + "\ndiff --git a/end b/end\n+end\n"
         with patch.object(R, "git", side_effect=lambda *a,**k: diff.encode() if k.get("raw") else "?? new.txt"):

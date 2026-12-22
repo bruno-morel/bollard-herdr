@@ -78,6 +78,9 @@ evidence blocks sign-off while the reviewer assesses the other criteria.
 
 Use `work review my-feature --preflight` before starting. It lists earlier
 coverage gaps and declared limitations without launching checks or a reviewer.
+The review packet and report identify which standalone test runs apply to
+the candidate and which linked logs are historical. Different runs can
+produce different log hashes even when their commands match.
 When a Studio-generated handoff contains outdated acceptance criteria, preserve
 any custom notes, run `studio handoff build my-feature` and check the updated
 scope against `review-input.json`. An incomplete review remains visible in

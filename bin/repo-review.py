@@ -666,13 +666,21 @@ def worker(runtime,token):
         report=safe(root,rel); report.parent.mkdir(parents=True,exist_ok=True)
         lines=['# Independent feature review','',STATES[state],'',f'Reviewed at: {now()}',f'Commit: {s["fingerprint"]["head"]}',f'Source fingerprint: {s["fingerprint"]["digest"]}',
                f'Reviewer: {reviewer}', f'Review calls recorded this cycle: {s["calls"]}','']
-        if reason: lines.extend([reason,''])
-        if result.get('summary') and ' '.join(result['summary'].split()) not in reason:
-            lines.extend([result['summary'],''])
+        if state=='incomplete' and result and reason==incomplete_reason(c,result):
+            missing=unresolved_criteria(c,result)
+            if missing: lines.extend(['Unverified criteria: '+', '.join(missing),''])
+        elif reason:
+            lines.extend([reason,''])
+        if result.get('summary'): lines.extend([result['summary'],''])
         lines+=['## Acceptance evidence','']
         for x in result.get('criteria',[]): lines.append('- '+x['id']+': '+x['status']+' — '+x['evidence'])
         lines+=['','## Checks','']
         for x in evidence: lines.append('- '+x['id']+(' (reused from '+x['reused_from']+')' if x.get('reused_from') else '')+': exit '+str(x['exit_code'])+'; `'+x['log']+'` (SHA-256 '+x['sha256']+')')
+        sources=packet_builder.evidence_runs(s['fingerprint'],s.get('review_plan'))
+        if sources:
+            lines+=['','## Standalone evidence at review start','']+['- '+line for line in sources]
+            for path,digest in s.get('review_plan',{}).get('logs',{}).items():
+                lines.append('- `'+path+'` (SHA-256 '+digest+')')
         lines+=['','## Findings','']+['- '+x for x in result.get('findings',[])]+['','## Limitations','']+['- '+x for x in result.get('limitations',[])]+['','Verification applies only to the recorded version and declared scope. Agent activity status is not a quality verdict.','']
         report.write_text('\n'.join(lines))
         state_set(runtime,s,state=state,phase=STATES[state],reason=reason,result=result,checks=evidence,report=rel,finished=now(),heartbeat=time.time(),rounds=s.get('rounds',[])+[{'report':rel,'state':state}])

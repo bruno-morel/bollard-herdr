@@ -459,6 +459,8 @@ class Release(unittest.TestCase):
         self.assertIn("hash-validated logs: https-browser", prompt)
         self.assertIn("+new behavior é\n", prompt)
         self.assertIn("+expect(value).toBe(true)\n", prompt)
+        self.assertIn("source-000002.txt", prompt)
+        self.assertIn("tests-000002.txt", prompt)
         self.assertLessEqual(len(prompt.encode()), packet.INLINE_BYTES)
         def joined(kind):
             return "".join(packet.read_page(self.dest / name, manifest[name])
@@ -471,3 +473,15 @@ class Release(unittest.TestCase):
         (self.dest / name).write_text("forged")
         with self.assertRaisesRegex(RuntimeError, "changed"):
             packet.read_page(self.dest / name, manifest[name])
+
+    def test_only_validated_runs_are_current_even_when_both_sets_are_linked(self):
+        self.add_index()
+        fp = R.fingerprint(self.root, "demo", self.config)
+        current = "scratch/tests/000000000000/browser-1.log"
+        fp["linked_evidence"][current] = "fixture"
+        plan = {"standalone_checks": ["browser"], "logs": {current: "fixture"}}
+        prompt, _ = packet.build(self.root, "demo", fp, self.config["criteria"], [], None,
+                                 self.dest, R.RULES, R.git, plan)
+        self.assertIn("inputs of " + fp["head"][:12] + ": 000000000000.", prompt)
+        self.assertIn("Historical runs for comparison only: 0123456789ab.", prompt)
+        self.assertNotIn("comparison only: 000000000000", prompt)
