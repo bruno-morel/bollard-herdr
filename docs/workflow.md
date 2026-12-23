@@ -139,6 +139,14 @@ focus return in Mobile Safari. Keep the project's own tenant, browser,
 access-control, device and feature tests. This smoke check cannot certify
 OS installation or storage isolation on a physical device.
 
+The queue labels disposable navigation-map containers, their network and the
+isolated iOS build with a unique `io.bollard.validation` value per check.
+The slot stays occupied until cleanup verifies that the labelled resources
+are gone, including on timeout. Forced container removal releases anonymous
+test caches and preserves named volumes. After an interrupted worker, the next
+admission retries the cleanup. If Docker is unavailable, restore it and retry.
+The queue leaves active leases, unlabelled resources and Compose services alone.
+
 ### Protected demo decisions
 
 Only an operator decision stored outside the checkout can scope a review

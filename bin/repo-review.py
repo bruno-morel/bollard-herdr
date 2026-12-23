@@ -4,6 +4,7 @@ import argparse
 import repo_agents as agents
 import repo_evidence as E
 import repo_check_runner as runner
+import repo_check_docker
 import repo_validation as validation
 import repo_validation_recovery as recovery
 import repo_review_packet as packet_builder
@@ -448,30 +449,53 @@ def reserve(previous,follow,new_cycle):
         return {'cycle':uuid.uuid4().hex[:12],'calls':0,'rounds':[]}
     return previous
 
+def stop_group(p):
+    """Reap our leader even if Darwin denies a signal to the remaining group."""
+    try:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # A group containing only defunct children may already be gone.
+            if p.poll() is None:
+                p.kill()
+            p.wait(timeout=5)
+            rows = sp.check_output(["ps", "-axo", "pgid=,stat="], text=True, timeout=5)
+            if any(gid == str(p.pid) and not status.startswith("Z")
+                   for gid, status in (line.split() for line in rows.splitlines() if line.strip())):
+                fail("The operating system denied stopping an active check process group")
+    finally:
+        p.wait(timeout=5)
+
+
 def process(argv,root,log,seconds,env=None,tick=None):
     """Kill only this command's process group. Bound disk output and time."""
     with log.open('wb') as out:
         p=sp.Popen(argv,cwd=root,stdout=out,stderr=sp.STDOUT,env=env,start_new_session=True)
         active=log.parent/('.active-'+str(p.pid))
         deadline=time.monotonic()+seconds
-        stop_reason='Command cleanup'
+        reason=None
         try:
             active.write_text(str(p.pid))
             while p.poll() is None:
                 if tick: tick()
-                if time.monotonic()>deadline or log.stat().st_size>8_000_000:
-                    stop_reason=('Check exceeded its '+str(seconds)+'s time limit' if time.monotonic()>deadline else 'Check exceeded its output limit')
-                    os.killpg(p.pid,signal.SIGKILL); p.wait(); return -1
+                if time.monotonic()>deadline:
+                    reason=f"Check exceeded its {seconds}s time limit"
+                    return -1
+                if log.stat().st_size>8_000_000:
+                    break
                 time.sleep(.5)
-            return -1 if log.stat().st_size>8_000_000 else p.returncode
+            if log.stat().st_size>8_000_000:
+                reason="Check exceeded its output limit"
+                return -1
+            return p.returncode
         finally:
-            # Also clean test children which outlived their parent.
-            try: os.killpg(p.pid,signal.SIGKILL)
-            except ProcessLookupError: pass
-            except PermissionError as exc:
-                fail(stop_reason+': the operating system denied stopping this check process group. Review stopped; no approval recorded. Inspect its log and remaining processes before retrying. ('+str(exc)+')')
-            p.wait()
+            stop_group(p)
             active.unlink(missing_ok=True)
+            if reason:
+                out.seek(0, os.SEEK_END)
+                out.write(("\n"+reason+"\n").encode())
 
 def check(root,config,ident,artifacts,serial,tick=None):
     x=next((c for c in config['checks'] if c['id']==ident),None)
@@ -480,7 +504,8 @@ def check(root,config,ident,artifacts,serial,tick=None):
     cwd=root if x.get('cwd','.')=='.' else safe(root,x['cwd'])
     started=now(); runner_error=None
     try:
-        code=process(x['argv'],cwd,log,x.get('timeout',120),env=dict(os.environ,CI='1'),tick=tick)
+        with repo_check_docker.scoped(dict(os.environ,CI='1'), x['argv']) as env:
+            code=process(x['argv'],cwd,log,x.get('timeout',120),env=env,tick=tick)
     except (OSError,RuntimeError,sp.SubprocessError) as exc:
         code=-1; runner_error=ident+': '+str(exc)
         if not log.exists(): log.write_text('')

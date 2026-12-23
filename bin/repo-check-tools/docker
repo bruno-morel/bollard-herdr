@@ -1,0 +1,3 @@
+#!/bin/sh
+# Only prepended to PATH by repo_check_docker.scoped.
+exec "$BOLLARD_CHECK_PYTHON" -I "$(dirname "$0")/../repo_check_docker.py" "$@"

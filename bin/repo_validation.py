@@ -9,6 +9,7 @@ import time
 import uuid
 
 from repo_state import write_json
+import repo_check_docker
 
 PRIORITIES = ("normal", "release", "post-merge")
 
@@ -175,6 +176,8 @@ def slot(on_wait=None, timeout=None, *, stream=None, root=None, checks=(), prior
                         on_queue(info)
                     notified = now
                 time.sleep(.5 if timeout is None else min(.5, timeout))
+            # No Docker I/O while holding the queue registry mutex.
+            repo_check_docker.recover()
             yield count
         finally:
             with registry(folder) as state:
