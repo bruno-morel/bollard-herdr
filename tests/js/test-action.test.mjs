@@ -16,6 +16,11 @@ test('failures have one repair action, even stale or invalid config',()=>{
  assert.ok(!src.includes("button('tests-helper'"));
 });
 
+test('host queue shows the position and prevents another run',()=>{
+ const s={state:'running',progress:{phase:'queued',label:'Queued #2'}};
+ assert.deepEqual(primaryAction(s),{label:'Queued #2',disabled:true});
+});
+
 test('queued diagnosis is visible and prevents a second launch',()=>{
  for(const state of ['launching','investigating','waiting'])assert.equal(primaryAction({failure_prompt:'evidence',repair:{state}}).disabled,true);
 });

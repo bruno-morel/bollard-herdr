@@ -208,6 +208,8 @@ def tests_activity(run, now):
     current = {"preparing": "Choosing checks", "queued": "Tests queued", "running": "Running checks"}.get(state, "")
     if state == "running" and run.get("current"):
         current = "Running " + run["current"]
+    elif state == "running" and run.get("queue"):
+        current = run.get("message") or "Tests queued"
     action = ""
     if active and now - stamp > 90:
         current, action = "Test status unavailable", "Inspect the test runner in Tests."

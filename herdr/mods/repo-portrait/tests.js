@@ -11,6 +11,7 @@ export function primaryAction(s,busy=false,pending=false){
  if(busy)return {label:'Working…',disabled:true};
  if(!s)return {label:'Loading tests…',disabled:true};
  if(s.state==='preparing')return {label:'Preparing first run…',disabled:true};
+ if(s.progress?.phase==='queued')return {label:s.progress.label,disabled:true};
  if(['queued','running'].includes(s.state))return {label:'Tests running…',disabled:true};
  if(['launching','investigating','waiting'].includes(s.repair?.state))return {label:s.repair.state==='waiting'?'Repair queued · waiting for agent':'Investigating failures…',disabled:true};
  if(s.progress?.active)return {label:s.progress.label+'…',disabled:true};

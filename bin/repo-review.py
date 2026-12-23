@@ -4,6 +4,8 @@ import argparse
 import repo_agents as agents
 import repo_evidence as E
 import repo_check_runner as runner
+import repo_validation as validation
+import repo_validation_recovery as recovery
 import repo_review_packet as packet_builder
 import repo_ios_simulator as ios
 import repo_demo_scope as demo
@@ -408,7 +410,7 @@ def snapshot_status(root,stream,runtime):
         s=dict(s,reason=prior_reason)
     if s.get('state') in ('preflight','reviewing'):
         if time.time()-s.get('heartbeat',0)>90:
-            s=dict(s,state='incomplete',reason='Review stopped responding; no approval was recorded.')
+            s=dict(s,state='incomplete',queue=None,phase='Review stopped',reason='Review stopped responding; no approval was recorded.')
     elif s.get('fingerprint'):
         try:
             c=load_config(root,stream)
@@ -592,7 +594,10 @@ def mcp(job):
             record=artifacts/('rerun-'+str(reruns)+'.json')
             # A reviewer timeout while queued or running must leave a non-pass.
             write(record,dict(id=args['id'],exit_code=-1,runner_error='Rerun did not finish'))
-            with runner.host_slot():
+            with runner.host_slot(stream=job.get('stream'),root=root,priority='release'):
+                if (fingerprint(root,stream,c)!=job['fingerprint']
+                        or (job.get('test_fingerprint') and fingerprint(root,stream,c,tests=True)!=job['test_fingerprint'])):
+                    fail('Rerun inputs changed in the queue. No check started.')
                 if job.get('receipt_dir'):
                     E.Receipts(Path(job['receipt_dir']),root,{},True,safe).invalidate(args['id'])
                 r=check(root,c,args['id'],artifacts,'claude-'+str(reruns))
@@ -624,7 +629,7 @@ def collect_standalone(runtime,s,root,stream,c,plan,tick):
         ids=run.get('current_ids') or []
         phase='Standalone checks: '+(', '.join(ids) if ids else run['message'])
         if s.get('phase')!=phase:
-            state_set(runtime,s,phase=phase,heartbeat=time.time())
+            state_set(runtime,s,phase=phase,queue=run.get('queue'),heartbeat=time.time())
         else:
             tick()
     request=plan['refresh']
@@ -650,12 +655,12 @@ def collect_standalone(runtime,s,root,stream,c,plan,tick):
 def worker(runtime,token):
     with lock(runtime/'worker.lock'):
         s=read(runtime/'state.json')
-        if not s or s.get('token')!=token: fail('review launch token no longer matches')
+        if not s or s.get('token')!=token or s.get('state')!='preflight': fail('review launch token no longer matches')
         root=Path(s['root']); stream=s['stream']; c=s['config']; artifacts=Path(s['artifacts'])
         reviewer=s.get('reviewer','claude')
         plan=s.get('review_plan',{})
         target=plan.get('target')
-        evidence=[]; result={}; state='incomplete'; reason=''
+        evidence=[]; result={}; state='incomplete'; reason=''; marker=None
         def tick():
             if time.time()-s.get('heartbeat',0)>10: state_set(runtime,s,heartbeat=time.time())
         try:
@@ -673,14 +678,29 @@ def worker(runtime,token):
             tests=runtime.parents[2]/'tests'/runtime.parent.name/stream
             test_fp=fingerprint(root,stream,c,tests=True)
             s['test_fingerprint']=test_fp
+            marker=recovery.arm(runtime,s,test_fp)
             receipts=review_receipts(tests,root,stream,test_fp,s.get('fresh',False),s.get('legacy_test_head'))
             def progress(active,waiting):
-                phase='Waiting for host validation capacity' if waiting else 'Checking '+', '.join(active)
-                state_set(runtime,s,checks=evidence,heartbeat=time.time(),**({'phase':phase} if active or waiting else {}))
+                if waiting:return
+                phase=f"Checks · {len(evidence)}/{len(c['checks'])} complete" + (' · '+', '.join(active) if active else '')
+                state_set(runtime,s,checks=evidence,heartbeat=time.time(),queue=None,phase=phase)
+            def queued(info):
+                state_set(runtime,s,checks=evidence,heartbeat=time.time(),queue=info,
+                          phase=validation.summary(info,len(evidence),len(c['checks'])))
+            def validate():
+                if (fingerprint(root,stream,load_config(root,stream))!=s['fingerprint']
+                        or fingerprint(root,stream,c,tests=True)!=test_fp
+                        or release_plan(root,stream,runtime,c,target)!=plan):
+                    raise validation.Stale('Review inputs changed in the queue. Refresh the review plan.')
+            def checkpoint(x,row):
+                if test_fp.get('inputs'):
+                    receipts.publish([x],[row],fingerprint(root,stream,c,tests=True))
+                state_set(runtime,s,checks=evidence,heartbeat=time.time())
             try:
                 runner.run(root,c['checks'],receipts,artifacts,evidence,
                            lambda x,i,heartbeat: check(root,c,x['id'],artifacts,i,tick=heartbeat),
-                           progress,tick,review=True)
+                           progress,tick,review=True,stream=stream,priority='release',
+                           on_queue=queued,validate=validate,checkpoint=checkpoint)
             finally:
                 # A later runner outage must not discard earlier matching passes.
                 current=fingerprint(root,stream,c,tests=True)
@@ -689,7 +709,10 @@ def worker(runtime,token):
             if current!=test_fp: fail('Test inputs changed during preflight')
             if any(e['exit_code'] for e in evidence):
                 state='changes-required'; reason='Routine checks failed. Fix them before review; no model call used.'
+            elif s.get('recovery_checks_only'):
+                reason='Preflight checks recovered after reboot. Request independent review explicitly. No reviewer started.'
             else:
+                recovery.disarm(marker)
                 if release_plan(root,stream,runtime,c,target)!=plan:
                     fail('Release evidence changed during checks. Check work review --preflight.')
                 env=auth() if reviewer=='claude' else review_env(reviewer)
@@ -697,7 +720,7 @@ def worker(runtime,token):
                 prompt,pages=packet_builder.build(root,stream,s['fingerprint'],c['criteria'],evidence,
                                                  s.get('previous_result'),artifacts,RULES+demo.rules(plan),git,plan)
                 job=read(runtime/'job.json')
-                job.update(evidence=evidence,pages=pages,receipt_dir=str(tests),review_plan=plan)
+                job.update(evidence=evidence,pages=pages,receipt_dir=str(tests),review_plan=plan,test_fingerprint=test_fp)
                 write(runtime/'job.json',job)
                 server={'mcpServers':{'review':{'command':sys.executable,'args':[str(BIN/'repo-review.py'),'_mcp',str(runtime/'job.json')]}}}
                 argv=['claude','-p','--model','sonnet','--effort','medium','--max-turns',str(MAX_TURNS),
@@ -739,7 +762,10 @@ def worker(runtime,token):
                         or fingerprint(root,stream,c,tests=True)!=test_fp
                         or release_plan(root,stream,runtime,c,target)!=plan):
                     state='stale'; reason='The reviewed files or requirements changed during the review.'
+        except validation.Stale as e: reason=str(e); state='stale'
         except (RuntimeError,OSError,ValueError,sp.SubprocessError) as e: reason=str(e); state='incomplete'
+        s.pop('queue',None)
+        recovery.disarm(marker)
         rel='docs/handoffs/'+stream+'/reviews/'+s['cycle']+'/round-'+str(s['attempt'])+'.md'
         report=safe(root,rel); report.parent.mkdir(parents=True,exist_ok=True)
         lines=['# Independent feature review','',STATES[state],'',f'Reviewed at: {now()}',f'Commit: {s["fingerprint"]["head"]}',f'Source fingerprint: {s["fingerprint"]["digest"]}',
@@ -805,6 +831,8 @@ def launch(root,stream,runtime,packet,key,args):
                     previous=dict(previous,state='incomplete')
             except RuntimeError: fail('a review is already active; use --status')
         s=reserve(previous,args.follow_up,args.new_cycle)
+        for field in ('queue','resumed_from','recovery_checks_only'):
+            s.pop(field,None)
         s.pop('coverage',None)
         attempt=len(s.get('rounds',[]))+1; token=uuid.uuid4().hex
         artifacts=safe(root,'scratch/reviews/'+s['cycle']+'/attempt-'+str(attempt)+'-'+token[:6]); artifacts.mkdir(parents=True)
@@ -834,7 +862,7 @@ def main():
         if action=='_mcp': mcp(read(Path(sys.argv[2]))); return
         if action=='_check':
             job=read(Path(sys.argv[2]))
-            with runner.host_slot():
+            with runner.host_slot(stream=job.get('stream'),root=Path(job['root']),priority='release'):
                 r=check(Path(job['root']),job['config'],sys.argv[3],Path(job['artifacts']),sys.argv[4])
             write(Path(job['artifacts'])/('check-'+sys.argv[4]+'.json'),r);return
         worker(Path(sys.argv[2]),sys.argv[3])

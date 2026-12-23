@@ -1,7 +1,6 @@
 """Bounded check execution. Only the coordinator writes state or receipts."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
-import fcntl
+from repo_validation import slot as host_slot
 import hashlib
 import json
 import os
@@ -9,9 +8,6 @@ from pathlib import Path
 import re
 import subprocess as sp
 import sys
-import time
-
-WAIT_SECONDS = 310
 
 
 def group_for(root, check):
@@ -99,30 +95,10 @@ def has_room(pair):
         return False
 
 
-@contextmanager
-def host_slot(on_wait=None, timeout=WAIT_SECONDS):
-    """A single batch owns this user's host budget, including across worktrees."""
-    folder = Path.home()/".local/state/repo-tools"
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (folder/"validation.lock").open("a") as lock:
-        start = time.monotonic()
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() - start >= timeout:
-                    raise RuntimeError("Host validation capacity is busy. Retry when the active checks finish.")
-                if on_wait:
-                    on_wait()
-                time.sleep(.5)
-        yield time.monotonic() - start
-
-
-def run(root, checks, receipts, artifacts, results, execute, progress, tick, *, review):
+def run(root, checks, receipts, artifacts, results, execute, progress, tick, *, review,
+        stream=None, priority="normal", on_queue=None, validate=None, checkpoint=None):
     """Schedule at most two misses. Drain both before passing a barrier."""
     rows = {}
-    budget = WAIT_SECONDS
 
     def record(index, row):
         if (not isinstance(row, dict) or row.get("id") != checks[index]["id"]
@@ -130,6 +106,8 @@ def run(root, checks, receipts, artifacts, results, execute, progress, tick, *, 
             raise RuntimeError("Invalid check result")
         rows[index] = row
         results[:] = [rows[i] for i in sorted(rows)]
+        if checkpoint and not row.get("reused_from") and row["exit_code"] == 0:
+            checkpoint(checks[index], row)
         if not review:
             print(("Reused " if row.get("reused_from") else f"Exit {row['exit_code']}: ") + row["id"], flush=True)
 
@@ -141,7 +119,8 @@ def run(root, checks, receipts, artifacts, results, execute, progress, tick, *, 
         if not waiting:
             progress([], True)
             waiting = True
-        tick()
+        if not on_queue:
+            tick()
 
     for batch in groups(root, checks):
         pending = []
@@ -153,11 +132,15 @@ def run(root, checks, receipts, artifacts, results, execute, progress, tick, *, 
                 record(i, cached)
         while pending:
             waiting = False
-            with host_slot(queued, budget) as waited:
-                budget -= waited
-                pair = [checks[i] for i in pending[:2]]
-                # Revalidate any local pin after waiting or an earlier command.
-                count = 2 if len(pair) == 2 and len(groups(root, pair)) == 1 and has_room(pair) else 1
+            pair = [checks[i] for i in pending[:2]]
+            with host_slot(queued, root=root, stream=stream, checks=pair, priority=priority,
+                           on_queue=on_queue, room=has_room,
+                           pair_ok=lambda: len(groups(root, pair)) == 1) as count:
+                if waiting and validate:
+                    validate()
+                # A local runner pin can change during admission or a Docker probe.
+                if count == 2 and len(groups(root, pair)) != 1:
+                    count = 1
                 batch_ids = pending[:count]
                 del pending[:count]
                 for i in batch_ids:

@@ -4,6 +4,8 @@ import argparse
 from types import SimpleNamespace
 import repo_test_repair as repair_jobs
 import repo_test_progress as test_progress
+import repo_validation as validation
+import repo_validation_recovery as recovery
 import repo_agents as agents
 from repo_checks import validate_commands
 from repo_risk_policy import POLICY as RISK_POLICY
@@ -240,7 +242,9 @@ def recorded_run(ctx):
     except (RuntimeError,OSError,ValueError) as e:
         s.update(configured=False,config_error=str(e))
         if s.get('fingerprint') and s['state'] not in ('queued','preparing','running'):s['state']='stale'
-    if s['state'] in ('queued','preparing','running') and time.time()-s.get('heartbeat',0)>90:s.update(state='incomplete',message='Test runner stopped responding; inspect its terminal before retrying.')
+    if s['state'] in ('queued','preparing','running') and time.time()-s.get('heartbeat',0)>90:
+        s.pop('queue',None)
+        s.update(state='incomplete',message='Test runner stopped responding; inspect its terminal before retrying.')
     for result in s.get('results',[]):
         if 'native_summary' not in result:result['native_summary']=R.native_summary(result.get('tail',''))
     if any(x.get('exit_code')!=0 for x in s.get('results',[])):s['failure_prompt']=failure_prompt(s)
@@ -259,7 +263,7 @@ def snapshot(ctx):
     s['progress']=test_progress.view(s,R.read(runtime/'repair-progress.json',{}))
     return s
 
-def launch(ctx,*,fresh=False):
+def launch(ctx,*,fresh=False,priority=None):
     root,stream,runtime,review,packet,key=ctx
     flow=review.parents[2]/'agents'/key/stream/'workflow'
     with R.lock(flow/'launch.lock'), R.lock(review/'launch.lock'), R.lock(runtime/'launch.lock'):
@@ -271,6 +275,7 @@ def launch(ctx,*,fresh=False):
             c,path=config(root,stream)
             token=uuid.uuid4().hex[:12]
             s=dict(state='queued',fresh=fresh,token=token,stream=stream,root=str(root),head=R.git(root,'rev-parse','HEAD'),fingerprint=fingerprint(root,stream,c),config=c,config_path=path,results=[],heartbeat=time.time(),started=R.now())
+            s['priority']=priority or ('post-merge' if len(R.git(root,'rev-list','--parents','-1','HEAD').split())>2 else 'normal')
             R.write(runtime/'state.json',s)
         labels={'repo-tools.repo':key,'repo-tools.stream':stream,'repo-tools.checkout':str(root),'repo-tools.role':'tests','herdr.space':'stream-'+key+'-'+stream,'herdr.tab':'stream-'+key+'-'+stream+'-tests'}
         argv=['run','--bg','--no-parent','--name','tests-'+key[:8]+'-'+token,'--cwd',str(root)]
@@ -311,10 +316,11 @@ def collect_for_review(ctx,review_token,request,fresh,notify):
         run_checks(ctx,s,owner=notify)
         return s
 
-def run_checks(ctx,s,owner=None):
+def run_checks(ctx,s,owner=None,*,load_env=False):
     """One finite suite under the Tests worker lock, including review-owned runs."""
     root,stream,runtime,review,packet,key=ctx
     token=s['token']
+    marker=None
     def tick():
         s['heartbeat']=time.time();R.write(runtime/'state.json',s)
         if owner: owner(s)
@@ -328,7 +334,7 @@ def run_checks(ctx,s,owner=None):
         s['fingerprint']=fingerprint(root,stream,c)
         artifacts=R.safe(root,'scratch/tests/'+token);artifacts.mkdir(parents=True,exist_ok=False)
         # Reuse saved Compose settings only; this never creates or starts Docker resources.
-        if not owner:  # A review already loaded its saved environment.
+        if not owner or load_env:  # A live review already loaded its saved environment.
             env=sp.run([str(BIN/'work'),'_herdr-env',stream],cwd=root,capture_output=True,text=True,timeout=15)
             if env.returncode:fail((env.stderr or env.stdout).strip() or 'Cannot load saved Work environment')
             values=json.loads(env.stdout)
@@ -336,15 +342,31 @@ def run_checks(ctx,s,owner=None):
                 if k.startswith('COMPOSE_'):del os.environ[k]
             os.environ.update({k:v for k,v in values.items() if isinstance(v,str)})
         s.update(state='running',message='Running configured checks. No Claude usage.');tick()
+        marker=recovery.arm(runtime,s,s['fingerprint'])
         receipts=R.E.Receipts(runtime,root,s['fingerprint'],s.get('fresh',False),R.safe)
         def progress(active,waiting):
-            s.update(current=active[0] if active else None,current_ids=active,
-                     message='Waiting for host validation capacity' if waiting else 'Running configured checks.')
+            s.update(current=active[0] if active else None,current_ids=active)
+            if waiting:return
+            s.pop('queue',None)
+            s['message']=f"Checks · {len(s['results'])}/{len(c['checks'])} complete" + (' · '+', '.join(active) if active else '')
+            tick()
+        def queued(info):
+            s.update(queue=info,message=validation.summary(info,len(s['results']),len(c['checks'])))
+            tick()
+        def validate():
+            current,_=config(root,stream)
+            if current!=c or fingerprint(root,stream,current)!=s['fingerprint'] or R.git(root,'rev-parse','HEAD')!=s['head']:
+                raise validation.Stale('Checkout or test inputs changed in the queue. Request the current checks.')
+        def checkpoint(check,row):
+            if s['fingerprint'].get('inputs'):
+                receipts.publish([check],[row],fingerprint(root,stream,c))
             tick()
         def execute(x,i,heartbeat):
             print('Running '+x['id']+' '+json.dumps(x['argv']),flush=True)
             return R.check(root,c,x['id'],artifacts,i,tick=heartbeat)
-        R.runner.run(root,c['checks'],receipts,artifacts,s['results'],execute,progress,tick,review=False)
+        R.runner.run(root,c['checks'],receipts,artifacts,s['results'],execute,progress,tick,review=False,
+                     priority='release' if owner else s.get('priority','normal'),stream=stream,
+                     on_queue=queued,validate=validate,checkpoint=checkpoint)
         s['state']='passed' if all(x['exit_code']==0 for x in s['results']) else 'failed'
         current,_=config(root,stream)
         after=fingerprint(root,stream,current)
@@ -356,8 +378,12 @@ def run_checks(ctx,s,owner=None):
         else:
             reused=sum(bool(x.get('reused_from')) for x in s['results'])
             s['message']=f'Configured checks finished ({reused} reused). This is not independent review or full feature verification.'
+    except validation.Stale as e:s.update(state='stale',message=str(e))
     except (RuntimeError,OSError,ValueError,sp.SubprocessError) as e:s.update(state='incomplete',message=str(e))
-    finally:s.update(finished=R.now(),current=None,current_ids=[]);tick()
+    finally:
+        s.pop('queue',None)
+        s.update(finished=R.now(),current=None,current_ids=[]);tick()
+        recovery.disarm(marker)
     print(s['state']+': '+s['message'],flush=True)
 
 def retry_rejected(ctx,old,diagnosis):
@@ -415,19 +441,22 @@ def main(argv=None):
     argv=sys.argv[1:] if argv is None else argv
     if argv and argv[0]=='_repair-worker':return repair_jobs.worker(repair_api(),argv[1],argv[2])
     if argv and argv[0]=='_worker':return worker(argv[1],argv[2])
+    if argv and argv[0]=='_recover':return recovery.recover(repair_api(),argv[1],argv[2])
     if argv and argv[0]=='_first-worker':return first_worker(argv[1],argv[2])
     p=argparse.ArgumentParser(prog='work tests',description='Explicit finite checks; model-free reruns, selectable first-run child, no automatic fixes or review approval. Same backend in desktop and TUI.')
     p.add_argument('action',nargs='?',default='status',choices=['status','run','first','send','fix','setup','progress'])
     p.add_argument('stream',nargs='?');p.add_argument('--target',help='Exact lead terminal; first-run child does not require the lead to be idle');p.add_argument('--json',action='store_true');p.add_argument('--agent',choices=agents.AGENTS,help='Read-only first-run child (default: Cursor for a Cursor lead, otherwise Codex)')
     p.add_argument('--phase',choices=test_progress.PHASES);p.add_argument('--run');p.add_argument('--message',default='')
     p.add_argument('--fresh',action='store_true',help='Run every configured command even if a recent passing log matches')
+    p.add_argument('--priority',choices=validation.PRIORITIES,help='Queue class. Merge commits default to post-merge.')
     a=p.parse_args(argv);ctx=context(a.stream)
+    if a.priority and a.action!='run':p.error('--priority is for tests run')
     if a.fresh and a.action!='run':p.error('--fresh is for tests run')
     if a.action=='progress':
         out=test_progress.report(repair_api(),ctx,a.run,a.phase,a.message)
         print(json.dumps(out) if a.json else out['phase']+': '+out['message']);return
     if a.action in ('send','fix') and not a.target:p.error('--target is required; choose the current conversation explicitly')
-    out=first(ctx,a.target,a.agent) if a.action in ('first','setup') else launch(ctx,fresh=a.fresh) if a.action=='run' else repair_jobs.request(repair_api(),ctx,a.target) if a.action=='fix' else send(ctx,a.target) if a.action=='send' else snapshot(ctx)
+    out=first(ctx,a.target,a.agent) if a.action in ('first','setup') else launch(ctx,fresh=a.fresh,priority=a.priority) if a.action=='run' else repair_jobs.request(repair_api(),ctx,a.target) if a.action=='fix' else send(ctx,a.target) if a.action=='send' else snapshot(ctx)
     print(json.dumps(out) if a.json else out.get('message',out.get('state')))
 
 if __name__=='__main__':

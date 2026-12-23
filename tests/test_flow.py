@@ -36,6 +36,22 @@ class FlowTests(unittest.TestCase):
         foreground.start()
         self.addCleanup(foreground.stop)
 
+    def test_live_queue_wait_does_not_exhaust_execution_budget(self):
+        state = dict(token="review",cycle="one",state="preflight",queue={"position":1})
+        F.write(self.runtime/"state.json",state)
+        job = dict(self.job,agent="codex")
+        clock = [0]
+        def wait(*args):
+            clock[0] += 30
+        with patch.object(F.R,"resolve",return_value=(self.runtime,"demo",self.runtime,None,"key")), \
+                patch.object(F.R,"launch") as launch, patch.object(F,"phase"), patch.object(F,"check_cancel"), \
+                patch.object(F,"hc",side_effect=wait), patch.object(F.time,"monotonic",side_effect=lambda:clock[0]), \
+                patch.object(F.R,"snapshot_status",side_effect=[{}]+[state]*110+[dict(state,state="verified")]):
+            result = F.review_wait(self.runtime,"demo",self.runtime,job,"key")
+        launch.assert_called_once()
+        self.assertEqual(result["state"],"verified")
+        self.assertEqual(clock[0],3300)
+
     def test_repeated_candidate_stops_before_a_second_review(self):
         job = dict(self.job, action="implement", root=str(self.runtime), key="key", agent="codex")
         docs = self.runtime / "docs/handoffs/demo"

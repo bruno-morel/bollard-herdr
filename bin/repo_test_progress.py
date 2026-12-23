@@ -57,7 +57,12 @@ def view(s, progress=None):
     historical=state=='stale' or (old and bool(phase))
     counts=f'{passed} passed · {failed} failed · {incomplete} incomplete · {unrun} unrun'
     if running:counts+=f' · {running} running'
+    queue=s.get('queue') if state in ('queued','running') else None
+    if queue:
+        phase='queued'
+        label=f"Queued #{queue['position']}"
+        detail=s['message']
     return dict(phase=phase,label=label,tone=tone,active=active,
         counts=counts,historical=historical,
-        summary=('Previous run: ' if historical else '')+counts,
+        summary=detail.removeprefix(label+' · ') if queue else ('Previous run: ' if historical else '')+counts,
         detail=detail,passed=passed,failed=failed,incomplete=incomplete,unrun=unrun,running=running)

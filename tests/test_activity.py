@@ -2,6 +2,18 @@ import unittest
 from repo_tui_present import activity
 
 class ActivityTests(unittest.TestCase):
+    def test_queue_detail_precedes_long_completion_summary(self):
+        from unittest.mock import Mock
+        from repo_tui_panel import Panel
+        panel = Panel.__new__(Panel)
+        phase = "Queued #2 · 1/5 complete · waiting for demo / browser"
+        panel.tab, panel.cache = "review", {"review":dict(state="preflight",phase=phase)}
+        panel.preview, panel.preview_request, panel.errors, panel.message = None, None, {}, ""
+        panel.ui, panel.s, panel.header, panel.paint_text = Mock(), Mock(), Mock(return_value=1), Mock()
+        panel.s.getmaxyx.return_value = (12, 40)
+        panel.render()
+        self.assertTrue(panel.paint_text.call_args.args[0].startswith(phase))
+
     def test_questions_on_a_phone_shows_selected_request_and_its_wait(self):
         from unittest.mock import Mock, patch
         from repo_tui_panel import Panel
@@ -55,6 +67,8 @@ class ActivityTests(unittest.TestCase):
         def describe():
             return ops.stream_activity({}, {}, tests, {}, now=100)
         self.assertEqual(describe(), dict(current="Running browser", last="Check unit passed · 1/2 checks finished", action=""))
+        tests.update(current=None, queue={"position":1}, message="Queued #1 · waiting for app / browser")
+        self.assertEqual(describe()["current"], tests["message"])
         tests.update(heartbeat=1)
         self.assertIn("Inspect", describe()["action"])
         tests.update(state="failed", results=[dict(id="unit", exit_code=-1)])

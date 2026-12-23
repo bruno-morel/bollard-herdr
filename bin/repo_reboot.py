@@ -15,6 +15,7 @@ from typing import NamedTuple
 
 from repo_state import write_json
 import repo_terminal_display as colors
+import repo_validation_recovery as validation_recovery
 
 BIN = Path(__file__).resolve().parent
 STATE = Path(os.environ.get('XDG_STATE_HOME', Path.home()/'.local/state'))/'repo-tools'
@@ -144,7 +145,7 @@ def state():
         original = json.dumps(data, sort_keys=True)
         boot = boot_id()
         if data.get('boot') != boot:
-            data.update(boot=boot, pending=data.get('live', {}), live={}, docker={}, since=time.time())
+            data.update(previous_boot=data.get('boot'), boot=boot, pending=data.get('live', {}), live={}, docker={}, since=time.time())
         yield data
         if json.dumps(data, sort_keys=True) != original:
             write_json(SNAPSHOT, data)
@@ -211,6 +212,7 @@ def tick():
             data['docker'].clear()
         if containers is not None:
             restore_containers(data, live, containers)
+        validation_recovery.dispatch(STATE, data, containers is not None)
 
 
 def ready(container, containers, captured):

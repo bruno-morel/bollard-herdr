@@ -1566,6 +1566,8 @@ class Panel:
             summary += "\n" + "\n".join(
                 "Limitation: " + x for x in c.get("limitations", [])
             )
+            if not self.preview and d.get("state") in ("preflight", "reviewing") and d.get("phase"):
+                summary = d["phase"] + "\n\n" + summary
             self.paint_text(
                 summary
                 + "\nK: check completion · no tests / Claude\n\n"

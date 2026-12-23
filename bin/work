@@ -81,7 +81,8 @@ Completion (never starts tests or Claude):
 Tests (no Claude usage):
 
   work tests status [stream] --json
-  work tests run [stream] [--fresh]    Reuse matching passes or force all checks with --fresh
+  work tests run [stream] [--fresh] [--priority normal|release|post-merge]
+                                      Reuse matching passes or force all checks with --fresh
   work tests fix [stream] --target tID    Diagnose failures and repair when the lead is available
   work tests first [stream] --target tID  Let a child select project checks, then run them
 

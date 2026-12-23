@@ -381,11 +381,13 @@ def review_wait(root, stream, runtime, job, key):
         "Running checks, then bounded independent review; source edits are paused.",
     )
     terminal_name = "review-" + key[:8] + "-" + expected[:10]
-    # Account for bounded contention separately from command and model time.
+    # Charge only execution against the workflow budget. A live queued preflight
+    # keeps its heartbeat. Lost workers are rejected by snapshot_status.
     simulator = any(x["id"] == R.ios.CHECK for x in state.get("config", {}).get("checks", []))
     refresh = state.get("review_plan", {}).get("refresh")
-    extra = refresh["budget"] + R.runner.WAIT_SECONDS if refresh else 0
-    deadline = time.monotonic() + 2400 + R.runner.WAIT_SECONDS + (300 if simulator else 0) + extra
+    extra = refresh["budget"] if refresh else 0
+    # Allow five minutes for fingerprints, evidence assembly and process setup.
+    deadline = time.monotonic() + 1200 + R.CLAUDE_SECONDS + 300 + (300 if simulator else 0) + extra
     while time.monotonic() < deadline:
         check_cancel(runtime, job)
         state = R.snapshot_status(root, stream, review_dir)
@@ -393,6 +395,8 @@ def review_wait(root, stream, runtime, job, key):
             fail("Review was replaced externally; inspect the report before continuing")
         if state["state"] not in ("preflight", "reviewing"):
             return state
+        waiting = state["state"] == "preflight" and state.get("queue")
+        before = time.monotonic()
         hc(
             "wait",
             terminal_name,
@@ -401,6 +405,8 @@ def review_wait(root, stream, runtime, job, key):
             "--timeout",
             "30",
         )
+        if waiting:
+            deadline += time.monotonic() - before
     fail(
         "Review is still running or unavailable. Inspect Review; no retry was launched."
     )

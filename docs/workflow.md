@@ -176,15 +176,35 @@ direct `python3 path/to/script.py ...` e2e checks in the checkout root match.
 Changes to the script disable that automatic grouping. Explicit null always
 keeps a step serial. Keep machine-specific settings outside Git.
 
-Tests, review checks and reviewer reruns share a per-user host lock. Only one
-batch runs at a time, with at most two checks. Contention waits up to 310
-seconds total per suite before reporting incomplete. High load, memory
-pressure or missing capacity data restrict a batch to one. Browser and Docker
+Work and Studio share one queue per user on the host. Each batch takes a turn
+and rejoins behind its peers. Reviews, release checks and post-merge checks
+alternate with ordinary work whenever both classes are waiting. Merge commits
+get priority automatically. For squash or fast-forward merges use
+`work tests run my-feature --priority post-merge`. Use `--priority release`
+for release validation. Priority never interrupts a running check.
+
+The Tests and Review panes, `work tests status my-feature` and
+`work review my-feature --status` show progress, position, blocker and an
+estimated start based on prior batch times or configured timeouts. The estimate
+can change as jobs enter the queue. Waiting uses no check timeout. Leave the
+worker running and continue unrelated work. Changed inputs stop a queued run.
+
+At most two checks run together. Different checkouts may share a slot only
+when checks explicitly declare independence and at least one is lightweight.
+The iOS simulator stays exclusive. High load, memory or thermal pressure,
+or missing capacity data restrict execution to one. Concurrent browser and Docker
 checks also require Docker CPU and memory headroom. Set
 `BOLLARD_CHECK_JOBS=1` to force serial execution. Each command retains its own
 timeout, log and receipt. No reviewer starts until all checks pass and the
 inputs are verified again. The preflight JSON shows `parallel_candidates`
 before the live capacity check.
+
+Passing logs are checkpointed after each check. On a host with reboot recovery
+enabled, interrupted checks can resume after a reboot once the checkout, HEAD,
+plan and environment match. Reuse still requires an intact passing log and
+current inputs. Fresh runs stay fresh. A recorded failure requires inspection.
+Recovery never starts a model, repeats a reviewer call, approves a release or
+deploys. Request independent review explicitly after a recovered preflight.
 
 ### Check the review inputs first
 
