@@ -4,6 +4,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 from repo_compose import environment, prepared_environment
+from repo_web_ports import resolve_ports
 from pathlib import Path
 import re
 import subprocess as sp
@@ -165,6 +166,8 @@ def inspect(stream=None, status_only=False, service=None, metrics=False):
         )
     )
     warnings = enrich(services, root, env) if metrics else []
+    if metrics:
+        resolve_ports(services, root, env, run)
     state = (
         "active"
         if any(s.get("State") in ("running", "restarting", "paused") for s in services)
@@ -192,7 +195,7 @@ def main():
     p.add_argument(
         "--metrics",
         action="store_true",
-        help="Read bounded uptime and resource snapshots for this stack only",
+        help="Read resource snapshots and resolve published web protocols for this stack only",
     )
     a = p.parse_args()
     try:

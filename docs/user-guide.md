@@ -468,8 +468,14 @@ role dropdown.
 The optional right-hand information panel’s **Docker containers** view shows
 compact published-port badges aligned right with their copy controls inside each
 container card. Container port/protocol and RAM-limit details are available on hover. The main Docker pane stays focused on logs. Use the copy icon to copy the host address, or the browser icon to open a web URL
-when the protocol is declared or suggested by a common web port. Suggested URLs are
-labelled; the panel does not probe the service. Remote addresses use the Docker
+on Herdr Desktop or the iPhone/iPad dashboard. The shared inspector uses the
+published application protocol or the matching Compose `ports[].app_protocol`
+(`http` or `https`), including on custom ports. When neither declares a protocol,
+the Docker host tries a short TLS handshake on its own loopback interface for
+running, wildcard-published web ports. This happens during the existing container
+panel refresh. It sends no page request or credentials. Browser certificate checks
+still apply. If detection is unavailable, the clients keep their common-port
+suggestions. Remote addresses use the Docker
 host, not the laptop. Remote loopback bindings need an SSH tunnel and do not
 get a misleading clickable web URL. Database and UDP ports remain plain addresses.
 
