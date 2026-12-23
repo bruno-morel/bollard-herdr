@@ -3,6 +3,7 @@ import argparse
 from repo_delegation import guidance as delegation_guidance
 from repo_roles import roles, selected as selected_role
 from repo_risk_policy import POLICY as RISK_POLICY, SCHEDULING
+import repo_hcom
 import fcntl
 import hashlib
 import json
@@ -472,6 +473,12 @@ def run_agent(root, stream, role, requested, resume=None, once=False, take=False
                              '-c', 'mcp_servers.bollard_stream.tools.stream_command.approval_mode="approve"']
                 if os.environ.get('BOLLARD_REBOOT_RESUME') == '1':
                     args[1:1] = ['-c', 'check_for_update_on_startup=false']
+            messaging = repo_hcom.flags(name, f.parent, role)
+            if messaging:
+                # Claude's --mcp-config is variadic. End it before positional text.
+                args[1:1] = messaging + (['--'] if name == 'claude' and resume is None else [])
+                if text is not None:
+                    args[-1] += '\n' + repo_hcom.GUIDANCE
             if once and os.environ.get('HC_TERMINAL_ID') and shutil.which('hc'):
                 sp.run(['hc', 'label', os.environ['HC_TERMINAL_ID'], 'repo-tools.agent='+name, 'repo-tools.profile='+selected_role(root, f, role)[0]],
                        stdout=sp.DEVNULL, stderr=sp.DEVNULL)

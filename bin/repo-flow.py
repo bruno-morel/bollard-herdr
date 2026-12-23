@@ -5,6 +5,7 @@ import hashlib
 from repo_delegation import guidance as delegation_guidance
 from repo_terminal_display import launch as launch_terminal
 import repo_agents as agents
+import repo_hcom
 import repo_operations as O
 from repo_risk_policy import POLICY as RISK_POLICY
 from collections import deque
@@ -821,6 +822,7 @@ The lead/user will collect your report in this helper tab. Do not send input to 
                 prompt=text,
                 kind=args.kind,
                 parent=address,
+                lead_role=args.role,
                 base=base,
                 branch=branch,
                 pane_context=packet,
@@ -895,6 +897,15 @@ def helper_pane(path):
         argv = [binary, "--workspace", str(root), "--sandbox", "enabled"]
         if job["kind"] == "research":
             argv += ["--mode", "ask"]
+    # Keep the native helper argv prefix, read-only sandbox and owner identity.
+    # Strict Claude research sessions intentionally have no external tools.
+    if (path.parent.name == "workflow" and re.fullmatch(r"helper-[0-9a-f]{10}\.json", path.name)
+            and not (job["agent"] == "claude" and job["kind"] == "research")):
+        messaging = repo_hcom.flags(job["agent"], path.parent.parent, job.get("lead_role"), path.stem)
+        if messaging:
+            argv += messaging + (["--"] if job["agent"] == "claude" else [])
+            job["prompt"] += ("\n" + repo_hcom.GUIDANCE + " You may send a short summary only to "
+                              + job["lead_role"] + " when finished. Keep your existing scope.")
     if job.get("from_lead"):
         # Herdr observes the actual agent as the root process. Once it exits
         # there is no parked login shell to keep the child terminal alive.

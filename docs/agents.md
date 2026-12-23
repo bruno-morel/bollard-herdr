@@ -102,6 +102,37 @@ pass `--implemented-by codex|claude|cursor`; it cannot contradict a saved provid
 The check distinguishes CLIs, not underlying model vendors: Cursor can use models
 from several vendors, so choose a genuinely different model when that matters.
 
+## Optional workstream messaging on macOS
+
+Run `python3 install_hcom.py` on the agent host to print the pinned
+[HCOM release](https://github.com/aannoo/hcom/releases/tag/v0.7.31) URL and
+digest for that Mac. Download the archive, run
+`python3 install_hcom.py /path/to/archive.tar.gz --apply`, then install
+Bollard as usual. The installer verifies the download and places HCOM in
+Bollard's private directory outside PATH. Run `python3 tests/hcom_smoke.py`
+to check delivery with disposable identities. No provider session is needed.
+
+New and resumed Work and Studio sessions using Codex or Claude get a
+session-local `bollard_hcom` server. Codex helpers and Claude coding helpers
+join their parent's stream even in a separate checkout. Cursor and restricted
+Claude research sessions keep using Herdr reports. Reviews and test runners
+never get the messaging server. No running session is replaced.
+
+- `peers` lists the other connected lead and this lead's helpers.
+- `send_note` sends a short note to one named peer. A helper can only reach
+  its own lead. A disconnected recipient is unavailable.
+- `inbox` collects unread notes on demand, including notes received before
+  a resume. Nothing types into a terminal or starts a model turn. Keep
+  credentials out of notes and keep decisions in the handoff.
+
+State lives under `$XDG_STATE_HOME/repo-tools/agents/<repo-key>/<stream>/hcom`
+(default state root `~/.local/state`). Create an empty `hcom.disabled` next
+to that directory to disable messaging for that stream. Remove the marker
+to allow it on the next launch. HCOM auto-approval, workspace trust and
+relay are off. Provider controls and Bollard safe-command settings still
+apply independently. No global hooks, agent launch or terminal control are
+exposed through this server.
+
 ## Review limits and usage
 
 Reviews have **no fixed call-count cap**. You can request further reviews without

@@ -172,7 +172,7 @@ def main():
     try:
         # Install shared Python/JS dependencies before their callers.
         changes.sort(
-            key=lambda entry: -2 if entry[0].name in ("repo_check_docker.py", "docker")
+            key=lambda entry: -2 if entry[0].name in ("repo_check_docker.py", "docker", "repo_hcom.py")
             else -1 if entry[0].name in ("repo_validation.py", "repo_validation_recovery.py")
             else entry[0].name
             not in ("repo_operations.py", "repo_delegation.py", "repo_main.py", "operations.js",
