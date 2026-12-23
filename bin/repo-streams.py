@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Git-backed stream picker. Catalog is read-only; prepare never resets an existing checkout."""
 from repo_roles import roles
+from repo_main import fetch_tip
 import argparse, fcntl, hashlib, json, os, re, subprocess as sp, sys
 from pathlib import Path
 
@@ -106,11 +107,20 @@ def catalog(path):
                 label=label,
                 branch=branch,
                 remote=remote,
+                remote_name=remote_name,
                 stream=stream,
                 oid=oid,
             )
         )
     names = {r["ref"] for r in refs}
+    # A pruned or never-fetched upstream must not make a tracked main silently
+    # become the local default. Keep the local branch as an explicit offline choice.
+    if "refs/heads/main" in names and "refs/remotes/origin/main" not in names and "origin" in remotes:
+        upstream = git(root, "for-each-ref", "--format=%(upstream)", "refs/heads/main").stdout.strip()
+        if upstream == "refs/remotes/origin/main":
+            refs.append(dict(ref=upstream, label="origin/main", branch="main", remote=True,
+                             remote_name="origin", stream=None, oid=None))
+            names.add(upstream)
     default = None
     for remote in sorted(remotes, key=lambda r: r != "origin"):
         head = git(
@@ -274,6 +284,11 @@ def prepare(path, source, stream, folder=None, ref=None, checkout=None, retry=Fa
                     fail(
                         "Git already registers this destination. Restore that checkout first."
                     )
+                # The picker can stay open across a merge. Refresh the remote base
+                # at creation time, never during catalog, recovery or a checkout retry.
+                base = ref
+                if source == "new" and selected["remote"]:
+                    base = fetch_tip(root, selected["remote_name"], selected["branch"])
                 parent.mkdir(parents=True, exist_ok=True)
                 if source == "recover" and ref == local:
                     git(root, "worktree", "add", str(destination), branch)
@@ -290,7 +305,7 @@ def prepare(path, source, stream, folder=None, ref=None, checkout=None, retry=Fa
                         "-b",
                         branch,
                         str(destination),
-                        ref,
+                        base,
                     )
                 if source == "new":
                     from repo_auto_confirm import initialize_new_stream

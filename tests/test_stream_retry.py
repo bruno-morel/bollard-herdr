@@ -2,6 +2,7 @@ import importlib.util, os, subprocess as sp, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
 import repo_auto_confirm as policy
+import repo_main
 
 spec = importlib.util.spec_from_file_location(
     "streams", Path(__file__).with_name("repo-streams.py")
@@ -62,6 +63,121 @@ class Retry(unittest.TestCase):
         out = S.prepare(self.root, "recover", "sample", ref="refs/remotes/origin/codex/sample")
         self.assertFalse(policy.Stream(out["checkout"], "sample").enabled())
         default.assert_not_called()
+
+    def stale_main(self):
+        def git(*args):
+            return S.git(self.root, *args).stdout.strip()
+        origin = self.base / "origin.git"
+        git("clone", "--bare", str(self.root), str(origin))
+        git("remote", "add", "origin", str(origin))
+        git("fetch", "origin")
+        git("branch", "--set-upstream-to=origin/main", "main")
+        tip = git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "merged elsewhere")
+        git("push", str(origin), tip + ":main")
+        self.work.write_text("#!/bin/sh\nexit 0\n")
+        return git, tip
+
+    def test_primary_refresh_preserves_local_work_and_partial_operations(self):
+        git, tip = self.stale_main()
+        old = git("rev-parse", "HEAD")
+        common = self.root / ".git"
+        draft = self.root / "local"
+        draft.write_text("keep")
+        self.assertIn("local changes", repo_main.refresh_primary(common))
+        self.assertEqual(git("rev-parse", "origin/main"), tip)
+        git("add", "local")
+        self.assertIn("local changes", repo_main.refresh_primary(common))
+        self.assertEqual(git("show", ":local"), "keep")
+        git("restore", "--staged", "local")
+        draft.unlink()
+        marker = common / "rebase-merge"
+        marker.mkdir()
+        self.assertIn("in progress", repo_main.refresh_primary(common))
+        marker.rmdir()
+        git("switch", "--detach")
+        self.assertIn("not on main", repo_main.refresh_primary(common))
+        git("switch", "-c", "other")
+        self.assertIn("not on main", repo_main.refresh_primary(common))
+        self.assertEqual(git("rev-parse", "HEAD"), old)
+        git("switch", "main")
+        self.assertEqual(git("rev-parse", "HEAD"), old)
+        git("commit", "--allow-empty", "-qm", "unpublished")
+        local = git("rev-parse", "HEAD")
+        self.assertIn("local commits", repo_main.refresh_primary(common))
+        self.assertEqual(git("rev-parse", "main"), local)
+        self.assertEqual(git("status", "--porcelain"), "")
+
+    def test_primary_refresh_does_not_overwrite_ignored_settings(self):
+        git, _ = self.stale_main()
+        common = self.root / ".git"
+        old = git("rev-parse", "main")
+        (common / "info/exclude").write_text(".env\n")
+        (self.root / ".env").write_text("keep local")
+        other = self.base / "publisher"
+        git("clone", str(self.base / "origin.git"), str(other))
+        (other / ".env").write_text("different")
+        git("-C", str(other), "add", ".env")
+        git("-C", str(other), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "commit", "-qm", "track settings elsewhere")
+        git("-C", str(other), "push", "origin", "main")
+        repo_main.refresh_primary(common)
+        self.assertEqual((self.root / ".env").read_text(), "keep local")
+        self.assertEqual(git("rev-parse", "HEAD"), old)
+        self.assertEqual(git("status", "--porcelain"), "")
+
+    def test_refresh_checks_destinations_and_preserves_other_fetches(self):
+        git, tip = self.stale_main()
+        common = self.root / ".git"
+        old = git("rev-parse", "HEAD")
+        fetch_head = (common / "FETCH_HEAD").read_bytes()
+        git("config", "remote.origin.pushurl", str(self.base / "fork.git"))
+        self.assertIn("destinations differ", repo_main.refresh_primary(common))
+        git("config", "--unset", "remote.origin.pushurl")
+        self.assertIn("destinations differ", repo_main.refresh_primary(common, url_hash="old"))
+        git("branch", "--unset-upstream")
+        self.assertIn("does not track", repo_main.refresh_primary(common))
+        self.assertEqual(git("rev-parse", "HEAD"), old)
+        git("branch", "--set-upstream-to=origin/main")
+        git("update-ref", "refs/remotes/origin/codex/keep", old)
+        git("config", "fetch.prune", "true")
+        self.assertIn("Fast-forwarded", repo_main.refresh_primary(common))
+        self.assertEqual(git("rev-parse", "HEAD"), tip)
+        self.assertEqual(git("rev-parse", "origin/codex/keep"), old)
+        self.assertEqual((common / "FETCH_HEAD").read_bytes(), fetch_head)
+        self.assertIn("is current", repo_main.refresh_primary(common))
+
+    def test_new_refreshes_selected_remote_base_even_with_dirty_primary(self):
+        git, tip = self.stale_main()
+        old = git("rev-parse", "HEAD")
+        (self.root / "draft").write_text("keep")
+        ref = S.catalog(self.root)["default"]
+        self.assertEqual(git("rev-parse", ref), old)
+        S.prepare(self.root, "new", "fresh", ref=ref)
+        self.assertEqual(git("rev-parse", "codex/fresh"), tip)
+        self.assertEqual(git("rev-parse", ref), tip)
+        self.assertEqual(git("rev-parse", "main"), old)
+        self.assertEqual((self.root / "draft").read_text(), "keep")
+        git("remote", "set-url", "origin", str(self.base / "offline"))
+        S.prepare(self.root, "new", "fresh", ref=ref, retry=True)
+        S.prepare(self.root, "new", "local", ref="refs/heads/main")
+        self.assertEqual(git("rev-parse", "codex/local"), old)
+
+    def test_unreachable_remote_does_not_silently_create_stale_branch(self):
+        git, _ = self.stale_main()
+        git("remote", "set-url", "origin", str(self.base / "offline"))
+        with self.assertRaisesRegex(RuntimeError, "origin/main"):
+            S.prepare(self.root, "new", "sample")
+        self.assertEqual(git("branch", "--list", "codex/sample"), "")
+        self.assertEqual(len(S.catalog(self.root)["trees"]), 1)
+
+    def test_missing_cached_main_still_uses_configured_upstream(self):
+        git, tip = self.stale_main()
+        git("update-ref", "-d", "refs/remotes/origin/main")
+        data = S.catalog(self.root)
+        self.assertEqual(data["default"], "refs/remotes/origin/main")
+        self.assertEqual(git("branch", "-r", "--list", "origin/main"), "")
+        S.prepare(self.root, "new", "fresh", ref=data["default"])
+        self.assertEqual(git("rev-parse", "codex/fresh"), tip)
 
     def test_retry_preserves_checkout_and_changes(self):
         with self.assertRaises(RuntimeError):

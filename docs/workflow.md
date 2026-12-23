@@ -337,4 +337,12 @@ its merge commit is still on `main`. A rejected push keeps the
 workspace intact; fix the cause and rerun the same command. A remote branch with
 newer work is refused. Without `--delete-remote`, the remote stays put.
 
+After successful cleanup, `work finish` and `work rm` (also used by `studio rm`)
+refresh `origin/main` when local `main` tracks it and the fetch and push destinations
+match. Only a clean primary checkout on `main` can fast-forward. Local commits,
+pending Git operations and conflicting ignored files are preserved. A skipped
+refresh does not undo cleanup. To bring an existing stream up to date, run
+`work sync preview --source refs/remotes/origin/main --fetch` from its checkout
+and review the proposed integration.
+
 See the [agent guide](agents.md) for provider selection, authentication and the shared review budget.

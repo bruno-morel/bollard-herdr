@@ -309,8 +309,12 @@ class Checkpoint(unittest.TestCase):
     def test_confirmed_linked_worktree_cleanup_and_kept_resources(self):
         self.run_git("branch", "main")
         self.run_git("checkout", "-q", "main")
-        self.run_git("push", "origin", "main")
+        self.run_git("push", "-u", "origin", "main")
         sp.run(["git","--git-dir",str(self.remote),"symbolic-ref","HEAD","refs/heads/main"],check=True)
+        sibling = self.base / "active"
+        self.run_git("worktree", "add", "-qb", "codex/active", str(sibling))
+        original = self.run_git("rev-parse", "HEAD")
+        (sibling / "code.txt").write_text("unfinished")
         for stream in ("keep", "remove", "stale"):
             keep = stream == "keep"
             tree = self.base / stream
@@ -318,6 +322,11 @@ class Checkpoint(unittest.TestCase):
             N.R.git(tree, "commit", "--allow-empty", "-qm", "finished stream")
             head = N.R.git(tree, "rev-parse", "HEAD")
             N.R.git(tree, "push", "origin", "HEAD:main", "HEAD:refs/heads/codex/"+stream)
+            old = self.run_git("rev-parse", "main")
+            self.run_git("update-ref", "refs/remotes/origin/main", old)
+            self.assertEqual(N.shutdown.merged_base(tree, head, "origin", stream), "main")
+            for ref in ("main", "origin/main"):
+                self.assertEqual(self.run_git("rev-parse", ref), old)
             if stream == "stale":
                 self.run_git("config","branch.codex/"+stream+".merge","refs/heads/main")
                 # Simulate deletion elsewhere. Pushing from this checkout can also
@@ -341,7 +350,13 @@ class Checkpoint(unittest.TestCase):
                        prune_tracking=stream == "stale",
                        cleanup_head=head, destination=N.push_destination(tree,stream,close=True))
             with patch.object(N.shutdown, "compose_env", return_value=None), patch.object(N,"hc",return_value={"terminals":[]}), patch.object(N.shutdown.repo_sessions,"listing",return_value={}):
-                self.assertTrue(N.prepare_close((tree,stream,review,tree/"docs", key),flow,job))
+                # The deployed controller runs inside the very checkout it removes.
+                previous = Path.cwd()
+                try:
+                    os.chdir(tree)
+                    self.assertTrue(N.prepare_close((tree,stream,review,tree/"docs", key),flow,job))
+                finally:
+                    os.chdir(previous)
             self.assertEqual(tree.exists(),keep)
             self.assertEqual((tree/"scratch/file").exists(),keep)
             self.assertEqual(log.exists(), keep)
@@ -350,6 +365,7 @@ class Checkpoint(unittest.TestCase):
             self.assertEqual(bool(self.run_git("branch","-r","--list","origin/codex/"+stream)),keep)
             self.assertEqual(self.run_git("ls-remote","origin","refs/heads/main").split()[0],head)
             self.assertEqual(N.R.read(flow/"new-chat.json")["state"], "closed")
+            self.assertIn("Fast-forwarded", job["main_refresh"])
             previous = Path.cwd()
             try:
                 os.chdir(self.root)
@@ -360,7 +376,10 @@ class Checkpoint(unittest.TestCase):
                     self.assertEqual(json.loads(out.getvalue())["state"], "closed")
             finally:
                 os.chdir(previous)
-            self.run_git("merge","--ff-only",head)
+            for ref in ("HEAD", "origin/main"):
+                self.assertEqual(self.run_git("rev-parse", ref), head)
+            self.assertEqual(N.R.git(sibling, "rev-parse", "HEAD"), original)
+            self.assertEqual((sibling / "code.txt").read_text(), "unfinished")
 
     def test_volume_merge_requires_integrated_stream_work(self):
         self.run_git("branch", "main")

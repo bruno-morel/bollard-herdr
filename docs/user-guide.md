@@ -39,8 +39,13 @@ Removing a view, starting a fresh chat and deleting a worktree are different act
 | Existing worktree | The branch already has a checkout on this machine. | Its files, branch and stream identity. |
 | Existing branch | A local or fetched remote branch exists without an open checkout. | Existing local commits; recovery does not overwrite them with a remote version. |
 
-Branch choices reflect available local/fetched references. Fetch when you need
-new remote branches. A checkout folder and stream name are normally filled together;
+The picker lists local and previously fetched branches. Use **Fetch** to discover new
+remote branches. When you create a stream from a remote branch such as `origin/main`,
+Bollard fetches that branch again and starts at the fetched commit. If the server
+is unavailable, retry or explicitly select a local branch to work offline.
+Reopening a stream keeps its own commit and edits.
+
+A checkout folder and stream name are normally filled together;
 use customization only when you need a different folder. Existing checkouts keep
 their identity. Install and sign in to the selected CLI **on the agent machine**.
 
@@ -454,6 +459,13 @@ In the window bar, click **− → Close down workstream**, pick the stream and 
 Before closing an idle conversation, Bollard rechecks its identity and asks the agent to exit normally so its chat stays available in history. Working agents, pending approvals, other shells and running checks block shutdown. Use **Only close the view** to leave the stream running.
 
 For a clean, verified merge, the default also removes the linked worktree (including ignored files such as `.env`), its local branch, its matching remote feature branch if present, and the listed private Docker volumes. If the remote branch has already been deleted, its verified local tracking entry is cleaned up too. A successful shutdown clears recovery entries for this checkout so the next reboot won’t reopen it. Select **Keep** for anything you need. Keeping scratch or a running Docker project also keeps its worktree. Individual volumes and branches can be kept independently where Git permits. An unverified merge preserves the checkout, branches and volumes. Saved agent chats, shared Docker resources, the primary checkout and backups outside this worktree remain available. The controller checks the commit and ownership again before deletion.
+
+After shutdown, Bollard refreshes `main` from the stream’s remote when the primary
+checkout tracks that remote’s `main`. It fast-forwards only a clean primary checkout
+on `main`. The shutdown result reports a skipped refresh. Other worktrees keep their
+own commits. Use **Git → Update from main → Fetch & preview** to inspect
+incoming changes before merging them into an existing stream.
+Previewing shutdown or choosing **Only close the view** leaves `main` alone.
 
 After you confirm, you can dismiss the menu. Once shutdown succeeds, the window removes that stream’s pane. Closing the final stream also closes its Herdr window unless you selected **Keep this window open after cleanup**. A failed shutdown or an unsaved editor keeps the pane available. **Only close the view** still lets you hide a slot immediately and choose what to do with its last window.
 

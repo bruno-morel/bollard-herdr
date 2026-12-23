@@ -8,6 +8,7 @@ sys.path.insert(0, str(BIN))
 from repo_process import agent_running
 from contextlib import ExitStack
 import repo_shutdown as shutdown
+from repo_main import refresh_primary
 from repo_shutdown import managed, menu_ready
 import repo_operations as O
 import repo_role_handoff as handoffs
@@ -545,6 +546,7 @@ def close_workstream(ctx, flow, job):
     shutdown.compose_env(root, stream, key)
     verify_saved(root, stream, job)
     stat = root.stat()
+    common = R.git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
     state(flow, job, "closing", "Closing the saved conversation and cleaning up Docker and scratch…")
     # Launchers for both roles share this lock. Keep their agent locks through cleanup.
     with ExitStack() as locks:
@@ -610,7 +612,11 @@ def close_workstream(ctx, flow, job):
         message += " Deleted volumes: " + ", ".join(removed) + "."
     if set(volumes) - set(removed):
         message += " Some selected volumes were absent or no longer stream-owned."
-    state(flow, job, "closed", message)
+    # The linked checkout may now be gone. Refresh outside the global recovery
+    # lock and never make a completed teardown retryable on a network failure.
+    dest = job["destination"]
+    job["main_refresh"] = refresh_primary(common, dest["remote"], dest["url_hash"])
+    state(flow, job, "closed", message + " " + job["main_refresh"])
 
 
 def require_close_menu(row, root, stream, key):

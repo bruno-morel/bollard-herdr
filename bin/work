@@ -115,11 +115,13 @@ Lifecycle:
   work rm <feature>
       Remove worktree and Docker resources.
       ALWAYS preserves the Git branch.
+      Fast-forwards clean primary main from origin/main when safe.
 
   work finish <feature>
       Finish a merged feature.
       Refuses unless merge can be proven.
       Removes worktree, Docker resources and local branch.
+      Fast-forwards clean primary main from origin/main when safe.
 
   work finish <feature> --delete-remote
       Same, and also removes the remote feature branch.
@@ -580,6 +582,8 @@ case "${1:-}" in
 
         rm -rf "$(state_dir "$slug")"
 
+        python3 "$BIN_DIR/repo_shutdown.py" --refresh-main || echo "Could not refresh local main."
+
         # Do this last so running `work rm` inside its own Zellij session
         # cannot interrupt the important cleanup above.
         clean_zellij_session "$SESSION"
@@ -605,7 +609,7 @@ case "${1:-}" in
         python3 "$BIN_DIR/repo_herdr.py" _guard-remove "$WORKTREE_PATH"
         require_clean_worktree "$WORKTREE_PATH"
 
-        echo "Refreshing origin/main..."
+        echo "Checking the merge on origin/main..."
         push_url="$(git -C "$WORKTREE_PATH" remote get-url --push --all origin)"
         [[ -n "$push_url" && "$push_url" != *$'\n'* ]] || die "expected one origin push destination"
         current_oid="$(git -C "$WORKTREE_PATH" rev-parse HEAD)"
@@ -668,6 +672,8 @@ case "${1:-}" in
 
 
         rm -rf "$(state_dir "$slug")"
+
+        python3 "$BIN_DIR/repo_shutdown.py" --refresh-main "$push_url" || echo "Could not refresh local main."
 
         # Last operation: if we invoked finish from this very Zellij session,
         # killing it now cannot interrupt Git/Docker cleanup.

@@ -2,6 +2,7 @@
 """Recover a Git stream and its machine-local record without launching an agent."""
 from pathlib import Path
 from repo_sessions import name as readable_name
+from repo_main import fetch_tip
 import fcntl, os, re, shlex, subprocess as sp, sys
 
 root, state, wtroot, runtime = map(lambda value: Path(value).resolve(), sys.argv[1:5])
@@ -170,6 +171,7 @@ with (runtime / "recovery.lock").open("a") as lock:
         fail("no free port slots")
 
     if create:
+        new_stream = False
         local = "refs/heads/" + branch
         remote_ref = "refs/remotes/origin/" + branch
 
@@ -204,13 +206,11 @@ with (runtime / "recovery.lock").open("a") as lock:
             elif probe.returncode == 2:
                 if existing_only or saved:
                     fail("no local or remote branch found; no replacement created")
-                git(
-                    "fetch",
-                    "origin",
-                    "+refs/heads/main:refs/remotes/origin/main",
-                    remote=True,
-                )
-                base = "refs/remotes/origin/main"
+                try:
+                    base = fetch_tip(root, "origin", "main")
+                except RuntimeError as exc:
+                    fail(str(exc))
+                new_stream = True
                 print("Creating new stream " + branch, file=sys.stderr)
             else:
                 fail(
@@ -221,7 +221,7 @@ with (runtime / "recovery.lock").open("a") as lock:
         target.parent.mkdir(parents=True, exist_ok=True)
         if base:
             git("worktree", "add", "-b", branch, str(target), base)
-            if base == "refs/remotes/origin/main":
+            if new_stream:
                 from repo_auto_confirm import initialize_new_stream
 
                 initialize_new_stream(target, slug)

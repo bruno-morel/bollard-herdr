@@ -166,6 +166,35 @@ exec "$REAL_GIT" "$@"
         self.git("remote", "add", "origin", str(self.origin))
         self.git("push", "origin", "HEAD:refs/heads/main", "codex/demo")
 
+    def test_finish_advances_only_clean_primary_after_success(self):
+        self.git("branch", "-M", "main")
+        self.remote()
+        self.git("branch", "--set-upstream-to=origin/main", "main")
+        old = self.git("rev-parse", "HEAD").strip()
+        self.git("-C", str(self.tree), "commit", "--allow-empty", "-qm", "merged feature")
+        self.git("push", "origin", "codex/demo:main")
+        tip = self.git("rev-parse", "codex/demo").strip()
+        self.git("update-ref", "refs/remotes/origin/main", old)
+        self.assertNotEqual(self.run_work("finish", "demo", DOCKER_EXIT="7").returncode, 0)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), old)
+        result = self.run_work("finish", "demo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for ref in ("HEAD", "origin/main"):
+            self.assertEqual(self.git("rev-parse", ref).strip(), tip, result.stdout)
+
+    def test_removal_reports_offline_refresh_without_replaying_cleanup(self):
+        self.git("branch", "-M", "main")
+        self.remote()
+        self.git("branch", "--set-upstream-to=origin/main", "main")
+        self.git("remote", "set-url", "origin", str(self.base / "offline"))
+        result = self.run_work("rm", "demo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Could not refresh origin/main", result.stdout)
+        self.assertFalse(self.tree.exists())
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.calls().count("docker compose down"), 1)
+        self.git("show-ref", "--verify", "refs/heads/codex/demo")
+
     def test_finish_checks_squash_commit_against_current_main(self):
         self.remote()
         self.git("-C", str(self.tree), "commit", "--allow-empty", "-qm", "stream work")

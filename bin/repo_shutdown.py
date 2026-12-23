@@ -611,6 +611,11 @@ def retire_checkout(root, stream, job, verify):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) in (2, 3) and sys.argv[1] == "--refresh-main":
+        from repo_main import refresh_primary
+        expected = hashlib.sha256(sys.argv[2].encode()).hexdigest() if len(sys.argv) == 3 else None
+        print(refresh_primary(Path.cwd(), url_hash=expected))
+        sys.exit(0)
     url, branch, head = sys.argv[1:]
     root = Path.cwd()
     try:

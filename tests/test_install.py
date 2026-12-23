@@ -158,6 +158,13 @@ class Installer(unittest.TestCase):
             I.main()
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_refresh_helper_installs_before_stream_commands(self):
+        (self.source / "bin/repo_main.py").write_text("pass\n")
+        with patch.object(I, "atomic_write", wraps=I.atomic_write) as writes:
+            self.run_install("--apply")
+        order = [call.args[0].name for call in writes.call_args_list]
+        self.assertLess(order.index("repo_main.py"), order.index("repo-streams.py"))
+
     def test_failed_update_restores_previous_files_and_manifest(self):
         self.run_install("--apply")
         installed = self.home / ".local/bin"
