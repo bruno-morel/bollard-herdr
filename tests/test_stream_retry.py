@@ -72,8 +72,13 @@ class Retry(unittest.TestCase):
         git("remote", "add", "origin", str(origin))
         git("fetch", "origin")
         git("branch", "--set-upstream-to=origin/main", "main")
-        tip = git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "merged elsewhere")
-        git("push", str(origin), tip + ":main")
+        # Advance only the bare remote. Pushing from the checkout can also
+        # update its origin/main, defeating the stale-cache scenario.
+        tip = git("-C", str(origin), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                  "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "merged elsewhere")
+        git("-C", str(origin), "update-ref", "refs/heads/main", tip, "HEAD")
+        self.assertEqual(git("rev-parse", "origin/main"), git("rev-parse", "HEAD"))
+        self.assertEqual(git("-C", str(origin), "rev-parse", "main"), tip)
         self.work.write_text("#!/bin/sh\nexit 0\n")
         return git, tip
 
