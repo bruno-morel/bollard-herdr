@@ -8,6 +8,35 @@ from pathlib import Path
 import re
 import subprocess as sp
 import sys
+import time
+
+
+def pressure(checks):
+    """Single-job admission for the disposable browsers and simulator on macOS."""
+    if sys.platform != "darwin" or not any(
+            any("check-navigation-map.py" in arg or "repo_ios_simulator.py" in arg
+                for arg in check["argv"]) for check in checks):
+        return None
+    try:
+        cores, level = map(int, _read("/usr/sbin/sysctl", "-n", "hw.logicalcpu",
+                                     "kern.memorystatus_vm_pressure_level").split())
+        if level != 1:
+            return "macOS memory pressure"
+        if os.getloadavg()[0] >= cores:
+            return "high host load"
+        thermal = _read("/usr/bin/pmset", "-g", "therm")
+        if re.search(r"CPU_(?:Scheduler|Speed)_Limit\s*=\s*(?!100\b)\d+", thermal):
+            return "CPU throttling"
+    except (ValueError, OSError, sp.SubprocessError):
+        return "host capacity data unavailable"
+    return None
+
+
+# A shared budget for the whole suite. No command, slot or reviewer is
+# running during backoff. Five-second heartbeats keep the worker visible.
+CAPACITY_WAITS = 360
+WAIT_SECONDS = 5
+SAFARI_BUSY = "iOS simulator check incomplete: Host busy. Defer iOS validation until the host is idle."
 
 
 def group_for(root, check):
@@ -99,11 +128,15 @@ def run(root, checks, receipts, artifacts, results, execute, progress, tick, *, 
         stream=None, priority="normal", on_queue=None, validate=None, checkpoint=None):
     """Schedule at most two misses. Drain both before passing a barrier."""
     rows = {}
+    waits = 0
+    deferred = {}
 
     def record(index, row):
         if (not isinstance(row, dict) or row.get("id") != checks[index]["id"]
                 or type(row.get("exit_code")) is not int):
             raise RuntimeError("Invalid check result")
+        if index in deferred:
+            row["deferred_attempt"] = deferred[index]
         rows[index] = row
         results[:] = [rows[i] for i in sorted(rows)]
         if checkpoint and not row.get("reused_from") and row["exit_code"] == 0:
@@ -112,6 +145,8 @@ def run(root, checks, receipts, artifacts, results, execute, progress, tick, *, 
             print(("Reused " if row.get("reused_from") else f"Exit {row['exit_code']}: ") + row["id"], flush=True)
 
     def serial(i):
+        if i in deferred:
+            return "retry-1"
         return i + 1 if review else 1
 
     def queued():
@@ -122,6 +157,17 @@ def run(root, checks, receipts, artifacts, results, execute, progress, tick, *, 
         if not on_queue:
             tick()
 
+    def backoff(check, reason):
+        nonlocal waits
+        if waits >= CAPACITY_WAITS:
+            raise RuntimeError("Capacity wait expired for " + check["id"] + ": " + reason)
+        queued()
+        if on_queue:
+            on_queue(dict(position=None, blocker=reason, waiting_for=check["id"], priority=priority,
+                          waited_seconds=waits * WAIT_SECONDS, eta_seconds=None, capacity_wait=True))
+        waits += 1
+        time.sleep(WAIT_SECONDS)
+
     for batch in groups(root, checks):
         pending = []
         for i in batch:
@@ -130,14 +176,31 @@ def run(root, checks, receipts, artifacts, results, execute, progress, tick, *, 
                 pending.append(i)
             else:
                 record(i, cached)
+        waiting = False
+        recheck = None
         while pending:
-            waiting = False
             pair = [checks[i] for i in pending[:2]]
+            reason = recheck or pressure(pair[:1])
+            recheck = None
+            if reason:
+                backoff(pair[0], reason)
+                continue
+            if len(pair) == 2 and pressure(pair[1:]):
+                pair = pair[:1]
+            waited_before_slot = waiting
+            waiting = False
             with host_slot(queued, root=root, stream=stream, checks=pair, priority=priority,
                            on_queue=on_queue, room=has_room,
                            pair_ok=lambda: len(groups(root, pair)) == 1) as count:
-                if waiting and validate:
+                if (waiting or waited_before_slot) and validate:
                     validate()
+                if waiting:
+                    recheck = pressure(pair[:count])
+                if recheck:
+                    # Host load changed while waiting. Release the lease
+                    # before sleeping, so unrelated work can still proceed.
+                    continue
+                waiting = False
                 # A local runner pin can change during admission or a Docker probe.
                 if count == 2 and len(groups(root, pair)) != 1:
                     count = 1
@@ -148,7 +211,18 @@ def run(root, checks, receipts, artifacts, results, execute, progress, tick, *, 
                 progress([checks[i]["id"] for i in batch_ids], False)
                 if count == 1:
                     i = batch_ids[0]
-                    record(i, execute(checks[i], serial(i), tick))
+                    row = execute(checks[i], serial(i), tick)
+                    # The simulator rechecks load immediately before building.
+                    # Retry just that race once, with a separate log. Never
+                    # replay assertion failures, timeouts or arbitrary exit 75.
+                    if (checks[i]["id"] == "bollard-ios-safari" and i not in deferred
+                            and isinstance(row, dict) and row.get("id") == checks[i]["id"]
+                            and row.get("exit_code") == 75 and row.get("runner_error") == SAFARI_BUSY):
+                        deferred[i] = {k: v for k, v in row.items() if k != "tail"}
+                        pending.insert(0, i)
+                        recheck = "high host load before Safari startup"
+                        continue
+                    record(i, row)
                 else:
                     with ThreadPoolExecutor(max_workers=2) as pool:
                         active = {pool.submit(execute, checks[i], serial(i), None): i for i in batch_ids}

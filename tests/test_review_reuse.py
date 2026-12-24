@@ -549,6 +549,42 @@ class Release(unittest.TestCase):
         proof.unlink()
         self.assertFalse(R.preflight(self.root, "demo", self.review)["ready"])
 
+    def test_legacy_history_requires_exact_note_and_verified_linked_run(self):
+        self.setup_guided(limitation=True)
+        proof, log = self.add_index()
+        note = "Run 0123456789ab exposed a failure before the correction."
+        self.plan["limitations"].append(note)
+        R.write(self.docs / "validation-plan.json", self.plan)
+        before = self.fp()
+        def preview():
+            return R.preflight(self.root, "demo", self.review)
+        self.assertIn(note, preview()["release_blockers"])
+        history = proof.parent / "validation-history.json"
+        review_before = R.fingerprint(self.root, "demo", self.config)
+        R.write(history, dict(version=1, notes=[note]))
+        self.assertEqual(self.fp(), before)
+        self.assertNotEqual(R.fingerprint(self.root, "demo", self.config), review_before)
+        self.assertEqual(preview()["release_blockers"], ["Keyboard on an actual device"])
+        self.assertEqual(preview()["plan"]["history"], [note])
+        self.plan["limitations"][-1] += " New issue."
+        R.write(self.docs / "validation-plan.json", self.plan)
+        self.assertIn(self.plan["limitations"][-1], preview()["release_blockers"])
+        R.write(history, dict(version=1, notes=["Keyboard on an actual device"]))
+        self.assertFalse(preview()["ready"])
+        R.write(history, dict(version=1, notes=[note]))
+        log.write_text("modified log")
+        self.assertFalse(preview()["ready"])
+
+    def test_history_is_visible_to_reviewer_and_does_not_block_verified_work(self):
+        self.setup_guided()
+        note = "The old run was interrupted. The current checks cover the fix."
+        R.write(self.docs / "validation-plan.json", dict(self.plan, history=[note]))
+        state = self.guided_worker()
+        self.assertEqual(state["state"], "verified", state.get("reason"))
+        self.assertEqual(state["review_plan"]["history"], [note])
+        self.assertIn(note, self.prompts[0])
+        self.assertIn(note, (self.root / state["report"]).read_text())
+
     def test_default_cleanup_preserves_indexed_evidence_and_reusable_receipt(self):
         _, log = self.add_index()
         self.logs = self.root / "scratch/tests/123456789abc"

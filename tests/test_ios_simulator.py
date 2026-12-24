@@ -67,6 +67,13 @@ class IOSChecks(unittest.TestCase):
         after = keys()
         self.assertEqual([k for k in before if before[k] != after[k]], [ios.CHECK])
 
+    def test_launcher_python_does_not_change_safari_command(self):
+        self.plan.write_text('{"scope":"iPhone checks"}')
+        before = self.effective()["checks"][-1]
+        with patch.object(ios.sys, "executable", "/another/homebrew/python3"):
+            self.assertEqual(before, self.effective()["checks"][-1])
+        self.assertEqual(before["argv"][:2], ["/usr/bin/python3", "-I"])
+
     def test_no_green_result_for_an_empty_or_failed_response(self):
         for value in (None, {}, {"ok": 1}, {"ok": True, "width": 300},
                       {"ok": False, "message": "wrong tenant"}, {"ok": True, "width": 0, "height": 700, "inset": 0}):

@@ -27,8 +27,9 @@ def view(s, progress=None):
     job=s.get('repair') or {}; progress=progress or {}
     rows=s.get('results') or []
     passed=sum(x.get('exit_code')==0 for x in rows)
-    failed=sum(x.get('exit_code') not in (0,None,-1) for x in rows)
-    incomplete=sum(x.get('exit_code') in (None,-1) for x in rows)
+    incomplete=sum(x.get('exit_code') in (None,-1) or
+                   (x.get('id')=='bollard-ios-safari' and x.get('exit_code')==75) for x in rows)
+    failed=len(rows)-passed-incomplete
     active_ids=s.get('current_ids') or ([s['current']] if s.get('current') else [])
     running=len(set(active_ids)-{x.get('id') for x in rows}) if s.get('state')=='running' else 0
     unrun=max(0,len(s.get('checks') or [])-len(rows)-running)
@@ -60,7 +61,7 @@ def view(s, progress=None):
     queue=s.get('queue') if state in ('queued','running') else None
     if queue:
         phase='queued'
-        label=f"Queued #{queue['position']}"
+        label="Waiting for capacity" if queue.get("capacity_wait") else f"Queued #{queue['position']}"
         detail=s['message']
     return dict(phase=phase,label=label,tone=tone,active=active,
         counts=counts,historical=historical,

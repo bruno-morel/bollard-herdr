@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 import repo_demo_scope as demo
 
@@ -26,6 +27,39 @@ R = T.R
 
 def fail(text):
     raise RuntimeError(text)
+
+
+def separate_history(root, stream, plan):
+    """Older plans can explicitly move run notes without editing a staged plan.
+
+    Match the whole note and a hash-verified run linked from this handoff.
+    Never infer resolution from keywords, age, or a different test's success.
+    """
+    history = plan.get("history", [])
+    if not isinstance(history, list) or any(
+        not isinstance(note, str) or len(note.strip()) < 8 for note in history
+    ):
+        fail("history must be a list of past validation observations")
+    path = R.safe(root, f"docs/handoffs/{stream}/reviews/validation-history.json")
+    if not path.exists():
+        return plan
+    if not path.is_file() or path.stat().st_size > 32000:
+        fail("Invalid validation-history.json")
+    data = R.read(path)
+    if (not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1
+            or not isinstance(data.get("notes"), list)
+            or not all(isinstance(note, str) for note in data["notes"])):
+        fail("Expected validation-history.json version 1 and a list of exact notes")
+    notes = [note for note in plan.get("limitations", []) if note in data["notes"]]
+    if not notes:
+        return plan
+    linked = R.packet_builder.linked_evidence(root, stream, R.git, R.safe)
+    for note in notes:
+        run = re.match(r"Run ([0-9a-f]{12})\b", note)
+        if not run or not any(p.startswith(f"scratch/tests/{run[1]}/") for p in linked):
+            fail("Historical notes require an exact Run ID with linked, verified logs")
+    return dict(plan, history=history + notes,
+                limitations=[note for note in plan["limitations"] if note not in notes])
 
 
 def assessment(root, stream):
@@ -98,7 +132,7 @@ def assessment(root, stream):
         fail(
             "High risk requires risk_controls: affected regression scope and recovery/rollback considerations"
         )
-    return p
+    return separate_history(root, stream, p)
 
 
 def validate_selection(plan, declared):
@@ -217,6 +251,8 @@ def review_plan(ctx, config, plan=None, target=None, *, allow_refresh=False):
     standalone, extra = coverage(root, stream, plan, config)
     result = dict(risk=plan["risk"], scope=plan["scope"], limitations=plan.get("limitations", []),
                   review_checks=[x["id"] for x in config["checks"]], standalone_checks=extra)
+    if plan.get("history"):
+        result["history"] = plan["history"]
     result.update(demo.scope(R, ctx, config, plan, target))
     if extra:
         state = T.recorded_run(ctx)
@@ -320,7 +356,8 @@ def evaluate(ctx, require_review=False, target=None):
         # A local test pass may survive a handoff edit. The completion receipt
         # must still cover the exact scope, plan and Git version accepted here.
         fingerprint=(evidence["fingerprint"] if source == "review" else
-                     dict(R.fingerprint(root, stream, c), tests=evidence["fingerprint"]["digest"])),
+                     dict(R.fingerprint(root, stream, c), tests=evidence["fingerprint"]["digest"],
+                          **({"history": R.E.digest(plan["history"])} if plan.get("history") else {}))),
         at=R.now(),
         message="Local completion only; no merge, push, release approval or claim of full feature correctness.",
     )
@@ -342,6 +379,7 @@ def snapshot(ctx, record=False, target=None):
         plan = assessment(root, stream)
         out.update({k: plan.get(k, "") for k in ("risk", "scope", "coverage")})
         out["limitations"] = plan.get("limitations", [])
+        out["history"] = plan.get("history", [])
         if target == demo.DEMO:
             out.update(demo.scope(R, ctx, R.load_config(root, stream), plan, target))
     except (RuntimeError, OSError, ValueError, KeyError) as e:
@@ -370,6 +408,13 @@ def snapshot(ctx, record=False, target=None):
         selected = list(plan["checks"]) if plan else [x["id"] for x in c["checks"]]
         if any(x["id"] == R.ios.CHECK for x in c["checks"]) and R.ios.CHECK not in selected:
             selected.append(R.ios.CHECK)
+        # A partial suite is never approval. For the display only, establish
+        # per-command freshness independently of a sibling's status.
+        local_state = local if extra else evidence
+        current_inputs = {}
+        if ((extra or passed_state == "passed") and local_state.get("state") in
+                ("incomplete", "failed", "stale", "running", "queued")):
+            current_inputs = T.fingerprint(root, stream, standalone if extra else c)["inputs"]
         for ident in selected:
             item = dict(
                 id=ident,
@@ -382,7 +427,9 @@ def snapshot(ctx, record=False, target=None):
                 display_rows = local.get("results", []) if use_local else rows
                 expected = "passed" if use_local else passed_state
                 item["source"] = "tests" if expected == "passed" else "review"
-                if display_state.get("state") == "failed":
+                if (expected == "passed" and ident in current_inputs
+                        and (display_state.get("fingerprint") or {}).get("inputs", {}).get(ident)
+                        == current_inputs[ident]):
                     display_state["state"] = expected
                 validate_evidence(
                     root,
@@ -461,6 +508,7 @@ def main():
             coverage="TODO explain why these focused checks cover the change; identify deliberate omissions",
             checks=[],
             limitations=[],
+            history=[],
             review_deferred_reason="",
         )
         try:

@@ -508,6 +508,30 @@ class Completion(unittest.TestCase):
         self.assertEqual(result["state"], "blocked")
         self.assertEqual(result["checks"][0]["status"], "passed")
 
+    def test_partial_run_shows_only_unchanged_intact_passes(self):
+        second = dict(id="other", kind="unit", argv=["tests"])
+        self.plan["checks"].append("other")
+        self.save_plan()
+        self.config["checks"].append(second)
+        C.R.write(self.packet / "tests-input.json", self.config)
+        self.save_pass([self.row, dict(second, exit_code=75, log="scratch/other.log")])
+        state = C.R.read(self.runtime / "state.json")
+        state["state"] = "incomplete"
+        C.R.write(self.runtime / "state.json", state)
+        def statuses():
+            snapshot = C.snapshot(self.ctx)
+            self.assertEqual(snapshot["state"], "blocked")
+            return [item["status"] for item in snapshot["checks"]]
+        self.assertEqual(statuses(), ["passed", "missing"])
+        second["argv"].append("--updated")
+        C.R.write(self.packet / "tests-input.json", self.config)
+        self.assertEqual(statuses(), ["passed", "missing"])
+        self.log.write_text("edited")
+        self.assertEqual(statuses(), ["missing", "missing"])
+        self.log.write_text("one browser assertion passed\n")
+        (self.root / "app.txt").write_text("changed")
+        self.assertEqual(statuses(), ["missing", "missing"])
+
 
 class ReviewAllowance(unittest.TestCase):
     def test_further_reviews_preserve_history_without_reset(self):

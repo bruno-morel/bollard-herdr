@@ -65,6 +65,18 @@ class Queue(unittest.TestCase):
         self.assertIn("1/3 complete", rendered["summary"])
         self.assertIn("first / browser", rendered["summary"])
 
+    def test_capacity_wait_does_not_claim_a_queue_position_or_failed_assertion(self):
+        info = dict(position=None, capacity_wait=True, blocker="CPU throttling",
+                    waiting_for="grid", waited_seconds=10)
+        rendered = progress.view(dict(state="running", queue=info, message=Q.summary(info,1,2),
+                                      checks=[{}, {}], results=[dict(id="done",exit_code=0)]))
+        self.assertEqual(rendered["label"], "Waiting for capacity")
+        self.assertIn("grid · CPU throttling", rendered["summary"])
+        self.assertNotIn("#", rendered["summary"])
+        ended = progress.view(dict(state="incomplete", results=[
+            dict(id="bollard-ios-safari",exit_code=75), dict(id="other",exit_code=75)]))
+        self.assertEqual((ended["failed"],ended["incomplete"]),(1,1))
+
     def test_abrupt_exit_and_legacy_lock(self):
         script = "from repo_validation import slot\nimport os\nwith slot(): os._exit(0)"
         sp.run([sys.executable, "-c", script], check=True, timeout=5)

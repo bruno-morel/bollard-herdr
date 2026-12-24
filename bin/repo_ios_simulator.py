@@ -74,8 +74,10 @@ def configure(root, stream, config, safe):
         raise RuntimeError("ios_simulator must name a supported web tenant")
     revision = hashlib.sha256(HERE.read_bytes() + SCRIPT.read_bytes() +
                               json.dumps(profile, sort_keys=True).encode()).hexdigest()
+    # Xcode is already required. Use Apple's Python for the stdlib-only
+    # probe regardless of which interpreter launched Work or Studio.
     check = dict(id=CHECK, kind="e2e", timeout=300, revision=revision,
-                 argv=[sys.executable, "-I", str(HERE), stream, tenant])
+                 argv=["/usr/bin/python3", "-I", str(HERE), stream, tenant])
     return dict(config, checks=[*config["checks"], check])
 
 

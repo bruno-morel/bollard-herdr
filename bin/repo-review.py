@@ -810,6 +810,8 @@ def worker(runtime,token):
                 "Only a verified verdict approves the declared scope.",'']
         if plan.get('limitations'):
             lines+=['Open release requirements:']+['- '+x for x in plan['limitations']]+['']
+        if plan.get('history'):
+            lines+=['Historical validation notes (for comparison only)']+['- '+x for x in plan['history']]+['']
         for x in result.get('criteria',[]): lines.append('- '+x['id']+': '+x['status']+' — '+x['evidence'])
         lines+=['','## Checks','']
         for x in evidence: lines.append('- '+x['id']+(' (reused from '+x['reused_from']+')' if x.get('reused_from') else '')+': exit '+str(x['exit_code'])+'; `'+x['log']+'` (SHA-256 '+x['sha256']+')')

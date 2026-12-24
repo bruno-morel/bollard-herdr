@@ -86,6 +86,20 @@ no credit on a new candidate. An explicit deferral still stops guided review.
 The review packet and report identify which standalone test runs apply to
 the candidate and which linked logs are historical. Different runs can
 produce different log hashes even when their commands match.
+
+In `validation-plan.json`, use `limitations` for current gaps and `history`
+for earlier observations and resolved failures. Both are lists of strings.
+Reviewers see both. Historical notes confer no test credit and cannot clear
+a current failure, an unresolved review or a device requirement.
+
+For an already staged plan with a Git-sensitive check, you can classify a
+previous run without editing the staged plan. Create a Git-visible
+`reviews/validation-history.json` in the handoff with `version` set to 1
+and `notes` containing the exact historical strings from `limitations`.
+Each matched note must begin with `Run` and the 12-character run ID and
+have a hash-verified log in a linked report. An edited limitation remains
+open. Independent review covers the declaration and linked evidence.
+
 When a Studio-generated handoff contains outdated acceptance criteria, preserve
 any custom notes, run `studio handoff build my-feature` and check the updated
 scope against `review-input.json`. An incomplete review remains visible in
@@ -207,10 +221,22 @@ timeout, log and receipt. No reviewer starts until all checks pass and the
 inputs are verified again. The preflight JSON shows `parallel_candidates`
 before the live capacity check.
 
+On macOS, the navigation browser harness and iOS Safari check also wait for
+capacity when running alone. They yield the slot while the host is busy and
+recheck inputs on admission. The suite shares a 30-minute capacity wait
+budget. Only a busy-host refusal immediately before the simulator build gets
+one automatic retry with a separate log. Timeouts and test failures remain
+visible for inspection.
+
 Passing logs are checkpointed after each check. On a host with reboot recovery
 enabled, interrupted checks can resume after a reboot once the checkout, HEAD,
 plan and environment match. Reuse still requires an intact passing log and
 current inputs. Fresh runs stay fresh. A recorded failure requires inspection.
+
+Completion shows matching passes even when another check is pending, stale
+or incomplete. Run the same suite again to reuse eligible passes and run
+the remaining checks. Completion still requires all selected evidence.
+
 Recovery never starts a model, repeats a reviewer call, approves a release or
 deploys. Request independent review explicitly after a recovered preflight.
 

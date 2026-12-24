@@ -88,6 +88,9 @@ def status(me, ahead, active, times, legacy):
 
 
 def summary(info, done, total):
+    if info.get("capacity_wait"):
+        return (f"Waiting for capacity · {done}/{total} complete · {info['waiting_for']} · "
+                f"{info['blocker']} · {info['waited_seconds']}s spent waiting for capacity")
     eta = info["eta_seconds"]
     estimate = f"~{math.ceil(eta/60)} min to start" if eta else "start time unknown"
     return (f"Queued #{info['position']} · {done}/{total} complete · waiting for {info['blocker']}"
