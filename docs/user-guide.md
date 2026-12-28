@@ -273,6 +273,81 @@ See [focused validation and completion](workflow.md#check-completion-without-rer
 for low/medium/high-risk expectations. A small visual edit should have focused
 component/browser evidence, not an automatic full regression run.
 
+### Validation levels
+
+Run `work tests map <stream>` to see the rules matched by the Git diff.
+Run `work tests plan <stream>` in the repository to see what would run,
+which logs are reusable, what is deferred and which evidence is missing.
+It starts no tests, agents or reviews. `studio tests` uses the same commands.
+Use `work tests run <stream>` to queue the local checks on the agent host.
+
+| Level | Automatic selection | During editing |
+| --- | --- | --- |
+| Quick · assets | Markdown, CSS, plain HTML, common images and fonts | Local UTF-8, conflict, binary header and Git diff checks, plus any selected project checks |
+| Quick · front end | JS, TS, Svelte components and PHP views | Component and affected browser checks |
+| Feature | SvelteKit server routes, PHP services, shared state, data additions and unknown code | Selected repeatable regressions and independent review before merge |
+| Release | CI, Docker, dependencies, configuration, sensitive paths, data changes/deletions, storage deletions and migrations | Full standalone checks, independent review and technical owner handoff for high risk |
+
+The highest rule wins across committed, staged, unstaged and untracked
+changes. Renames count as a deletion and an addition. The comparison starts
+at the merge base with the stream's review base, falling back to the local
+remote default or main/master. The command never fetches. A missing base,
+broad assessment, fresh request or merge checkpoint keeps full coverage.
+Uncommitted edits on a newly forked stream do not count as a post-merge
+checkpoint just because the base was a merge commit.
+An explicit higher risk raises the level. An inline script raises plain HTML
+to Feature. Storage content additions and updates are low risk. Only a new
+empty PHP migration or literal disabled flag qualifies for its low-risk
+exception. SQL and active migrations stay high.
+
+For a new asset-only stream, run `work tests run <stream>` and then
+`work complete <stream>` after it passes. The built-in check needs no model,
+saved test suite, browser or GitHub runner. It checks text and file headers
+in both staged and working copies, plus Git diff hygiene. Inspect the
+rendering separately if the appearance matters.
+Existing plans, findings, mandatory repository checks and release requirements
+still apply. Local completion never pushes, merges or authorizes deployment.
+
+For example, use `work tests plan my-grid --level quick` and then
+`work tests run my-grid --level quick` for a spacing edit on a broader feature.
+Use `--level feature` when grid navigation changes. Keep the existing broad
+release plan in place. A medium-risk diff raises a Quick request to Feature.
+High-risk diffs reject editing subsets. Use `--priority release` or `--priority post-merge` for the
+full suite at those checkpoints. Add `--fresh` to bypass reuse.
+
+For a large suite, the lead can include a `development` section in the
+stream's `validation-plan.json`. Use existing selected check IDs from
+`tests-input.json` or `review-input.json` and include any necessary setup
+in execution order. For example, a grid and profile feature could use
+
+```json
+{
+  "development": {
+    "quick": ["grid-unit", "grid-ui"],
+    "feature": ["grid-unit", "grid-ui", "rotation", "profiles"],
+    "inputs": {
+      "grid-unit": ["src/grid"],
+      "grid-ui": ["src/grid", "src/toolbar"],
+      "rotation": ["src/grid", "src/toolbar"],
+      "profiles": ["src/profile"]
+    }
+  }
+}
+```
+
+Use literal repository-relative file or directory names. Map shared code to
+every consumer or leave it unmapped. A toolbar edit in this example can
+reuse the profile and grid unit results. Unassigned files and saved environment
+changes invalidate all mapped checks. Unmapped checks use the whole checkout.
+Keep deployment checks out of editing lists and set `"reuse": false` for
+checks that depend on live services. Keep mandatory repository checks in scope.
+
+Editing subsets never replace the last full suite. The production gate
+continues to require whole-checkout matches, intact logs, fresh external
+checks, production freshness limits and independent verification.
+Preview that separate gate with
+`work review <stream> --preflight --target production --json`.
+
 ### Review and completion
 
 | Control | Effect |

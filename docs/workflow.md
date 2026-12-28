@@ -304,6 +304,11 @@ requires an explicit request.
 
 ## Check completion without rerunning tests
 
+Start with `work tests map my-feature` and `work tests plan my-feature`.
+The [change map](user-guide.md#validation-levels) uses the whole Git diff.
+A new plain asset-only stream can use the built-in local check and finish
+without preparing a validation form. For other changes use the project plan.
+
 ```sh
 work complete my-feature --init    # create the risk/coverage form once
 # Fill docs/handoffs/my-feature/validation-plan.json before running checks.

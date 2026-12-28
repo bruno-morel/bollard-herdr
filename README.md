@@ -21,6 +21,17 @@ flowchart LR
   P[Terminal / phone] --- H
 ```
 
+## Run the checks locally
+
+From the Bollard checkout on a Mac, run `python3 tests/local.py`. This runs
+the source scan, isolated controller tests, clean installation walkthrough
+and desktop tests on your working copy, including new files visible to Git.
+Use Git, zsh, glow, ripgrep and Node 22 or newer. GitHub uses Python 3.11
+and Node 22. The local run needs no push or GitHub runner and leaves GitHub
+check status unchanged.
+
+For application work in Work or Studio, [preview the checks for an edit](docs/user-guide.md#validation-levels).
+
 ## Install
 
 [Install the prerequisites](docs/setup.md#prerequisites), then:

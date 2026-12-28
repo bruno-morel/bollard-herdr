@@ -36,6 +36,8 @@ def command(check):
 
 def sensitive(check, *, legacy=False):
     """Inventory and direct handoff checks also depend on the exact Git snapshot."""
+    if check.get("id") == "bollard-assets":
+        return True  # The built-in smoke checks the staging area as well as disk.
     args = " ".join(check["argv"] + [check.get("cwd", ".")])
     if re.search(r"\bgit\b|handoffs/|review-input\.json|tests-input\.json|validation-plan\.json", args):
         return True
@@ -230,7 +232,8 @@ class Receipts:
             record = self.rows[ident]
             if not 0 <= time.time()-record["at"] <= self.max_age:
                 return None
-            if record["key"] != self.key(check):
+            scoped = self.fp.get("development_inputs", {}).get(ident)
+            if record["key"] != self.key(check) and not (scoped and scoped == record.get("development_key")):
                 if sensitive(check):
                     return None
                 if self.previous is None:
@@ -295,6 +298,9 @@ class Receipts:
             if isinstance(old, dict) and old.get("key") == key and old.get("result") == result:
                 continue
             self.rows[check["id"]] = dict(key=key, at=time.time(), result=result)
+            scoped = self.fp.get("development_inputs", {}).get(check["id"])
+            if scoped:
+                self.rows[check["id"]]["development_key"] = scoped
         if self.rows:
             self.file.parent.mkdir(parents=True, exist_ok=True)
             write_json(self.file, dict(list(self.rows.items())[-32:]))

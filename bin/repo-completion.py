@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sys
 import repo_demo_scope as demo
+import repo_complexity as complexity
 
 BIN = Path(__file__).resolve().parent
 
@@ -259,7 +260,7 @@ def refresh_request(ctx, plan, standalone, state, extra, target):
         validate_evidence(root, {"checks": extra}, state, standalone, rows, "passed")
         if all(reusable.get(row["id"]) == row["sha256"] for row in rows if row["id"] in extra):
             return None
-    previous = R.read(runtime / "state.json", {})
+    previous = T.standalone_record(runtime)
     if previous and previous.get("state") != "passed":
         fail(f"Previous standalone run was {previous.get('state')}. Inspect work tests status {stream} before retrying.")
     for row in previous.get("results", []):
@@ -323,9 +324,48 @@ def review_plan(ctx, config, plan=None, target=None, *, allow_refresh=False):
     return result
 
 
+def local_assets(ctx):
+    """Narrow local completion for assets with all required local checks.
+
+    Never satisfy a release target, previous failure or independent review here.
+    """
+    root, stream, runtime, review, _, _ = ctx
+    current = R.read(runtime / "state.json", {})
+    if not current.get("editing") or not current.get("impact", {}).get("assets") or current.get("level") != "quick":
+        return None
+    if R.read(review / "state.json", {}):
+        return None
+    prior = T.standalone_record(runtime)
+    if prior and prior.get("state") != "passed":
+        fail("Previous standalone tests still need attention. Inspect Tests before completion.")
+    plan = {}
+    if R.safe(root, f"docs/handoffs/{stream}/validation-plan.json").exists():
+        plan = assessment(root, stream)
+        if (plan.get("validation_scope") != "focused" or plan["risk"] != "low"
+                or plan.get("limitations") or plan.get("review_deferred_reason")):
+            return None
+    run = T.recorded_run(ctx, latest=True)
+    config, _ = T.config_for_state(ctx, run)
+    ids = ["bollard-assets", *plan.get("checks", [])]
+    if not plan and run.get("config_path") != "built-in":
+        return None
+    if run["fingerprint"].get("development_inputs"):
+        return None
+    validate_evidence(root, dict(plan, checks=ids), run, config, run["results"], "passed")
+    return dict(state="completed", risk="low", scope="Asset-only local validation",
+                coverage="Git diff and changed asset checks", checks=ids, limitations=[],
+                independent_review=False, evidence_source="assets", standalone_checks=ids,
+                fingerprint=dict(R.fingerprint(root, stream, config), tests=run["fingerprint"]["digest"]),
+                at=R.now(), message="Asset checks passed locally. No production approval, push or merge.")
+
+
 def evaluate(ctx, require_review=False, target=None):
     root, stream, runtime, review, packet, key = ctx
     require_review = require_review or target is not None
+    if not require_review:
+        assets = local_assets(ctx)
+        if assets:
+            return assets
     plan = assessment(root, stream)
     reviewed = R.snapshot_status(root, stream, review)
     restricted = reviewed["state"] == demo.VERIFIED
@@ -362,6 +402,10 @@ def evaluate(ctx, require_review=False, target=None):
                  + reviewed["state"] + ". " + (reviewed.get("reason") or
                     (reviewed.get("result") or {}).get("summary", ""))[:500])
         evidence = T.recorded_run(ctx)
+        impact = complexity.inspect(R, root, stream)
+        floor = impact.get("risk")
+        if floor and complexity.RANK[floor] > complexity.RANK[plan["risk"]]:
+            fail(f"Git change map requires {floor} risk for {impact['reason']}. Update the plan and obtain independent review.")
         c, _ = T.config(root, stream)
         validate_evidence(
             root, plan, evidence, c, evidence.get("results", []), "passed"
@@ -490,6 +534,10 @@ def snapshot(ctx, record=False, target=None):
         out["missing"].append(str(e))
     try:
         result = evaluate(ctx, target=target)
+        if result.get("evidence_source") == "assets":
+            out.update(missing=[], evidence_state="passed",
+                       checks=[dict(id=i, status="passed", source="tests",
+                                    detail="Local asset checks passed") for i in result["checks"]])
         out.update({k: v for k, v in result.items() if k != "checks"})
         if record:
             if evaluate(ctx, target=target)["fingerprint"] != result["fingerprint"]:

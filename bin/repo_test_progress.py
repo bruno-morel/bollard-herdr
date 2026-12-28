@@ -63,6 +63,9 @@ def view(s, progress=None):
         phase='queued'
         label="Waiting for capacity" if queue.get("capacity_wait") else f"Queued #{queue['position']}"
         detail=s['message']
+    if s.get('editing'):
+        label=s['level'].title()+' · '+label
+        if s.get('deferred'): counts+=f" · {len(s['deferred'])} deferred"
     return dict(phase=phase,label=label,tone=tone,active=active,
         counts=counts,historical=historical,
         summary=detail.removeprefix(label+' · ') if queue else ('Previous run: ' if historical else '')+counts,

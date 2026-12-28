@@ -150,7 +150,7 @@ def load_config(root,stream,base=None):
 def excluded(rel,stream):
     return rel.startswith('scratch/') or rel.startswith('docs/handoffs/'+stream+'/reviews/')
 
-def fingerprint(root,stream,c,*,tests=False,legacy=False,index_bound=False):
+def fingerprint(root,stream,c,*,tests=False,legacy=False,index_bound=False,editing_scope=None):
     """Use Git's stored object IDs for clean files; hash only dirty/untracked bytes.
 
     This is freshness bookkeeping, not a model context payload. Evidence reads
@@ -209,11 +209,20 @@ def fingerprint(root,stream,c,*,tests=False,legacy=False,index_bound=False):
         if (st.st_size,st.st_mtime_ns,st.st_ino)!=(after.st_size,after.st_mtime_ns,after.st_ino):
             fail('source changed while checking freshness; try again')
     if tests:
+        # Additional keys are only requested by the standalone editing runner.
+        # Review hashes always cover the whole original inventory.
+        scope=editing_scope if content_only else None
+        if scope:
+            import repo_validation_levels as levels
+            scoped=levels.scoped_inputs(h,index,c['checks'],scope)
         if content_only: E.hash_index(h,index)
         exact=None
         if any(E.sensitive(x,legacy=legacy) for x in c['checks']):
             exact=fingerprint(root,stream,{'base':'HEAD'})['digest']
-        return E.test_inputs(h.hexdigest(),c['checks'],exact,legacy=legacy)
+        result=E.test_inputs(h.hexdigest(),c['checks'],exact,legacy=legacy)
+        if scope:
+            result.update(development_inputs=scoped, digest=E.digest([result['digest'],scope]))
+        return result
     fp={'algorithm':'git-source-v2','digest':h.hexdigest(),'head':head,'base':base,'merge_base':merge,'branch':branch}
     if c.get('criteria'):
         linked=packet_builder.linked_evidence(root,stream,git,safe)

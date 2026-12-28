@@ -131,7 +131,8 @@ def recover(T, stream, ident):
             try:
                 if not is_review and parent is None:
                     T.active_guard(root, stream, review, key)
-                config = R.load_config(root, stream) if is_review else T.config(root, stream)[0]
+                config = (R.load_config(root, stream) if is_review else
+                          T.config_for_state(ctx, s)[0] if s.get("editing") else T.config(root, stream)[0])
                 fp = T.fingerprint(root, stream, config)
                 if (config != s["config"] or R.git(root, "rev-parse", "HEAD") != job["head"]
                         or fp["digest"] != job["digest"]

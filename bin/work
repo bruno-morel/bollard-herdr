@@ -81,6 +81,10 @@ Completion (never starts tests or Claude):
 Tests (no Claude usage):
 
   work tests status [stream] --json
+  work tests map [stream] [--json]       Explain the Git change classification
+  work tests plan [stream] [--level auto|quick|feature|release] [--json]
+                                      Preview local checks, reuse and open evidence
+  work tests run [stream] [--level auto|quick|feature|release]
   work tests run [stream] [--fresh] [--priority normal|release|post-merge]
                                       Reuse matching passes or force all checks with --fresh
   work tests fix [stream] --target tID    Diagnose failures and repair when the lead is available

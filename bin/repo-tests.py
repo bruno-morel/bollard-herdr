@@ -6,6 +6,7 @@ import repo_test_repair as repair_jobs
 import repo_test_progress as test_progress
 import repo_validation as validation
 import repo_validation_recovery as recovery
+import repo_validation_levels as levels
 import repo_agents as agents
 from repo_checks import validate_commands
 from repo_risk_policy import POLICY as RISK_POLICY
@@ -64,7 +65,71 @@ def validate_checks(root,c):
 
 def fingerprint(root,stream,c):
     # Test reruns send no source to a model; use Git-backed freshness checks.
+    if c.get('_editing_scope'):
+        return R.fingerprint(root,stream,c,tests=True,editing_scope=c['_editing_scope'])
     return R.fingerprint(root,stream,c,tests=True)
+
+def no_project_checks(root,stream):
+    if R.safe(root,f'docs/handoffs/{stream}/tests-input.json').exists():
+        return False
+    path=R.config_path(root,stream)
+    if not path.exists():return True
+    if path.stat().st_size>100000:return False
+    # Only the pristine template emitted by review --init is empty setup.
+    data=R.read(path)
+    return (isinstance(data,dict) and isinstance(data.get('base'),str)
+            and data==dict(version=1,base=data['base'],criteria=[],checks=[]))
+
+def selection(ctx,level='auto',priority=None,fresh=False):
+    root,stream=ctx[:2]
+    if no_project_checks(root,stream):
+        full,path=dict(version=1,base='HEAD',checks=[]),'built-in'
+    else:
+        full,path=config(root,stream)
+    chosen,info=levels.select(R,ctx,full,level,priority,fresh)
+    if not chosen['checks']:fail(info['reason']+'. No project checks configured. Use work tests first '+stream+' or define tests-input.json.')
+    selected={x['id'] for x in chosen['checks']}
+    info.update(requested_level=level,editing=bool(chosen.get('_editing_scope')),
+                deferred=[x['id'] for x in full['checks'] if x['id'] not in selected])
+    return chosen,path,info
+
+def preview(ctx,level='auto',priority=None,fresh=False):
+    root,stream,runtime=ctx[:3]
+    c,path,info=selection(ctx,level,priority,fresh)
+    fp=fingerprint(root,stream,c)
+    cache=R.review_receipts(runtime,root,stream,fp,fresh,None,standalone=True)
+    run=[];reuse=[]
+    for check in c['checks']:
+        (reuse if cache.candidate(check) else run).append(check['id'])
+    parts=[info['level'].title()+' · '+info['reason'], 'Run: '+(', '.join(run) or 'none')]
+    parts.append(info['review'])
+    parts.extend(f"{g['risk']} · {g['rule']} ({g['count']}) · {g['example']}" for g in info['impact']['groups'])
+    if reuse: parts.append('Reuse: '+', '.join(reuse))
+    if info['deferred']: parts.append('Deferred: '+', '.join(info['deferred']))
+    if info.get('assessment_error'): parts.append('Assessment: '+info['assessment_error'])
+    if info['limitations']: parts.append('Open evidence: '+' '.join(info['limitations']))
+    parts.append('Local preview only. Production still requires independent review.')
+    return dict(info,stream=stream,config_path=path,run=run,reuse=reuse,message='\n'.join(parts))
+
+def config_for_state(ctx,s):
+    if not s.get('editing'): return config(*ctx[:2])
+    c,path,info=selection(ctx,s['requested_level'],s['priority'])
+    if not info['editing'] or c!=s['config']:
+        fail('Editing scope changed. Preview the current checks before rerunning.')
+    return c,path
+
+def standalone_record(runtime):
+    """The Tests UI follows the latest run. Gates only read the last full suite."""
+    latest=R.read(runtime/'state.json',{})
+    if not latest.get('editing'): return latest
+    if latest.get('state')!='passed' or latest.get('unresolved'):
+        fail('Editing checks have not passed. Inspect Tests or run --level release.')
+    previous=R.read(runtime/'standalone.json')
+    if not isinstance(previous,dict) or previous.get('editing'):
+        fail('Missing full test record. Run --level release.')
+    if R.E.digest(previous)!=latest.get('standalone_digest'):
+        fail('Full test record changed. Run --level release.')
+    return previous
 
 def recorded_inputs(root,stream,c,previous):
     """Verify previously saved runs under their original freshness rules."""
@@ -120,6 +185,10 @@ def first(ctx,target=None,requested=None):
     try: config(root,stream)
     except (RuntimeError,OSError,ValueError): pass  # A review skeleton is not test setup.
     else: return launch(ctx)
+    if no_project_checks(root,stream) and levels.complexity.inspect(R,root,stream).get('assets'):
+        try: selection(ctx)
+        except RuntimeError: pass
+        else: return launch(ctx)
     name,binary,labels=parent_agent(ctx,target,requested)
     flow=review.parents[2]/'agents'/key/stream/'workflow'
     with R.lock(flow/'launch.lock'),R.lock(review/'launch.lock'),R.lock(runtime/'launch.lock'):
@@ -220,13 +289,13 @@ This request authorizes narrow fixes to confirmed failures and relevant check co
 Do not start helpers, call Claude or another reviewer, run independent review, reset review allowances, merge or push. Existing independent-review and completion requirements remain in force; green tests alone are not approval. If blocked, report the cause and next step rather than looping. Update the handoff with the cause, fix and validation.
 """
 
-def recorded_run(ctx):
+def recorded_run(ctx,*,latest=False):
     """Verify finite-run inputs without contacting a repair agent or Herdr."""
     root,stream,runtime,review,packet,key=ctx
-    s=R.read(runtime/'state.json',{'state':'not-run','results':[]})
+    s=(R.read(runtime/'state.json',{}) if latest else standalone_record(runtime)) or {'state':'not-run','results':[]}
     s.update(stream=stream,root=str(root),config_path='docs/handoffs/'+stream+'/tests-input.json',setup_prompt=setup_prompt(stream))
     try:
-        c,path=config(root,stream);s['checks']=c['checks'];s['config_path']=path;s['configured']=True
+        c,path=config_for_state(ctx,s);s['checks']=c['checks'];s['config_path']=path;s['configured']=True
         previous=s.get('fingerprint')
         if previous and s['state'] not in ('queued','preparing','running'):
             # Old receipts had no test-only digest. Never infer what they tested.
@@ -252,7 +321,7 @@ def recorded_run(ctx):
 
 def snapshot(ctx):
     runtime=ctx[2]
-    s=recorded_run(ctx)
+    s=recorded_run(ctx,latest=True)
     s['repair']=repair_jobs.status(repair_api(),runtime)
     if s['repair'].get('state')=='sent' and s['repair'].get('run')==s.get('token'):
         try:
@@ -263,7 +332,7 @@ def snapshot(ctx):
     s['progress']=test_progress.view(s,R.read(runtime/'repair-progress.json',{}))
     return s
 
-def launch(ctx,*,fresh=False,priority=None):
+def launch(ctx,*,fresh=False,priority=None,level='auto'):
     root,stream,runtime,review,packet,key=ctx
     flow=review.parents[2]/'agents'/key/stream/'workflow'
     with R.lock(flow/'launch.lock'), R.lock(review/'launch.lock'), R.lock(runtime/'launch.lock'):
@@ -272,10 +341,20 @@ def launch(ctx,*,fresh=False,priority=None):
         with R.lock(runtime/'worker.lock'):
             old=R.read(runtime/'state.json',{})
             if old.get('state') in ('queued','preparing','running') and time.time()-old.get('heartbeat',0)<90:fail('Tests already queued/running')
-            c,path=config(root,stream)
+            c,path,info=selection(ctx,level,priority,fresh)
             token=uuid.uuid4().hex[:12]
             s=dict(state='queued',fresh=fresh,token=token,stream=stream,root=str(root),head=R.git(root,'rev-parse','HEAD'),fingerprint=fingerprint(root,stream,c),config=c,config_path=path,results=[],heartbeat=time.time(),started=R.now())
-            s['priority']=priority or ('post-merge' if len(R.git(root,'rev-list','--parents','-1','HEAD').split())>2 else 'normal')
+            s.update(info,message=info['level'].title()+' checks queued. '+info['reason'])
+            if info['limitations']:s['message']+=' Open evidence: '+' '.join(info['limitations'])
+            if s['editing']:
+                if not old.get('editing'):
+                    R.write(runtime/'standalone.json',old)
+                    s['standalone_digest']=R.E.digest(old)
+                else:
+                    s['standalone_digest']=old['standalone_digest']
+                    s['unresolved']=old.get('unresolved',[])
+                    if old.get('state')!='passed':
+                        s['unresolved']=sorted(set(s['unresolved']) | {x['id'] for x in old['config']['checks']})
             R.write(runtime/'state.json',s)
         labels={'repo-tools.repo':key,'repo-tools.stream':stream,'repo-tools.checkout':str(root),'repo-tools.role':'tests','herdr.space':'stream-'+key+'-'+stream,'herdr.tab':'stream-'+key+'-'+stream+'-tests'}
         argv=['run','--bg','--no-parent','--name','tests-'+key[:8]+'-'+token,'--cwd',str(root)]
@@ -299,7 +378,7 @@ def collect_for_review(ctx,review_token,request,fresh,notify):
     root,stream,runtime,review,packet,key=ctx
     with R.lock(runtime/'worker.lock'):
         job=R.read(review/'state.json',{})
-        previous=R.read(runtime/'state.json',{})
+        previous=standalone_record(runtime)
         if (job.get('state')!='preflight' or not review_token or job.get('token')!=review_token
                 or job.get('review_plan',{}).get('refresh')!=request
                 or job.get('root')!=str(root) or job.get('stream')!=stream):
@@ -327,15 +406,18 @@ def run_checks(ctx,s,owner=None,*,load_env=False):
         if owner: owner(s)
     try:
         if not owner: active_guard(root,stream,review,key)
-        c,_=config(root,stream)
+        c,_=config_for_state(ctx,s)
         if recorded_inputs(root,stream,c,s['fingerprint'])!=s['fingerprint']:fail('Files changed after test request; rerun against the current version')
+        if s.get('editing') and R.git(root,'rev-parse','HEAD')!=s['head']:
+            fail('Checkout changed after the editing request. Preview the current checks.')
         if not owner:
             R.scratch(root)
         # Adding scratch exclusion can change .gitignore. Capture the actual version that runs.
         s['fingerprint']=fingerprint(root,stream,c)
         artifacts=R.safe(root,'scratch/tests/'+token);artifacts.mkdir(parents=True,exist_ok=False)
         # Reuse saved Compose settings only; this never creates or starts Docker resources.
-        if not owner or load_env:  # A live review already loaded its saved environment.
+        only_assets=s.get('editing') and [x['id'] for x in c['checks']]==['bollard-assets']
+        if (not owner or load_env) and not only_assets:  # Local byte checks need no Compose context.
             env=sp.run([str(BIN/'work'),'_herdr-env',stream],cwd=root,capture_output=True,text=True,timeout=15)
             if env.returncode:fail((env.stderr or env.stdout).strip() or 'Cannot load saved Work environment')
             values=json.loads(env.stdout)
@@ -356,7 +438,7 @@ def run_checks(ctx,s,owner=None,*,load_env=False):
             s.update(queue=info,message=validation.summary(info,len(s['results']),len(c['checks'])))
             tick()
         def validate():
-            current,_=config(root,stream)
+            current,_=config_for_state(ctx,s)
             if current!=c or fingerprint(root,stream,current)!=s['fingerprint'] or R.git(root,'rev-parse','HEAD')!=s['head']:
                 raise validation.Stale('Checkout or test inputs changed in the queue. Request the current checks.')
         def checkpoint(check,row):
@@ -370,7 +452,7 @@ def run_checks(ctx,s,owner=None,*,load_env=False):
                      priority='release' if owner else s.get('priority','normal'),stream=stream,
                      on_queue=queued,validate=validate,checkpoint=checkpoint,stop_on_failure=owner is not None)
         s['state']='passed' if all(x['exit_code']==0 for x in s['results']) else 'failed'
-        current,_=config(root,stream)
+        current,_=config_for_state(ctx,s)
         after=fingerprint(root,stream,current)
         receipts.publish(c['checks'],s['results'],after)
         if after!=s['fingerprint']:
@@ -383,6 +465,11 @@ def run_checks(ctx,s,owner=None,*,load_env=False):
         else:
             reused=sum(bool(x.get('reused_from')) for x in s['results'])
             s['message']=f'Configured checks finished ({reused} reused). This is not independent review or full feature verification.'
+            if s.get('editing'):
+                passed={x['id'] for x in s['results'] if R.E.reusable(x)}
+                s['unresolved']=sorted((set(s.get('unresolved',[])) | {x['id'] for x in c['checks']}) - passed)
+                s['message']=s['level'].title()+f" feedback · {reused} reused. Release evidence is checked separately."
+                if s['unresolved']: s['message']+=' Still open: '+', '.join(s['unresolved'])
     except validation.Stale as e:s.update(state='stale',message=str(e))
     except (RuntimeError,OSError,ValueError,sp.SubprocessError) as e:s.update(state='incomplete',message=str(e))
     finally:
@@ -449,19 +536,30 @@ def main(argv=None):
     if argv and argv[0]=='_recover':return recovery.recover(repair_api(),argv[1],argv[2])
     if argv and argv[0]=='_first-worker':return first_worker(argv[1],argv[2])
     p=argparse.ArgumentParser(prog='work tests',description='Explicit finite checks; model-free reruns, selectable first-run child, no automatic fixes or review approval. Same backend in desktop and TUI.')
-    p.add_argument('action',nargs='?',default='status',choices=['status','run','first','send','fix','setup','progress'])
+    p.add_argument('action',nargs='?',default='status',choices=['status','map','plan','run','first','send','fix','setup','progress'])
     p.add_argument('stream',nargs='?');p.add_argument('--target',help='Exact lead terminal; first-run child does not require the lead to be idle');p.add_argument('--json',action='store_true');p.add_argument('--agent',choices=agents.AGENTS,help='Read-only first-run child (default: Cursor for a Cursor lead, otherwise Codex)')
     p.add_argument('--phase',choices=test_progress.PHASES);p.add_argument('--run');p.add_argument('--message',default='')
     p.add_argument('--fresh',action='store_true',help='Run every configured command even if a recent passing log matches')
     p.add_argument('--priority',choices=validation.PRIORITIES,help='Queue class. Merge commits default to post-merge.')
+    p.add_argument('--level',choices=levels.LEVELS,help='Editing feedback or full standalone checks (default: auto)')
     a=p.parse_args(argv);ctx=context(a.stream)
-    if a.priority and a.action!='run':p.error('--priority is for tests run')
-    if a.fresh and a.action!='run':p.error('--fresh is for tests run')
+    if (a.priority or a.level or a.fresh) and a.action not in ('run','plan'):
+        p.error('--level, --priority and --fresh are for tests run or plan')
+    if a.action=='map':
+        out=levels.complexity.inspect(R,*ctx[:2])
+        if a.json:print(json.dumps(out))
+        else:
+            print((out['risk'] or 'unclassified').upper()+' · '+out['reason'])
+            for row in out['groups']:print(f"{row['risk']} · {row['rule']} ({row['count']}) · {row['example']}")
+        return
+    if a.action=='plan':
+        out=preview(ctx,a.level or 'auto',a.priority,a.fresh)
+        print(json.dumps(out) if a.json else out['message']);return
     if a.action=='progress':
         out=test_progress.report(repair_api(),ctx,a.run,a.phase,a.message)
         print(json.dumps(out) if a.json else out['phase']+': '+out['message']);return
     if a.action in ('send','fix') and not a.target:p.error('--target is required; choose the current conversation explicitly')
-    out=first(ctx,a.target,a.agent) if a.action in ('first','setup') else launch(ctx,fresh=a.fresh,priority=a.priority) if a.action=='run' else repair_jobs.request(repair_api(),ctx,a.target) if a.action=='fix' else send(ctx,a.target) if a.action=='send' else snapshot(ctx)
+    out=first(ctx,a.target,a.agent) if a.action in ('first','setup') else launch(ctx,fresh=a.fresh,priority=a.priority,level=a.level or 'auto') if a.action=='run' else repair_jobs.request(repair_api(),ctx,a.target) if a.action=='fix' else send(ctx,a.target) if a.action=='send' else snapshot(ctx)
     print(json.dumps(out) if a.json else out.get('message',out.get('state')))
 
 if __name__=='__main__':
