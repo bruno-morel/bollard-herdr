@@ -50,7 +50,60 @@ def historical_timeout(root, linked, text):
     return None
 
 
-def separate_history(root, stream, plan):
+def playwright_timeout_resolved(before, after):
+    """Only supersede a timeout with the same complete Playwright case set."""
+    def cases(log, failure):
+        text = re.sub(r"\x1b\[[\d;]*m", "", log)
+        totals = re.findall(r"^Running (\d+) tests? using \d+ workers?\s*$", text, re.M)
+        rows = re.findall(r"^[ \t]*([✓✘])\s+\d+ (\[.+?\] › .+?) \([\d.]+(?:ms|s|m)\)$", text, re.M)
+        names = {name for _, name in rows}
+        failed = sum(mark == "✘" for mark, _ in rows)
+        if (not names or totals != [str(len(rows))] or len(names) != len(rows)
+                or re.search(r"^\s*\d+ (?:flaky|skipped|interrupted|did not run)\b", text, re.M)
+                or re.findall(r"^\s*(\d+) failed\b", text, re.M) != (["1"] if failure else [])
+                or failed != int(failure)
+                or (failure and not re.search(r"Test timeout of \d+ms exceeded\.", text))):
+            return None
+        count = len(names) - failed
+        if re.findall(r"^\s*(\d+) passed\b", text, re.M) != ([str(count)] if count else []):
+            return None
+        return names
+    old = cases(before, True)
+    return bool(old and old == cases(after, False))
+
+
+def resolved_timeouts(root, stream, plan, linked, entries, runtime):
+    if not isinstance(entries, list):
+        fail("Expected a list of Playwright timeout records")
+    config, _ = T.config(root, stream)
+    checks = {x["id"]: x for x in config["checks"] if x["kind"] == "e2e"}
+    if runtime is None:
+        ctx = T.context(stream)
+        if not ctx[0].samefile(root):
+            fail("Timeout evidence belongs to another checkout")
+        runtime = ctx[2]
+    cache = R.review_receipts(runtime, root, stream, T.fingerprint(root, stream, config),
+                              False, None, target="production")
+    resolved = []
+    for item in entries:
+        if not isinstance(item, dict):
+            fail("Invalid timeout record")
+        ident, rel, note = (item.get(k) for k in ("check", "failed_log", "note"))
+        if (not all(isinstance(s, str) for s in (ident, rel, note))
+                or ident not in checks or ident not in plan["checks"] or rel not in linked
+                or not re.fullmatch(r"scratch/tests/[a-f0-9]{12}/" + re.escape(ident) + r"-\d+\.log", rel)
+                or not re.fullmatch(r"[^.!?\n]+ timed out[^.!?\n]*\.(?: Keep this open\.)?", note)):
+            fail("Timeout records need one exact timeout note, a selected browser check and its linked log")
+        prior = R.safe(root, rel)
+        log = R.packet_builder.checked_bytes(prior, linked[rel]).decode(errors="replace")
+        current = cache.candidate(checks[ident])
+        if (current and prior.stat().st_mtime_ns < R.safe(root, current[0]["log"]).stat().st_mtime_ns
+                and playwright_timeout_resolved(log, current[2])):
+            resolved.append(note)
+    return resolved
+
+
+def separate_history(root, stream, plan, runtime=None):
     """Older plans can explicitly move run notes without editing a staged plan.
 
     Consume complete declared notes only. Keep all unclassified text blocking.
@@ -73,9 +126,18 @@ def separate_history(root, stream, plan):
         fail("Expected validation-history.json version 1 and a list of exact notes")
     declared = sorted(set(data["notes"]), key=len, reverse=True)
     linked = None
+    resolved = []
+    if "playwright_timeouts" in data:
+        linked = R.packet_builder.linked_evidence(root, stream, R.git, R.safe)
+        resolved = resolved_timeouts(root, stream, plan, linked, data["playwright_timeouts"], runtime)
     past, open_gaps = [], []
     for text in plan.get("limitations", []):
         while text:
+            fixed = next((s for s in resolved if text == s or text.startswith(s + " ")), None)
+            if fixed:
+                past.append(fixed)
+                text = text[len(fixed):].lstrip()
+                continue
             note = next((n for n in declared if text == n or (
                 n.endswith((".", "!", "?")) and text.startswith(n) and text[len(n)].isspace()
             )), None)
@@ -96,7 +158,7 @@ def separate_history(root, stream, plan):
     return dict(plan, history=history + past, limitations=open_gaps) if past else plan
 
 
-def assessment(root, stream):
+def assessment(root, stream, runtime=None):
     path = R.safe(root, "docs/handoffs/" + stream + "/validation-plan.json")
     if not path.is_file():
         fail(
@@ -166,7 +228,11 @@ def assessment(root, stream):
         fail(
             "High risk requires risk_controls: affected regression scope and recovery/rollback considerations"
         )
-    return separate_history(root, stream, p)
+    deploy = p.get("deployment_checks", [])
+    if (not isinstance(deploy, list) or any(not isinstance(i, str) or i not in ids for i in deploy)
+            or len(set(deploy)) != len(deploy) or len(deploy) == len(ids)):
+        fail("deployment_checks must be a distinct subset of selected checks")
+    return separate_history(root, stream, p, runtime)
 
 
 def validate_selection(plan, declared):
@@ -237,6 +303,9 @@ def coverage(root, stream, plan, review_config):
         if ident not in reviewed or R.E.command(check) != R.E.command(reviewed[ident]):
             supplemental.append(ident)
     validate_selection(plan, selected)
+    for ident in plan.get("deployment_checks", []):
+        if ident in reviewed or ident not in supplemental or local[ident].get("reuse", True):
+            fail("Deployment checks must be fresh-only standalone commands outside review: " + ident)
     return standalone, supplemental
 
 
@@ -287,15 +356,60 @@ def review_plan(ctx, config, plan=None, target=None, *, allow_refresh=False):
     root, stream, _, _, _, _ = ctx
     if plan is None:
         if not R.safe(root, f"docs/handoffs/{stream}/validation-plan.json").exists():
+            if target == "feature":
+                fail("Feature review requires a validation plan with deployment_checks")
             if target == demo.DEMO:
                 fail("A protected demo review requires a validation plan")
             return {}
-        plan = assessment(root, stream)
+        plan = assessment(root, stream, ctx[2])
     standalone, extra = coverage(root, stream, plan, config)
     result = dict(risk=plan["risk"], scope=plan["scope"], limitations=plan.get("limitations", []),
                   review_checks=[x["id"] for x in config["checks"]], standalone_checks=extra)
     if plan.get("history"):
         result["history"] = plan["history"]
+    deployment = plan.get("deployment_checks", [])
+    if target == "feature" or (target is None and deployment):
+        if not deployment:
+            fail("Feature review requires explicit deployment_checks")
+        # Keep every independent command, including automatic Safari coverage.
+        # Standalone checks need current full-input receipts, never scoped editing keys.
+        extra = [i for i in extra if i not in deployment]
+        result.update(target="feature", deferred_deployment=deployment, standalone_checks=extra)
+        if not extra:
+            return result
+        selected, _, info = T.selection(ctx, "feature")
+        if not info["editing"] or not selected["_editing_scope"].get("production_age"):
+            fail("Cannot isolate feature evidence. Preview the full production plan.")
+        fp = T.fingerprint(root, stream, selected)
+        cache = R.review_receipts(ctx[2], root, stream, fp, False, None, target="production")
+        commands = [x for x in standalone["checks"] if x["id"] in extra]
+        if any(not x.get("reuse", True) for x in commands):
+            fail("An additional fresh-only standalone check needs full production validation")
+        previous = R.read(ctx[2] / "state.json", {})
+        if previous and (previous.get("state") != "passed" or previous.get("unresolved")):
+            fail("Resolve the outstanding test run before feature review")
+        logs, missing = {}, []
+        for command in commands:
+            hit = cache.candidate(command)
+            if not hit or not hit[0]["log"].startswith("scratch/tests/"):
+                missing.append(command["id"])
+            else:
+                logs[hit[0]["log"]] = hit[0]["sha256"]
+        if missing and allow_refresh:
+            checks = selected["checks"]
+            if any(x["id"] not in plan["checks"] and x["id"] != R.ios.CHECK for x in checks):
+                fail("Feature suite includes unselected commands")
+            run = [x["id"] for x in checks if not cache.candidate(x)]
+            if set(missing) - set(run):
+                fail("Inspect incorrect standalone log ownership before running review")
+            return dict(result, refresh=dict(inputs=fp, previous=R.E.digest(previous), run=run,
+                        budget=sum(x.get("timeout", 120) for x in checks)))
+        if missing:
+            fail("Feature review needs current standalone passes for " + ", ".join(missing)
+                 + f". Preview work tests plan {stream} --level feature before retrying.")
+        if len(logs) != len(extra):
+            fail("Feature checks require distinct evidence logs")
+        return dict(result, tests=fp["digest"], commands=commands, logs=logs)
     result.update(demo.scope(R, ctx, config, plan, target))
     if extra:
         state = T.recorded_run(ctx)
@@ -366,8 +480,10 @@ def evaluate(ctx, require_review=False, target=None):
         assets = local_assets(ctx)
         if assets:
             return assets
-    plan = assessment(root, stream)
+    plan = assessment(root, stream, runtime)
     reviewed = R.snapshot_status(root, stream, review)
+    if reviewed.get("review_plan", {}).get("target") == "feature" or reviewed["state"] == "feature-reviewed":
+        fail("Feature review cannot approve a release. Resolve outstanding findings and review --target production.")
     restricted = reviewed["state"] == demo.VERIFIED
     if restricted and target != demo.DEMO:
         fail("This review covers only the protected TenGays demo. Production still needs full verification.")
@@ -449,6 +565,22 @@ def evaluate(ctx, require_review=False, target=None):
     )
 
 
+def feature_results(ctx, reviewed, extra):
+    """Display only the standalone passes pinned to this feature review."""
+    root, stream, runtime = ctx[:3]
+    plan = reviewed["review_plan"]
+    selected, _, _ = T.selection(ctx, "feature")
+    fp = T.fingerprint(root, stream, selected)
+    cache = R.review_receipts(runtime, root, stream, fp, False, None, target="production")
+    rows = []
+    for command in selected["checks"]:
+        if command["id"] in extra:
+            hit = cache.candidate(command)
+            if hit and plan.get("logs", {}).get(hit[0]["log"]) == hit[0]["sha256"]:
+                rows.append(hit[0])
+    return dict(state="passed", results=rows)
+
+
 def snapshot(ctx, record=False, target=None):
     root, stream, runtime, review, packet, key = ctx
     out = dict(
@@ -462,7 +594,7 @@ def snapshot(ctx, record=False, target=None):
         independent_review=False,
     )
     try:
-        plan = assessment(root, stream)
+        plan = assessment(root, stream, runtime)
         out.update({k: plan.get(k, "") for k in ("risk", "scope", "coverage")})
         out["limitations"] = plan.get("limitations", [])
         out["history"] = plan.get("history", [])
@@ -474,18 +606,25 @@ def snapshot(ctx, record=False, target=None):
     try:
         reviewed = R.snapshot_status(root, stream, review)
         out["review_state"] = reviewed["state"]
-        if reviewed["state"] in ("verified", demo.VERIFIED, "incomplete", "changes-required") and reviewed.get("result"):
+        if reviewed["state"] in ("verified", demo.VERIFIED, "feature-reviewed", "incomplete", "changes-required") and reviewed.get("result"):
             out["review_coverage"] = R.criterion_coverage(reviewed.get("config", {}), reviewed["result"])
         extra = []
-        if reviewed["state"] in ("verified", demo.VERIFIED):
+        feature = (plan and reviewed.get("review_plan", {}).get("target") == "feature"
+                   and reviewed.get("fingerprint") and reviewed.get("test_fingerprint")
+                   and reviewed["state"] in ("feature-reviewed", "incomplete", "changes-required"))
+        if feature:
+            out["deferred_deployment"] = plan.get("deployment_checks", [])
+        if feature or reviewed["state"] in ("verified", demo.VERIFIED):
             evidence = reviewed
             c = R.load_config(root, stream)
             rows = evidence.get("checks", [])
             passed_state = reviewed["state"]
             if plan:
                 standalone, extra = coverage(root, stream, plan, c)
+                if feature:
+                    extra = [i for i in extra if i not in out["deferred_deployment"]]
                 if extra:
-                    local = T.recorded_run(ctx)
+                    local = feature_results(ctx, reviewed, extra) if feature else T.recorded_run(ctx)
         else:
             evidence = T.recorded_run(ctx)
             c, _ = T.config(root, stream)
@@ -502,6 +641,10 @@ def snapshot(ctx, record=False, target=None):
                 ("incomplete", "failed", "stale", "running", "queued")):
             current_inputs = T.fingerprint(root, stream, standalone if extra else c)["inputs"]
         for ident in selected:
+            if ident in out.get("deferred_deployment", []):
+                out["checks"].append(dict(id=ident, status="deferred", source="tests",
+                                          detail="Requires fresh production validation"))
+                continue
             item = dict(
                 id=ident,
                 status="passed",
@@ -597,6 +740,7 @@ def main():
             rationale="TODO explain behavior, blast radius and reversibility",
             coverage="TODO explain why these focused checks cover the change; identify deliberate omissions",
             checks=[],
+            deployment_checks=[],
             limitations=[],
             history=[],
             review_deferred_reason="",

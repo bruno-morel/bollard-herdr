@@ -535,6 +535,9 @@ def perform(runtime, job):
                  "Stopped before repeating validation. Inspect the previous findings and logs.")
         seen.add(progress)
         result = review_wait(target, stream, runtime, job, key)
+        if result["state"] == "feature-reviewed":
+            phase(runtime, job, "feature-reviewed", R.STATES["feature-reviewed"] + ". No release approval.")
+            return
         if result["state"] in ("verified", R.demo.VERIFIED):
             target_scope = R.demo.DEMO if result["state"] == R.demo.VERIFIED else "production"
             completion = G.evaluate(G.T.context(stream), require_review=True, target=target_scope)

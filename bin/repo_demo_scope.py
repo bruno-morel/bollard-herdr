@@ -69,6 +69,16 @@ def scope(api, ctx, config, plan, target=None):
 
 
 def rules(plan):
+    if plan.get("target") == "feature":
+        return """
+Independent feature review only. Assess every acceptance criterion against the
+current source and tests. No demo exemptions apply. Read the linked validation
+reports and relevant test assertions before deciding whether proof is missing.
+Require physical evidence for any criterion requiring device installation or
+installed storage separation. Record missing proof as unverified. Identify
+release-only gaps separately. Deferred deployment checks have not passed in
+this review and no feature verdict may authorize a release.
+"""
     if plan.get("target") == "production":
         return """
 Full production review. No demo exemptions apply. Earlier decisions, reports and

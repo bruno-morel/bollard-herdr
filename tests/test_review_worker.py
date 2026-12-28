@@ -101,6 +101,7 @@ class WorkerFixture(unittest.TestCase):
             if argv[0] not in ("claude", "codex", "cursor"):
                 return self.real_process(argv, root, log, seconds, **kwargs)
             self.model_argv.append(argv)
+            self.model_input = kwargs.get("input_text")
             # Budget is reserved before any model execution, including failures.
             self.assertEqual(R.read(self.runtime / "state.json")["calls"], 1)
             self.assertEqual(seconds, R.CLAUDE_SECONDS)
@@ -189,6 +190,17 @@ class ReviewWorker(WorkerFixture):
             self.assertEqual(self.run_worker()["state"], "incomplete")
             self.result["verdict"] = "verified"
             plan["limitations"] = ["An unrelated keyboard problem"]
+            self.assertEqual(self.run_worker()["state"], "incomplete")
+
+    def test_feature_verdict_never_grants_release_or_converts_incomplete(self):
+        plan = dict(target="feature", deferred_deployment=["dry-run"], limitations=["Physical installation"])
+        self.state["review_plan"] = plan
+        with patch.object(R, "release_plan", return_value=plan):
+            state = self.run_worker()
+            self.assertEqual(state["state"], "feature-reviewed")
+            self.assertIn("dry-run", (self.root / state["report"]).read_text())
+            self.assertIn("No demo exemptions apply", self.model_argv[0][-1])
+            self.result["verdict"] = "incomplete"
             self.assertEqual(self.run_worker()["state"], "incomplete")
 
     def test_production_cannot_verify_over_unresolved_device_evidence(self):
@@ -351,6 +363,15 @@ class ReviewWorker(WorkerFixture):
 
 
 class BoundedProcess(unittest.TestCase):
+    def test_large_text_input_does_not_need_a_command_argument(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            text = "évidence\n" * 20000
+            rc = R.process([sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+                           root, root / "copy", 10, input_text=text)
+            self.assertEqual(rc, 0)
+            self.assertEqual((root / "copy").read_bytes(), text.encode())
+
     def test_timeout_cleans_marker_and_reaps_process(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -505,6 +526,24 @@ class ReviewFailureDetails(WorkerFixture):
         self.assertEqual(report.count("Outstanding coverage"), 1)
         self.assertIn("inputs of abc: 123456789abc.", report)
         self.assertIn(path, report)
+
+    def test_inline_continuations_are_charged_and_sent_without_large_argv(self):
+        diff = ("diff --git a/app.ts b/app.ts\n" + "+source\n" * 9000 + "+last source\n"
+                + "diff --git a/tests/app.ts b/tests/app.ts\n" + "+assert\n" * 9000 + "+last test\n")
+        with patch.object(R, "git", side_effect=lambda *a, **k: diff.encode() if k.get("raw") else ""):
+            state = self.run_worker()
+        self.assertEqual(state["state"], "verified", state["reason"])
+        job = R.read(self.runtime / "job.json")
+        self.assertGreater(job["included_chars"], 0)
+        self.assertLessEqual(job["included_chars"], R.packet_builder.READ_CHARS // 2)
+        self.assertIn("+last source", self.model_input)
+        self.assertIn("+last test", self.model_input)
+        self.assertEqual(self.model_argv[0][-1], "--no-session-persistence")
+        with patch.object(R.packet_builder, "READ_CHARS", 32):
+            self.assertEqual(R.packet_builder.include_continuations("base", self.artifacts, job["pages"]), ("base", 0))
+        (self.artifacts / "tests-000001.txt").write_text("tampered")
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            R.packet_builder.include_continuations("base", self.artifacts, job["pages"])
 
     def test_large_diff_is_indexed_losslessly_in_one_bounded_review(self):
         diff = "diff --git a/one b/one\n+" + "é"*600000 + "\ndiff --git a/end b/end\n+end\n"

@@ -103,6 +103,32 @@ pre-fix Safari timeout appended to a declared note also needs its own
 run ID and the matching simulator no-result log to count as history.
 Independent review covers the declaration and linked evidence.
 
+For a browser timeout, split the exact timeout sentence from independent
+limitations. Add a record to the same file under `playwright_timeouts` with
+`check` (the selected standalone browser ID), `failed_log` (the linked
+`scratch/tests/<run>/<id>-1.log`) and `note` (the exact timeout sentence).
+Bollard keeps the timeout open unless a newer, current six-hour receipt
+covers every named Playwright case in the failed run. A changed command,
+skipped test, expired pass or failed retry reopens the note. Other gaps
+stay open. Retain both logs for independent inspection.
+
+### Separate deployment preparation
+
+For a mixed plan, list the fresh-only standalone deployment IDs in
+`deployment_checks` alongside the full `checks` list. Keep acceptance
+commands in Review. Preview with `work review my-feature --preflight`.
+An ordinary review of this plan selects `--target feature`, reusing
+current local checks and collecting missing ones before the reviewer
+starts. The feature stage keeps every independent criterion. A
+`feature-reviewed` result cannot issue a completion or deployment receipt.
+Auto tests defer the listed commands for known low and medium risk changes.
+Fresh, release and post-merge test requests keep the complete suite.
+
+When ready, preview `work review my-feature --preflight --target production`
+and request the production review explicitly. It collects fresh deployment
+evidence and checks all requirements, including physical-device evidence.
+Plans without a deployment split keep their previous behavior.
+
 When a Studio-generated handoff contains outdated acceptance criteria, preserve
 any custom notes, run `studio handoff build my-feature` and check the updated
 scope against `review-input.json`. An incomplete review remains visible in
@@ -164,6 +190,14 @@ checks the English onboarding install prompt, viewport, instructions and
 focus return in Mobile Safari. Keep the project's own tenant, browser,
 access-control, device and feature tests. This smoke check cannot certify
 OS installation or storage isolation on a physical device.
+
+For supplemental Safari measurements, emit an initial observation, then
+settled resize, orientation or assertion changes into a queue. Consume it
+with `repo_ios_observations.observations(reports, timeout=60, idle=12)`.
+Include the document identity, geometry, safe insets, live identities,
+deadlines and hit-test results. Only the observation timestamp (`time`)
+is ignored. Duplicate samples cannot prolong the wait. End the probe on
+the required transitions or a deadline and report any missing coverage.
 
 The queue labels disposable navigation-map containers, their network and the
 isolated iOS build with a unique `io.bollard.validation` value per check.

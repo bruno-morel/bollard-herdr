@@ -11,12 +11,13 @@ import repo_review_packet as packet_builder
 import repo_ios_simulator as ios
 import repo_demo_scope as demo
 from repo_checks import validate_commands
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import importlib.util
 import json
 import os
+import tempfile
 from repo_state import write_json
 from pathlib import Path
 import re
@@ -35,6 +36,7 @@ MAX_FILE = 256_000
 STATES = {'not-reviewed':'Not reviewed','preflight':'Running checks','reviewing':'Independent review',
           'changes-required':'Changes required','incomplete':'Blocked / incomplete',
           'verified':'Verified for this version','stale':'Stale',
+          'feature-reviewed':'Feature reviewed · production verification pending',
           demo.VERIFIED:'Verified for the protected TenGays demo only'}
 
 
@@ -318,6 +320,7 @@ def completion_gate(stream,runtime,root):
 
 def release_plan(root,stream,runtime,c,target=None,*,allow_refresh=False):
     if not safe(root,f'docs/handoffs/{stream}/validation-plan.json').exists():
+        if target=='feature': fail('Feature review requires a validation plan with deployment_checks')
         if target==demo.DEMO: fail('A protected demo review requires a validation plan')
         return {}
     gate,ctx=completion_gate(stream,runtime,root)
@@ -400,6 +403,8 @@ def preflight(root,stream,runtime,target=None):
                        report=previous.get('report'))
         if 'message' in preview: return preview
         warnings=[]
+        if plan.get('deferred_deployment'):
+            warnings.append("Feature review only. Production still requires "+', '.join(plan['deferred_deployment'])+".")
         refresh=plan.get('refresh')
         if refresh:
             warnings.append("Review will collect standalone evidence first: "+(', '.join(refresh['run']) or 'reuse matching logs')+
@@ -463,7 +468,7 @@ def snapshot_status(root,stream,runtime):
                 s=dict(s,state='stale',reason='This report predates the updated Git freshness checks; revalidate before relying on it.' if s['fingerprint'].get('algorithm')!='git-source-v2' else 'Source, tests, requirements or base branch changed since this review.')
                 if current.get('head') and s['fingerprint'].get('head') and current['head']!=s['fingerprint']['head']:
                     s['reason']=f"Reviewed {s['fingerprint']['head'][:7]}, current {current['head'][:7]}. "+s['reason']
-            elif s['state'] in ('verified',demo.VERIFIED) and s.get('review_plan') and release_plan(root,stream,runtime,c,s['review_plan'].get('target'))!=s['review_plan']:
+            elif s['state'] in ('verified',demo.VERIFIED,'feature-reviewed') and s.get('review_plan') and release_plan(root,stream,runtime,c,s['review_plan'].get('target'))!=s['review_plan']:
                 s=dict(s,state='stale',reason='Release evidence has changed since independent review.')
             elif (s.get('test_fingerprint') and
                   fingerprint(root,stream,c,tests=True,legacy=s['test_fingerprint'].get('algorithm')=='git-tests-v1')!=s['test_fingerprint']):
@@ -508,10 +513,13 @@ def stop_group(p):
         p.wait(timeout=5)
 
 
-def process(argv,root,log,seconds,env=None,tick=None):
+def process(argv,root,log,seconds,env=None,tick=None,input_text=None):
     """Kill only this command's process group. Bound disk output and time."""
-    with log.open('wb') as out:
-        p=sp.Popen(argv,cwd=root,stdout=out,stderr=sp.STDOUT,env=env,start_new_session=True)
+    with log.open('wb') as out, (tempfile.TemporaryFile() if input_text is not None else nullcontext()) as inp:
+        if inp is not None:
+            inp.write(input_text.encode())
+            inp.seek(0)
+        p=sp.Popen(argv,cwd=root,stdin=inp,stdout=out,stderr=sp.STDOUT,env=env,start_new_session=True)
         active=log.parent/('.active-'+str(p.pid))
         deadline=time.monotonic()+seconds
         reason=None
@@ -606,7 +614,7 @@ def verdict(result,c,evidence):
 def mcp(job):
     """Minimal stdio MCP: bounded repo reads and declared test reruns, no general shell."""
     root=Path(job['root']); c=job['config']; stream=job['stream']; artifacts=Path(job['artifacts'])
-    used=0; reruns=0
+    used=job.get('included_chars',0); reruns=0
     linked={**job['fingerprint'].get('linked_evidence',{}),**job.get('review_plan',{}).get('logs',{})}
     def charge(text):
         nonlocal used
@@ -711,7 +719,10 @@ def collect_standalone(runtime,s,root,stream,c,plan,tick):
     if fingerprint(root,stream,load_config(root,stream))!=s['fingerprint']:
         fail('Source changed during standalone checks. Inspect work review --preflight.')
     bound=gate.review_plan(ctx,c,target=target)
-    if any(bound.get(k)!=v for k,v in plan.items() if k!='refresh') or bound.get('tests')!=request['inputs']['digest']:
+    # The just-collected evidence may supersede a declared timeout. The
+    # fingerprint above still binds the original plan and history sidecar.
+    if (any(bound.get(k)!=v for k,v in plan.items() if k not in ('refresh','limitations','history'))
+            or bound.get('tests')!=request['inputs']['digest']):
         fail('Standalone release evidence changed before review.')
     state_set(runtime,s,review_plan=bound,heartbeat=time.time(),phase='Standalone checks passed')
     return bound
@@ -784,8 +795,12 @@ def worker(runtime,token):
                 if s.get('implemented_by'): independent(reviewer,s['implemented_by'])
                 prompt,pages=packet_builder.build(root,stream,s['fingerprint'],c['criteria'],evidence,
                                                  s.get('previous_result'),artifacts,RULES+demo.rules(plan),git,plan)
+                included=0
+                if reviewer=='claude':
+                    prompt,included=packet_builder.include_continuations(prompt,artifacts,pages)
                 job=read(runtime/'job.json')
-                job.update(evidence=evidence,pages=pages,receipt_dir=str(tests),review_plan=plan,test_fingerprint=test_fp)
+                job.update(evidence=evidence,pages=pages,receipt_dir=str(tests),review_plan=plan,
+                           test_fingerprint=test_fp,included_chars=included)
                 write(runtime/'job.json',job)
                 server={'mcpServers':{'review':{'command':sys.executable,'args':[str(BIN/'repo-review.py'),'_mcp',str(runtime/'job.json')]}}}
                 argv=['claude','-p','--model','sonnet','--effort','medium','--max-turns',str(MAX_TURNS),
@@ -793,8 +808,10 @@ def worker(runtime,token):
                       '--restricted','--tools','','--setting-sources','','--settings','{"disableAllHooks":true}',
                       '--disable-slash-commands','--strict-mcp-config','--mcp-config',json.dumps(server),
                       '--allowedTools','mcp__review__read_file,mcp__review__list_files,mcp__review__rerun_check',
-                      '--permission-mode','dontAsk','--permission-prompts','none','--no-session-persistence',prompt]
-                if reviewer != 'claude':
+                      '--permission-mode','dontAsk','--permission-prompts','none','--no-session-persistence']
+                if reviewer=='claude':
+                    if not included: argv.append(prompt)
+                else:
                     write(artifacts/'schema.json',SCHEMA)
                     prompt=prompt.replace('Use review tools to inspect files and rerun declared checks (at most 3 reruns).', 'Inspect files read-only. Use the recorded checks; do not run shell commands or rerun tests. Request missing evidence as findings.')
                     prompt+='\nReturn only JSON matching this schema: '+json.dumps(SCHEMA)
@@ -802,7 +819,7 @@ def worker(runtime,token):
                 # Reserve before launch: a crash/error never gives an automatic free retry.
                 state_set(runtime,s,state='reviewing',phase=reviewer+': adversarial review',calls=s['calls']+1,heartbeat=time.time())
                 log=artifacts/(reviewer+'.json')
-                rc=process(argv,root,log,CLAUDE_SECONDS,env=env,tick=tick)
+                rc=process(argv,root,log,CLAUDE_SECONDS,env=env,tick=tick,input_text=prompt if included else None)
                 for active in artifacts.glob('.active-*'):
                     try: os.killpg(int(active.read_text()),signal.SIGKILL)
                     except (ProcessLookupError,ValueError): pass
@@ -819,7 +836,10 @@ def worker(runtime,token):
                     result={}; state='incomplete'; reason='Reviewer returned an incomplete or invalid review record.'
                 if state=='incomplete' and result:
                     reason=incomplete_reason(c,result)
-                if state=='verified' and plan.get('limitations'):
+                if state=='verified' and target=='feature':
+                    state='feature-reviewed'
+                    reason='Feature criteria supported. Production still requires deployment checks and resolution of all release limitations.'
+                elif state=='verified' and plan.get('limitations'):
                     state='incomplete'; reason=f"All {len(c['criteria'])} criteria supported. Remaining limitations: "+' '.join(plan['limitations'])
                 elif state=='verified' and target==demo.DEMO:
                     state=demo.VERIFIED
@@ -835,7 +855,10 @@ def worker(runtime,token):
         report=safe(root,rel); report.parent.mkdir(parents=True,exist_ok=True)
         lines=['# Independent feature review','',STATES[state],'',f'Reviewed at: {now()}',f'Commit: {s["fingerprint"]["head"]}',f'Source fingerprint: {s["fingerprint"]["digest"]}',
                f'Reviewer: {reviewer}', f'Review calls recorded this cycle: {s["calls"]}','']
-        if target==demo.DEMO:
+        if target=='feature':
+            lines+=['## Feature review only','', 'No release approval. Deferred deployment checks',
+                    *['- '+ident for ident in plan['deferred_deployment']],'']
+        elif target==demo.DEMO:
             lines+=['## Protected TenGays demo only','', 'Accepted for this demo and still unverified on hardware. Production checks remain required.','']
             lines+=['- '+gap for gap in plan['accepted_device_limits']]+['', 'Decision record: '+plan['acceptance_record'],'']
         elif target=='production':
@@ -943,7 +966,7 @@ def main():
     mode.add_argument('--follow-up',action='store_true'); mode.add_argument('--new-cycle',action='store_true',help='start a new review history cycle; prior reports are preserved')
     mode.add_argument('--preflight',action='store_true',help='Preview inputs, linked evidence, release coverage and reuse without running checks or a reviewer')
     p.add_argument('--fresh',action='store_true',help='Run all checks again even when matching passing logs exist')
-    p.add_argument('--target',choices=('production',demo.DEMO),help='Production always requires all device evidence. Demo scope requires prior host authorization.')
+    p.add_argument('--target',choices=('feature','production',demo.DEMO),help='Feature defers declared deployment checks. Production requires all evidence. Demo requires prior host authorization.')
     p.add_argument('--reviewer',choices=agents.AGENTS,help='Independent reviewer; defaults to Claude or the current cycle reviewer')
     p.add_argument('--implemented-by',choices=agents.AGENTS,help='Implementation provider when no saved Work preference exists')
     p.add_argument('--json',action='store_true',help='machine-readable status')

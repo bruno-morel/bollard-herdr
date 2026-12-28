@@ -97,7 +97,8 @@ def preview(ctx,level='auto',priority=None,fresh=False):
     root,stream,runtime=ctx[:3]
     c,path,info=selection(ctx,level,priority,fresh)
     fp=fingerprint(root,stream,c)
-    cache=R.review_receipts(runtime,root,stream,fp,fresh,None,standalone=True)
+    cache=R.review_receipts(runtime,root,stream,fp,fresh,None,
+                            standalone=not c.get('_editing_scope',{}).get('production_age'))
     run=[];reuse=[]
     for check in c['checks']:
         (reuse if cache.candidate(check) else run).append(check['id'])
@@ -332,6 +333,16 @@ def snapshot(ctx):
     s['progress']=test_progress.view(s,R.read(runtime/'repair-progress.json',{}))
     return s
 
+def preserve_full_run(runtime,s,old):
+    if not old.get('editing'):
+        R.write(runtime/'standalone.json',old)
+        s['standalone_digest']=R.E.digest(old)
+    else:
+        s['standalone_digest']=old['standalone_digest']
+        s['unresolved']=old.get('unresolved',[])
+        if old.get('state')!='passed':
+            s['unresolved']=sorted(set(s['unresolved']) | {x['id'] for x in old['config']['checks']})
+
 def launch(ctx,*,fresh=False,priority=None,level='auto'):
     root,stream,runtime,review,packet,key=ctx
     flow=review.parents[2]/'agents'/key/stream/'workflow'
@@ -347,14 +358,7 @@ def launch(ctx,*,fresh=False,priority=None,level='auto'):
             s.update(info,message=info['level'].title()+' checks queued. '+info['reason'])
             if info['limitations']:s['message']+=' Open evidence: '+' '.join(info['limitations'])
             if s['editing']:
-                if not old.get('editing'):
-                    R.write(runtime/'standalone.json',old)
-                    s['standalone_digest']=R.E.digest(old)
-                else:
-                    s['standalone_digest']=old['standalone_digest']
-                    s['unresolved']=old.get('unresolved',[])
-                    if old.get('state')!='passed':
-                        s['unresolved']=sorted(set(s['unresolved']) | {x['id'] for x in old['config']['checks']})
+                preserve_full_run(runtime,s,old)
             R.write(runtime/'state.json',s)
         labels={'repo-tools.repo':key,'repo-tools.stream':stream,'repo-tools.checkout':str(root),'repo-tools.role':'tests','herdr.space':'stream-'+key+'-'+stream,'herdr.tab':'stream-'+key+'-'+stream+'-tests'}
         argv=['run','--bg','--no-parent','--name','tests-'+key[:8]+'-'+token,'--cwd',str(root)]
@@ -378,20 +382,29 @@ def collect_for_review(ctx,review_token,request,fresh,notify):
     root,stream,runtime,review,packet,key=ctx
     with R.lock(runtime/'worker.lock'):
         job=R.read(review/'state.json',{})
-        previous=standalone_record(runtime)
+        feature=job.get('review_plan',{}).get('target')=='feature'
+        previous=R.read(runtime/'state.json',{}) if feature else standalone_record(runtime)
         if (job.get('state')!='preflight' or not review_token or job.get('token')!=review_token
                 or job.get('review_plan',{}).get('refresh')!=request
                 or job.get('root')!=str(root) or job.get('stream')!=stream):
             fail('Review no longer owns this test request')
         if R.E.digest(previous)!=request['previous'] or (previous and previous.get('state')!='passed'):
             fail('Standalone test state changed. Inspect Tests before review.')
-        c,path=config(root,stream)
+        if feature:
+            c,path,info=selection(ctx,'feature')
+            if not info['editing'] or not c['_editing_scope'].get('production_age'):
+                fail('Feature scope changed. Preview the current checks.')
+        else:
+            c,path=config(root,stream)
         fp=fingerprint(root,stream,c)
         if fp!=request['inputs']: fail('Standalone inputs changed before collection')
         s=dict(state='queued',token=uuid.uuid4().hex[:12],fresh=fresh,stream=stream,root=str(root),
                head=R.git(root,'rev-parse','HEAD'),fingerprint=fp,config=c,config_path=path,
                results=[],heartbeat=time.time(),started=R.now(),review_token=review_token,
                review_target=job['review_plan'].get('target'))
+        if feature:
+            s.update(info)
+            preserve_full_run(runtime,s,previous)
         R.write(runtime/'state.json',s)
         run_checks(ctx,s,owner=notify)
         return s
@@ -427,7 +440,8 @@ def run_checks(ctx,s,owner=None,*,load_env=False):
         s.update(state='running',message='Running configured checks. No Claude usage.');tick()
         marker=recovery.arm(runtime,s,s['fingerprint'])
         receipts=R.review_receipts(runtime,root,stream,s['fingerprint'],s.get('fresh',False),None,
-                                   target=s.get('review_target'),standalone=not s.get('review_token'))
+                                   target=s.get('review_target'),standalone=not s.get('review_token')
+                                   and not c.get('_editing_scope',{}).get('production_age'))
         def progress(active,waiting):
             s.update(current=active[0] if active else None,current_ids=active)
             if waiting:return

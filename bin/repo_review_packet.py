@@ -211,6 +211,12 @@ def build(root, stream, target, criteria, evidence, prior, artifacts, rules, git
                              checks=checks, previous_review=prior, release_plan=release_plan), ensure_ascii=False)
     intro = (rules + f"\nRead docs/handoffs/{stream}/acceptance.md and implementation.md "
              "before deciding. Inspect AGENTS.md and CLAUDE.md if present.\nReview packet:\n")
+    reused = [row["id"] for row in evidence if row.get("reused_from")]
+    if reused:
+        intro += ("Independent checks reused for this candidate after matching test inputs, command, "
+                  "freshness and log hash: " + ", ".join(reused) + ". Each reused_from names the "
+                  "original log. Inspect its verified copy at log. This establishes input equivalence, "
+                  "not a new run on HEAD or coverage beyond the assertions tested.\n")
     standalone = (release_plan or {}).get("standalone_checks", [])
     if standalone:
         intro += ("Current standalone checks with passing, hash-validated logs: "
@@ -273,6 +279,24 @@ def build(root, stream, target, criteria, evidence, prior, artifacts, rules, git
             if len((prompt + text).encode()) <= INLINE_BYTES:
                 prompt += text
     return prompt, manifest
+
+
+def include_continuations(prompt, artifacts, manifest):
+    """Deliver small sets of changed lines together, charging the existing read budget."""
+    names = sorted(name for name in manifest if name.startswith(("source-", "tests-")))
+    if not names:
+        return prompt, 0
+    parts = []
+    size = 0
+    for name in names:
+        part = f"\n--- {name} ---\n" + read_page(artifacts / name, manifest[name])
+        size += len(part)
+        if size > READ_CHARS // 2:
+            return prompt, 0  # Leave room for handoff, original files and full logs.
+        parts.append(part)
+    note = (f"\nAll source- and tests- continuation pages are appended below. Inspect them here "
+            f"without fetching them again. Remaining tool reading budget: {READ_CHARS - size} characters.\n")
+    return prompt + note + "".join(parts), size
 
 
 def read_page(path, expected):

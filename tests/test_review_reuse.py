@@ -103,10 +103,10 @@ class Release(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "workflow is active"):
             T.active_guard(self.root, "demo", self.review, "key")
 
-    def guided_worker(self, before=None):
+    def guided_worker(self, before=None, target="production"):
         self.submit()
         config = R.load_config(self.root,"demo")
-        plan = R.release_plan(self.root,"demo",self.review,config,"production",allow_refresh=True)
+        plan = R.release_plan(self.root,"demo",self.review,config,target,allow_refresh=True)
         state = dict(root=str(self.root), stream="demo", config=config, review_plan=plan,
                      state="preflight", token="req", cycle="cycle", attempt=1, calls=0,
                      fingerprint=R.fingerprint(self.root,"demo",config), artifacts=str(self.dest))
@@ -161,6 +161,33 @@ class Release(unittest.TestCase):
         rows = [self.result(x) for x in local["checks"]]
         self.receipts().publish(local["checks"], rows)
         R.write(self.tests/"state.json", dict(state="passed", fingerprint=self.fp(), results=rows))
+
+    def test_guided_feature_collects_only_missing_local_checks_without_release_credit(self):
+        self.setup_guided()
+        local = R.read(self.docs / "tests-input.json")
+        local["checks"].append(dict(id="deployment", kind="integration", reuse=False,
+                                    argv=[sys.executable, "-c", "raise SystemExit(1)"]))
+        R.write(self.docs / "tests-input.json", local)
+        self.plan["checks"].append("deployment")
+        self.plan.update(deployment_checks=["deployment"])
+        R.write(self.docs / "validation-plan.json", self.plan)
+        self.receipts().publish([self.check], [self.result(self.check)])
+        self.assertEqual(R.preflight(self.root, "demo", self.review)["refresh"], ["guard"])
+        state = self.guided_worker(target="feature")
+        self.assertEqual(state["state"], "feature-reviewed", state.get("reason"))
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(T.standalone_record(self.tests), {})
+        self.assertEqual(R.preflight(self.root, "demo", self.review, "production")["refresh"], ["deployment"])
+        for verdict in ("feature-reviewed", "incomplete"):
+            R.write(self.review / "state.json", dict(state, state=verdict))
+            status = F.G.snapshot(self.ctx, target="production")
+            self.assertEqual(status["state"], "blocked")
+            self.assertFalse(status["independent_review"])
+            self.assertEqual({r["id"]: r["status"] for r in status["checks"]},
+                             {"browser": "passed", "guard": "passed", "deployment": "deferred"}, status)
+        (self.root / state["checks"][0]["log"]).write_text("replaced")
+        status = F.G.snapshot(self.ctx, target="production")
+        self.assertEqual(next(r["status"] for r in status["checks"] if r["id"] == "browser"), "missing")
 
     def test_guided_passed_suite_refreshes_external_before_review(self):
         self.seed_passed_release()
@@ -678,6 +705,43 @@ class Release(unittest.TestCase):
         self.assertIn("symlink", R.preflight(self.root, "demo", self.review)["message"])
         proof.unlink()
         self.assertFalse(R.preflight(self.root, "demo", self.review)["ready"])
+
+    def test_timeout_needs_the_same_cases_and_a_live_full_input_receipt(self):
+        self.setup_guided()
+        note = "WebKit timed out during measurement. Keep this open."
+        gap = "Device coverage still missing."
+        self.plan["limitations"] = [note + " " + gap]
+        R.write(self.docs / "validation-plan.json", self.plan)
+        proof, _ = self.add_index()
+        old = self.root / "scratch/tests/0123456789ab/browser-1.log"
+        before = ("Running 2 tests using 1 worker\n  ✓  1 [webkit] › a.spec.ts:3:4 › login (1.2s)\n"
+                  "  ✘  2 [webkit] › b.spec.ts:7:2 › resize (30.1s)\n"
+                  "Test timeout of 30000ms exceeded.\n  1 failed\n  1 passed (30s)\n")
+        old.write_text(before)
+        os.utime(old, (100, 100))
+        digest = hashlib.sha256(old.read_bytes()).hexdigest()
+        with proof.open("a") as log:
+            print(f"|  \x600123456789ab/browser-1\x60 | timeout | \x60{digest}\x60 |", file=log)
+        record = dict(note=note, check="browser", failed_log=str(old.relative_to(self.root)))
+        R.write(proof.parent / "validation-history.json", dict(version=1, notes=[], playwright_timeouts=[record]))
+        def preview():
+            return F.G.assessment(self.root, "demo", self.tests)
+        self.assertEqual(preview()["limitations"], self.plan["limitations"])
+        good = before.split("Test timeout")[0].replace("✘", "✓") + "  2 passed (30s)\n"
+        for text in (good.replace("resize", "another"), good + "  1 skipped\n",
+                     good.replace("[webkit]", "[chromium]"), good.replace("2 passed", "1 passed"), good):
+            row = self.result(self.check)
+            (self.root / row["log"]).write_text(text)
+            row["sha256"] = hashlib.sha256(text.encode()).hexdigest()
+            self.receipts().publish([self.check], [row])
+            status = preview()
+            self.assertEqual(status["limitations"], [gap] if text == good else self.plan["limitations"])
+        self.assertEqual(status["history"], [note])
+        self.src.write_text("changed")
+        self.assertEqual(preview()["limitations"], self.plan["limitations"])
+        self.src.write_text("original\n")
+        self.receipts().invalidate("browser")
+        self.assertEqual(preview()["limitations"], self.plan["limitations"])
 
     def test_legacy_history_requires_exact_note_and_verified_linked_run(self):
         self.setup_guided(limitation=True)

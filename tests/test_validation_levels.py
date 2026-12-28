@@ -102,6 +102,37 @@ class Editing(unittest.TestCase):
         self.save()
         self.assertEqual(T.preview(self.ctx)["level"], "release")
 
+    def test_explicit_deployment_split_requires_fresh_commands_at_release(self):
+        self.plan.update(validation_scope="broad", broad_reason="Shared code needs all three feature checks.",
+                         deployment_checks=["provider"])
+        self.save()
+        preview = T.preview(self.ctx)
+        self.assertEqual(preview["deferred"], ["provider"])
+        self.assertEqual(preview["level"], "feature")
+        self.assertEqual(R.preflight(self.root, "demo", self.review)["refresh"], ["components", "grid", "profile"])
+        self.assertEqual(self.execute()["state"], "passed")
+        feature = R.preflight(self.root, "demo", self.review)
+        self.assertTrue(feature["ready"], feature)
+        self.assertEqual(feature["refresh"], [])
+        self.assertEqual(feature["run"], ["browser"])
+        self.assertEqual(feature["plan"]["deferred_deployment"], ["provider"])
+        self.assertEqual(len(feature["plan"]["logs"]), 3)
+        self.assertEqual(R.preflight(self.root, "demo", self.review, "production")["refresh"], ["provider"])
+        for args in (dict(priority="release"), dict(priority="post-merge"), dict(fresh=True)):
+            self.assertIn("provider", T.preview(self.ctx, **args)["run"])
+        R.write(self.review / "state.json", dict(state="verified", review_plan=feature["plan"]))
+        with self.assertRaisesRegex(RuntimeError, "cannot approve"):
+            fixtures.F.G.evaluate(self.ctx, target="production")
+        self.project.src.write_text("new version")
+        self.assertEqual(R.preflight(self.root, "demo", self.review, "feature")["refresh"], ["components", "grid", "profile"])
+
+    def test_cannot_defer_independent_or_reusable_checks(self):
+        self.plan["checks"].append("browser")
+        for name in ("browser", "components", "unknown"):
+            self.plan.update(deployment_checks=[name])
+            self.save()
+            self.assertFalse(R.preflight(self.root, "demo", self.review, "feature")["ready"])
+
     def test_review_command_is_explicit_and_validated(self):
         self.mapped()
         self.plan["checks"].append("browser")

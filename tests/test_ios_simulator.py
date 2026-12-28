@@ -1,11 +1,13 @@
 """Simulator admission, scope and cleanup without real Docker or Apple devices."""
 import json
+import queue
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 import repo_ios_simulator as ios
 import repo_evidence as evidence
+from repo_ios_observations import observations
 
 
 class IOSChecks(unittest.TestCase):
@@ -101,3 +103,17 @@ class IOSChecks(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "boot failure"):
                 ios.exercise(self.root, "tengays", self.profile)
             self.assertEqual([c.args for c in call.call_args_list[-2:]], [("shutdown", clone), ("delete", clone)])
+
+
+class SupplementalProbe(unittest.TestCase):
+    def test_only_changes_count_and_repeat_reports_cannot_extend_wait(self):
+        reports = queue.Queue()
+        for index, width in enumerate([402, 402, 874, 874, 402]):
+            reports.put(dict(event="grid", time=index, width=width, error=index == 3))
+        reports.put(dict(event="done"))
+        self.assertEqual([s.get("time") for s in observations(reports)], [0, 2, 3, 4, None])
+        for t in range(20):
+            reports.put(dict(event="grid", time=t, width=402))
+        clock = iter(range(100))
+        self.assertEqual(len(list(observations(reports, timeout=10, idle=4, clock=lambda: next(clock)))), 1)
+        self.assertGreater(reports.qsize(), 10)

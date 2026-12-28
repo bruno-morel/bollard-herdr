@@ -89,7 +89,7 @@ def select(api, ctx, config, requested="auto", priority=None, fresh=False):
     plan = {}
     try:
         gate, _ = api.completion_gate(stream, review, root)
-        plan = gate.assessment(root, stream)
+        plan = gate.assessment(root, stream, ctx[2])
         info["limitations"] = plan.get("limitations", [])
     except (OSError, RuntimeError, ValueError) as exc:
         info["assessment_error"] = str(exc)
@@ -108,6 +108,20 @@ def select(api, ctx, config, requested="auto", priority=None, fresh=False):
         info["reason"] = "Full suite for high risk or unknown base. " + impact["reason"]
         return config, info
     level = requested
+    staged = bool(plan.get("deployment_checks"))
+    if staged and level in ("auto", "feature"):
+        # Defer only explicitly identified, fresh-only standalone commands.
+        # Keep even the simulator and other fresh checks in this broad pass.
+        gate.coverage(root, stream, plan, api.load_config(root, stream))
+        chosen = [dict(c, parallel_group=None) for c in config["checks"]
+                  if c["id"] not in plan["deployment_checks"]]
+        if not chosen:
+            raise RuntimeError("No standalone feature checks. Use work review --preflight.")
+        info.update(level="feature", reason="Deployment checks deferred to explicit release validation")
+        return dict(config, checks=chosen, _editing_scope=dict(
+            level="feature", inputs={}, policy=evidence.digest(api.read(
+                api.safe(root, f"docs/handoffs/{stream}/validation-plan.json"))),
+            base=impact.get("base"), production_age=True)), info
     if level == "auto":
         if plan.get("validation_scope") == "broad":
             info["reason"] = plan["broad_reason"]
