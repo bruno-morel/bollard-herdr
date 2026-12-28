@@ -130,6 +130,56 @@ class Release(unittest.TestCase):
             R.worker(self.review, "req")
         return R.read(self.review/"state.json")
 
+    def test_unchanged_receipts_expire_from_original_run_and_production_stays_strict(self):
+        cache = self.receipts()
+        row = self.result(self.check)
+        cache.publish([self.check], [row])
+        start = cache.rows["browser"]["at"]
+        def eligible(target):
+            return R.review_receipts(self.tests, self.root, "demo", cache.fp, False, None,
+                                     target=target).candidate(self.check) is not None
+        with patch.object(E.time, "time", return_value=start + 6*3600):
+            self.assertTrue(eligible("production"))
+            cache.publish([self.check], [row])
+        with patch.object(E.time, "time", return_value=start + 6*3600 + 1):
+            self.assertFalse(eligible("production"))
+            self.assertFalse(eligible(None))
+        with patch.object(E.time, "time", return_value=start + 72*3600):
+            self.assertTrue(eligible(R.demo.DEMO))
+            self.assertIsNotNone(cache.candidate(self.check))
+            self.assertIsNone(cache.candidate(dict(self.check, reuse=False)))
+        for when in (start - 1, start + 72*3600 + 1):
+            with patch.object(E.time, "time", return_value=when):
+                self.assertFalse(eligible(R.demo.DEMO))
+                self.assertIsNone(cache.candidate(self.check))
+
+    def seed_passed_release(self, *, fail=False):
+        self.setup_guided(fail=fail)
+        local, _ = T.config(self.root, "demo")
+        local["checks"][0]["reuse"] = False
+        R.write(self.docs/"tests-input.json", local)
+        rows = [self.result(x) for x in local["checks"]]
+        self.receipts().publish(local["checks"], rows)
+        R.write(self.tests/"state.json", dict(state="passed", fingerprint=self.fp(), results=rows))
+
+    def test_guided_passed_suite_refreshes_external_before_review(self):
+        self.seed_passed_release()
+        preview = R.preflight(self.root, "demo", self.review, "production")
+        self.assertEqual(preview["refresh"], ["guard"], preview)
+        state = self.guided_worker()
+        self.assertEqual(state["state"], "verified", state["reason"])
+        rows = R.read(self.tests/"state.json")["results"]
+        self.assertEqual([bool(x.get("reused_from")) for x in rows], [False, True])
+        self.assertIn("release guard", (self.root/rows[0]["log"]).read_text())
+        self.assertIn("reused_from", state["checks"][0])
+
+    def test_guided_external_failure_cannot_use_old_green_suite(self):
+        self.seed_passed_release(fail=True)
+        state = self.guided_worker()
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(state["calls"], 0)
+        self.assertEqual(R.read(self.tests/"state.json")["state"], "failed")
+
     def test_guided_refreshes_standalone_and_distinguishes_source_from_release(self):
         self.setup_guided(limitation=True)
         state = self.guided_worker()

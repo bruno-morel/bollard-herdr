@@ -18,7 +18,8 @@ ORIGINAL_HANDOFF = frozenset((
     "review-input.json", "tests-input.json",
 ))
 HANDOFF = ORIGINAL_HANDOFF | {"brief.md", "decisions.md", "references.md"}
-AGE_LIMIT = 6 * 3600
+AGE_LIMIT = 72 * 3600
+PRODUCTION_AGE_LIMIT = 6 * 3600
 
 
 def metadata(rel, stream, *, legacy=False):
@@ -108,10 +109,11 @@ def reusable(row):
 class Receipts:
     """Only the latest attempt per ID can be reused. Workers are mutually exclusive."""
 
-    def __init__(self, runtime, root, fp, fresh, safe, *, compatible=None):
+    def __init__(self, runtime, root, fp, fresh, safe, *, compatible=None, max_age=AGE_LIMIT):
         self.file = runtime / "check-receipts.json"
         self.root, self.fp, self.fresh, self.safe = root, fp, fresh, safe
         self.compatible = compatible
+        self.max_age = max_age
         try:
             rows = json.loads(self.file.read_text())
             self.rows = rows if isinstance(rows, dict) else {}
@@ -133,7 +135,7 @@ class Receipts:
             return None
         try:
             record = self.rows[ident]
-            if not 0 <= time.time()-record["at"] <= AGE_LIMIT:
+            if not 0 <= time.time()-record["at"] <= self.max_age:
                 return None
             if record["key"] != self.key(check):
                 if not self.compatible or sensitive(check):
@@ -189,8 +191,13 @@ class Receipts:
                 continue
             if (check["id"], check["argv"], check["kind"]) != (row.get("id"), row.get("argv"), row.get("kind")):
                 continue
-            self.rows[check["id"]] = dict(key=self.key(check), at=time.time(),
-                                         result={k:v for k,v in row.items() if k != "tail"})
+            key = self.key(check)
+            result = {k:v for k,v in row.items() if k != "tail"}
+            # Final publication must not renew an earlier checkpoint.
+            old = self.rows.get(check["id"])
+            if isinstance(old, dict) and old.get("key") == key and old.get("result") == result:
+                continue
+            self.rows[check["id"]] = dict(key=key, at=time.time(), result=result)
         if self.rows:
             self.file.parent.mkdir(parents=True, exist_ok=True)
             write_json(self.file, dict(list(self.rows.items())[-32:]))

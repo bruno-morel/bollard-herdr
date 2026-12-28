@@ -331,11 +331,15 @@ def prior_test_head(state):
         return (state.get('fingerprint') or {}).get('head')
     return state.get('legacy_test_head')
 
-def review_receipts(tests,root,stream,test_fp,fresh,head):
+def review_age(target):
+    # Only a resolved, host-authorized demo plan gets the longer review window.
+    return E.AGE_LIMIT if target==demo.DEMO else E.PRODUCTION_AGE_LIMIT
+
+def review_receipts(tests,root,stream,test_fp,fresh,head,*,target=None):
     compatible=None
     if head and not fresh:
         compatible=E.compatible_source(root,stream,git,head,test_fp['source'])
-    return E.Receipts(tests,root,test_fp,fresh,safe,compatible=compatible)
+    return E.Receipts(tests,root,test_fp,fresh,safe,compatible=compatible,max_age=review_age(target))
 
 def preflight(root,stream,runtime,target=None):
     """Pure preview. No locks, credentials, agents, checks or receipt updates."""
@@ -345,7 +349,14 @@ def preflight(root,stream,runtime,target=None):
         fp=fingerprint(root,stream,c)
         tests=runtime.parents[2]/'tests'/runtime.parent.name/stream
         previous=read(runtime/'state.json',{})
-        cache=review_receipts(tests,root,stream,fingerprint(root,stream,c,tests=True),False,prior_test_head(previous))
+        try:
+            plan=release_plan(root,stream,runtime,c,target,allow_refresh=True)
+        except (RuntimeError,OSError,ValueError) as e:
+            # Still show a conservative schedule if release evidence is missing.
+            preview.update(ready=False,message=str(e))
+            plan={}
+        cache=review_receipts(tests,root,stream,fingerprint(root,stream,c,tests=True),False,
+                              prior_test_head(previous),target=plan.get('target'))
         reuse=[]; run_checks=[]
         for check_def in c['checks']:
             (reuse if cache.candidate(check_def) else run_checks).append(check_def['id'])
@@ -359,7 +370,7 @@ def preflight(root,stream,runtime,target=None):
                        prior_state=previous.get('state','not-reviewed'),prior_unresolved=unresolved,
                        prior_coverage=criterion_coverage(c,prior) if prior else None,
                        report=previous.get('report'))
-        plan=release_plan(root,stream,runtime,c,target,allow_refresh=True)
+        if 'message' in preview: return preview
         warnings=[]
         refresh=plan.get('refresh')
         if refresh:
@@ -704,7 +715,8 @@ def worker(runtime,token):
             test_fp=fingerprint(root,stream,c,tests=True)
             s['test_fingerprint']=test_fp
             marker=recovery.arm(runtime,s,test_fp)
-            receipts=review_receipts(tests,root,stream,test_fp,s.get('fresh',False),s.get('legacy_test_head'))
+            receipts=review_receipts(tests,root,stream,test_fp,s.get('fresh',False),s.get('legacy_test_head'),
+                                     target=target)
             def progress(active,waiting):
                 if waiting:return
                 phase=f"Checks · {len(evidence)}/{len(c['checks'])} complete" + (' · '+', '.join(active) if active else '')

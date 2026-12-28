@@ -301,6 +301,27 @@ class Completion(unittest.TestCase):
         C.R.write(path, pin)
         return config, path
 
+    def test_only_bound_demo_preflight_can_reuse_day_old_review_evidence(self):
+        config, path = self.prepare_demo()
+        log = self.root/"scratch/tests/check.log"
+        log.parent.mkdir()
+        log.write_bytes(self.log.read_bytes())
+        fp = C.R.fingerprint(self.root, "demo", config, tests=True)
+        cache = C.R.E.Receipts(self.runtime, self.root, fp, False, C.R.safe)
+        row = dict(self.row, kind="e2e", log="scratch/tests/check.log")
+        cache.publish([self.config["checks"][0]], [row])
+        def preview(target=None):
+            return C.R.preflight(self.root, "demo", self.review, target)
+        with patch.object(C.R.E.time, "time", return_value=cache.rows["browser"]["at"] + 86400):
+            for target in (None, C.demo.DEMO):
+                result = preview(target)
+                self.assertTrue(result["ready"], result)
+                self.assertEqual(result["reuse"], ["browser"])
+            self.assertEqual(preview("production")["reuse"], [])
+            path.unlink()
+            self.assertEqual(preview()["reuse"], [])
+            self.assertFalse(preview(C.demo.DEMO)["ready"])
+
     def test_host_decision_keeps_unaccepted_parts_and_never_applies_to_production(self):
         config, path = self.prepare_demo()
         self.assertEqual(C.T.config(self.root, "demo")[0]["checks"], config["checks"])

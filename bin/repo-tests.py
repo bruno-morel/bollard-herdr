@@ -311,7 +311,8 @@ def collect_for_review(ctx,review_token,request,fresh,notify):
         if fp!=request['inputs']: fail('Standalone inputs changed before collection')
         s=dict(state='queued',token=uuid.uuid4().hex[:12],fresh=fresh,stream=stream,root=str(root),
                head=R.git(root,'rev-parse','HEAD'),fingerprint=fp,config=c,config_path=path,
-               results=[],heartbeat=time.time(),started=R.now(),review_token=review_token)
+               results=[],heartbeat=time.time(),started=R.now(),review_token=review_token,
+               review_target=job['review_plan'].get('target'))
         R.write(runtime/'state.json',s)
         run_checks(ctx,s,owner=notify)
         return s
@@ -343,7 +344,8 @@ def run_checks(ctx,s,owner=None,*,load_env=False):
             os.environ.update({k:v for k,v in values.items() if isinstance(v,str)})
         s.update(state='running',message='Running configured checks. No Claude usage.');tick()
         marker=recovery.arm(runtime,s,s['fingerprint'])
-        receipts=R.E.Receipts(runtime,root,s['fingerprint'],s.get('fresh',False),R.safe)
+        age=R.review_age(s.get('review_target')) if s.get('review_token') else R.E.AGE_LIMIT
+        receipts=R.E.Receipts(runtime,root,s['fingerprint'],s.get('fresh',False),R.safe,max_age=age)
         def progress(active,waiting):
             s.update(current=active[0] if active else None,current_ids=active)
             if waiting:return

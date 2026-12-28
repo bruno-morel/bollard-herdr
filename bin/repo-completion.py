@@ -206,14 +206,26 @@ def coverage(root, stream, plan, review_config):
     return standalone, supplemental
 
 
-def refresh_request(ctx, plan, standalone, state):
+def refresh_request(ctx, plan, standalone, state, extra, target):
     """Describe one finite collection. Never repair or rewrite an old log."""
     root, stream, runtime, _, _, _ = ctx
     if state["state"] not in ("not-run", "stale", "passed"):
         return None
     rows = state.get("results", [])
+    checks = standalone["checks"]
+    fp = T.fingerprint(root, stream, standalone)
+    cache = R.E.Receipts(runtime, root, fp, False, R.safe, max_age=R.review_age(target))
+    # Retain only the digest, not a second copy of every log in the suite.
+    reusable = {}
+    for check in checks:
+        candidate = cache.candidate(check)
+        if candidate:
+            reusable[check["id"]] = candidate[0]["sha256"]
     if state["state"] == "passed" and all(R.safe(root, row.get("log")).exists() for row in rows):
-        return None
+        # A green suite alone cannot vouch for fresh-only or expired checks.
+        validate_evidence(root, {"checks": extra}, state, standalone, rows, "passed")
+        if all(reusable.get(row["id"]) == row["sha256"] for row in rows if row["id"] in extra):
+            return None
     previous = R.read(runtime / "state.json", {})
     if previous and previous.get("state") != "passed":
         fail(f"Previous standalone run was {previous.get('state')}. Inspect work tests status {stream} before retrying.")
@@ -227,15 +239,12 @@ def refresh_request(ctx, plan, standalone, state):
                 R.packet_builder.checked_bytes(log, row.get("sha256"))
             except RuntimeError:
                 fail("Changed evidence log: " + str(row.get("id")) + ". Inspect work tests status " + stream)
-    checks = standalone["checks"]
     unselected = [x["id"] for x in checks if x["id"] not in plan["checks"] and x["id"] != R.ios.CHECK]
     if unselected:
         fail("Standalone suite includes unselected checks: " + ", ".join(unselected)
              + f". Inspect work tests status {stream} before running the suite explicitly.")
-    fp = T.fingerprint(root, stream, standalone)
-    cache = R.E.Receipts(runtime, root, fp, False, R.safe)
     return dict(inputs=fp, previous=R.E.digest(previous),
-                run=[x["id"] for x in checks if not cache.candidate(x)],
+                run=[x["id"] for x in checks if x["id"] not in reusable],
                 budget=sum(x.get("timeout", 120) for x in checks))
 
 
@@ -260,7 +269,7 @@ def review_plan(ctx, config, plan=None, target=None, *, allow_refresh=False):
         # Only an explicit review or its preview can schedule this. A status
         # check, completion or verdict recheck must require the actual logs.
         if allow_refresh:
-            request = refresh_request(ctx, plan, standalone, state)
+            request = refresh_request(ctx, plan, standalone, state, extra, result.get("target"))
             if request:
                 return dict(result, refresh=request)
         try:

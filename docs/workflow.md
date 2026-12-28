@@ -108,7 +108,10 @@ scope against `review-input.json`. An incomplete review remains visible in
 Tests and Review share recent passing checks in the same stream. Keep the same
 check ID, kind, arguments, working directory and timeout in both input files.
 A matching result needs an intact, hash-verified log and matching project and
-saved Work environment inputs. Reuse lasts six hours from the original run.
+saved Work environment inputs. Tests and host-authorized protected demo reviews
+can reuse a pass for 72 hours from its original run. Production reviews and
+reviews without a demo authorization keep the six-hour limit. The same limit
+applies to the standalone checks collected for each review.
 Review copies the log into its own evidence directory and records its origin.
 A retry runs the missing, changed or failed checks. An older pass cannot
 replace a failed attempt. Existing pre-upgrade runs keep their original
@@ -119,12 +122,14 @@ invalidate ordinary application tests. Git inventory and handoff checks also
 track the exact checkout. Source, fixtures, lockfiles and other documentation
 remain in scope. A change to acceptance still needs a new independent verdict.
 For older receipts, review can reuse a passing command only when it can prove
-the original inputs still match. Reuse never extends the six-hour lifetime.
+the original inputs still match. Copying a log never resets its lifetime.
 The automatic workflow stops if a repair repeats an earlier candidate and
 remains bounded at four rounds. Explicit follow-ups remain available.
 
 Use `"reuse": false` on a check that reads changing services, uses hidden inputs
-or prepares state needed by a later check. Use `work tests run my-feature --fresh`
+or prepares state needed by a later check. A new review refreshes these checks
+even if the last standalone suite passed. Reading status or checking a verdict
+does not launch them. Use `work tests run my-feature --fresh`
 or `work review my-feature --fresh` for an intentional full rerun. Include
 required evidence in check output so the reviewer can read it without access
 to unrelated scratch files.
@@ -137,7 +142,7 @@ iPad or PWA. A documentation-only plan skips detection. Select a tenant
 explicitly with `"ios_simulator": "tengays"`, `"tenhumans"` or `"tenlez"`
 in the validation plan. The serial controller check has a separate five-minute
 budget. It keeps all eight project check slots and uses the same host lock,
-source checks, six-hour reuse window and log verification as other checks.
+source checks, target-specific reuse window and log verification as other checks.
 Preflight and status never boot a simulator. Studio accepts the same
 `tests`, `review` and `complete` commands as Work.
 
