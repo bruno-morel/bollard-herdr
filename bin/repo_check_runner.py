@@ -125,7 +125,8 @@ def has_room(pair):
 
 
 def run(root, checks, receipts, artifacts, results, execute, progress, tick, *, review,
-        stream=None, priority="normal", on_queue=None, validate=None, checkpoint=None):
+        stream=None, priority="normal", on_queue=None, validate=None, checkpoint=None,
+        stop_on_failure=False):
     """Schedule at most two misses. Drain both before passing a barrier."""
     rows = {}
     waits = 0
@@ -238,5 +239,9 @@ def run(root, checks, receipts, artifacts, results, execute, progress, tick, *, 
                         if rows[i].get("runner_error"):
                             raise RuntimeError(rows[i]["runner_error"])
             progress([], False)
+            # Review-owned prerequisites cannot reach the reviewer after a
+            # failure. Finish the admitted pair and leave later receipts alone.
+            if stop_on_failure and any(rows[i]["exit_code"] for i in batch_ids):
+                return
     if len(rows) != len(checks):
         raise RuntimeError("Missing check results")

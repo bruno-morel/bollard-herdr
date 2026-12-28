@@ -97,8 +97,11 @@ previous run without editing the staged plan. Create a Git-visible
 `reviews/validation-history.json` in the handoff with `version` set to 1
 and `notes` containing the exact historical strings from `limitations`.
 Each matched note must begin with `Run` and the 12-character run ID and
-have a hash-verified log in a linked report. An edited limitation remains
-open. Independent review covers the declaration and linked evidence.
+have a hash-verified log in a linked report. A complete declared note can
+precede additional sentences. The remaining text stays open. An older
+pre-fix Safari timeout appended to a declared note also needs its own
+run ID and the matching simulator no-result log to count as history.
+Independent review covers the declaration and linked evidence.
 
 When a Studio-generated handoff contains outdated acceptance criteria, preserve
 any custom notes, run `studio handoff build my-feature` and check the updated
@@ -118,11 +121,15 @@ replace a failed attempt. Existing pre-upgrade runs keep their original
 freshness rules until a new run records per-check evidence.
 
 Editing this stream's brief, decisions, references, criteria or validation plan does not
-invalidate ordinary application tests. Git inventory and handoff checks also
-track the exact checkout. Source, fixtures, lockfiles and other documentation
+invalidate ordinary application tests. Staging or committing unchanged file
+contents and executable bits preserves those checks. Git inventory and handoff
+checks still track the exact checkout. Source, fixtures, lockfiles and other documentation
 remain in scope. A change to acceptance still needs a new independent verdict.
 For older receipts, review can reuse a passing command only when it can prove
 the original inputs still match. Copying a log never resets its lifetime.
+If a prerequisite fails during a review, the current pair finishes and
+matching passes are saved. Later prerequisites remain unrun and no reviewer
+is called. Explicit standalone test runs still collect the full configured suite.
 The automatic workflow stops if a repair repeats an earlier candidate and
 remains bounded at four rounds. Explicit follow-ups remain available.
 

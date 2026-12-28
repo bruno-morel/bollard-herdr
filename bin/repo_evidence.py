@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import time
 
 from repo_state import write_json
@@ -60,6 +61,95 @@ def source_hash(root, stream, common):
     return hashlib.sha256(json.dumps(seed, sort_keys=True).encode())
 
 
+def hash_index(h, entries):
+    for entry in sorted(entries.values()):
+        h.update(b"INDEX" + entry + b"\0")
+    return h.hexdigest()
+
+
+def worktree_entry(path, name, st, fmt, *, capture=None):
+    """Form an in-memory blob entry without running Git filters or writing objects."""
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("Unsupported file or symlink in test inputs: " + os.fsdecode(name))
+    if fmt not in ("sha1", "sha256"):
+        raise RuntimeError("Unsupported Git object format")
+    blob = hashlib.new(fmt, usedforsecurity=False)
+    blob.update(b"blob %d\0" % st.st_size)
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            blob.update(chunk)
+            if capture is not None:
+                capture.extend(chunk)
+        after = os.fstat(f.fileno())
+    if (st.st_size, st.st_mtime_ns, st.st_ino, st.st_mode) != (
+            after.st_size, after.st_mtime_ns, after.st_ino, after.st_mode):
+        raise RuntimeError("Source changed while checking freshness")
+    mode = b"100755" if st.st_mode & stat.S_IXUSR else b"100644"
+    return mode + b" " + blob.hexdigest().encode() + b" 0\t" + name
+
+
+def before_staging(root, stream, git, safe, current):
+    """Rebuild old mixed index/working-tree inputs for a just-committed edit.
+
+    File times only order a bounded set of possible staging boundaries. A hit
+    requires the entire old index, working bytes, modes, environment and command
+    to reproduce the saved key. Any uncertainty leaves a cache miss.
+    """
+    try:
+        common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        seed = source_hash(root, stream, common)
+        head = git(root, "rev-parse", "HEAD")
+        entries = {}
+        for entry in git(root, "ls-tree", "-rz", head, raw=True).split(b"\0"):
+            if not entry:
+                continue
+            meta, name = entry.split(b"\t", 1)
+            mode, kind, oid = meta.split()
+            rel = os.fsdecode(name)
+            if rel.startswith(("scratch/", f"docs/handoffs/{stream}/reviews/")) or metadata(rel, stream):
+                continue
+            if kind != b"blob":
+                return ()
+            entries[name] = mode + b" " + oid + b" 0\t" + name
+        if hash_index(seed.copy(), entries) != current:
+            return ()
+        diff = git(root, "diff", "--raw", "-z", "--no-abbrev", "--no-renames",
+                   "--no-ext-diff", head+"^", head, "--", raw=True).split(b"\0")
+        changes = []
+        for meta, name in zip(diff[::2], diff[1::2]):
+            if name not in entries:
+                continue
+            old, new, oid, _, status = meta[1:].split()
+            if status not in (b"M", b"A") or new not in (b"100644", b"100755"):
+                continue
+            path = safe(root, os.fsdecode(name))
+            st = path.lstat()
+            changes.append((st.st_mtime_ns, name, old, oid, path, st))
+        sources = []
+        overlay = {}
+        remaining = 8_000_000
+        for _, name, mode, oid, path, st in sorted(changes, reverse=True)[:32]:
+            remaining -= st.st_size
+            contents = bytearray(str(stat.S_IMODE(st.st_mode)).encode())
+            fmt = "sha1" if len(head) == 40 else "sha256"
+            if remaining < 0 or worktree_entry(path, name, st, fmt, capture=contents) != entries[name]:
+                break
+            if mode == b"000000":
+                del entries[name]
+            else:
+                entries[name] = mode + b" " + oid + b" 0\t" + name
+            overlay[name] = contents
+            h = seed.copy()
+            hash_index(h, entries)
+            for key in sorted(overlay):
+                h.update(b"WORKTREE" + key + b"\0")
+                h.update(overlay[key])
+            sources.append(h.hexdigest())
+        return sources
+    except (RuntimeError, OSError, ValueError, KeyError):
+        return ()
+
+
 def compatible_source(root, stream, git, head, current):
     """Reconstruct a clean v1 index, never infer its contents from a list of edited paths."""
     if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
@@ -109,10 +199,13 @@ def reusable(row):
 class Receipts:
     """Only the latest attempt per ID can be reused. Workers are mutually exclusive."""
 
-    def __init__(self, runtime, root, fp, fresh, safe, *, compatible=None, max_age=AGE_LIMIT):
+    def __init__(self, runtime, root, fp, fresh, safe, *, compatible=None, max_age=AGE_LIMIT,
+                 prior_sources=None):
         self.file = runtime / "check-receipts.json"
         self.root, self.fp, self.fresh, self.safe = root, fp, fresh, safe
         self.compatible = compatible
+        self.prior_sources = prior_sources
+        self.previous = None
         self.max_age = max_age
         try:
             rows = json.loads(self.file.read_text())
@@ -138,10 +231,14 @@ class Receipts:
             if not 0 <= time.time()-record["at"] <= self.max_age:
                 return None
             if record["key"] != self.key(check):
-                if not self.compatible or sensitive(check):
+                if sensitive(check):
                     return None
-                previous = test_inputs(self.compatible, [check], None, legacy=True)
-                if record["key"] != digest([previous["inputs"][ident], command(check)]):
+                if self.previous is None:
+                    self.previous = list(self.prior_sources() if self.prior_sources else ())
+                    if self.compatible:
+                        self.previous.append(self.compatible)
+                if not any(record["key"] == digest([test_inputs(source, [check], None)["inputs"][ident],
+                                                     command(check)]) for source in self.previous):
                     return None
             row = record["result"]
             if (row["id"] != ident or row["argv"] != check["argv"] or row["kind"] != check["kind"]

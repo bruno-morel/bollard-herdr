@@ -150,7 +150,7 @@ def load_config(root,stream,base=None):
 def excluded(rel,stream):
     return rel.startswith('scratch/') or rel.startswith('docs/handoffs/'+stream+'/reviews/')
 
-def fingerprint(root,stream,c,*,tests=False,legacy=False):
+def fingerprint(root,stream,c,*,tests=False,legacy=False,index_bound=False):
     """Use Git's stored object IDs for clean files; hash only dirty/untracked bytes.
 
     This is freshness bookkeeping, not a model context payload. Evidence reads
@@ -169,19 +169,35 @@ def fingerprint(root,stream,c,*,tests=False,legacy=False):
         seed=['git-source-v2',head,base,merge,c]
         h=hashlib.sha256(json.dumps(seed,sort_keys=True).encode())
     entries=git(root,'ls-files','--stage','-z',raw=True).split(b'\0')
+    # Ordinary tests observe the files on disk. Substitute dirty entries with
+    # their would-be Git records before sorting, including additions/deletions.
+    # Reviews, inventory checks and the old receipt format retain the index.
+    content_only=tests and not legacy and not index_bound
+    index={}
     for entry in sorted(x for x in entries if x):
         meta,name=entry.split(b'\t',1)
         if excluded(os.fsdecode(name),stream): continue
         if meta.startswith(b'160000 '): fail('submodule-aware reviews are not supported yet; review is incomplete')
         if tests and E.metadata(os.fsdecode(name),stream,legacy=legacy): continue
-        h.update(b'INDEX'+entry+b'\0')
+        if content_only: index[name]=entry
+        else: h.update(b'INDEX'+entry+b'\0')
     dirty=git(root,'diff','--no-ext-diff','--no-textconv','--name-only','-z','--',raw=True)
     untracked=git(root,'ls-files','--others','--exclude-standard','-z',raw=True)
-    for name in sorted(set((dirty+untracked).split(b'\0'))-{b''}):
+    changed=sorted(set((dirty+untracked).split(b'\0'))-{b''})
+    if content_only and changed:
+        fmt=git(root,'rev-parse','--show-object-format')
+    for name in changed:
         rel=os.fsdecode(name)
         if excluded(rel,stream) or (tests and E.metadata(rel,stream,legacy=legacy)): continue
         if Path(rel).parent!=Path('.'): safe(root,str(Path(rel).parent))
-        p=root/rel;h.update(b'WORKTREE'+name+b'\0')
+        p=root/rel
+        if content_only:
+            index.pop(name,None)
+            try: st=p.lstat()
+            except FileNotFoundError: continue
+            index[name]=E.worktree_entry(p,name,st,fmt)
+            continue
+        h.update(b'WORKTREE'+name+b'\0')
         try: st=p.lstat()
         except FileNotFoundError: h.update(b'DELETED');continue
         if stat.S_ISLNK(st.st_mode): h.update(b'LINK'+os.fsencode(os.readlink(p)));continue
@@ -193,6 +209,7 @@ def fingerprint(root,stream,c,*,tests=False,legacy=False):
         if (st.st_size,st.st_mtime_ns,st.st_ino)!=(after.st_size,after.st_mtime_ns,after.st_ino):
             fail('source changed while checking freshness; try again')
     if tests:
+        if content_only: E.hash_index(h,index)
         exact=None
         if any(E.sensitive(x,legacy=legacy) for x in c['checks']):
             exact=fingerprint(root,stream,{'base':'HEAD'})['digest']
@@ -335,11 +352,13 @@ def review_age(target):
     # Only a resolved, host-authorized demo plan gets the longer review window.
     return E.AGE_LIMIT if target==demo.DEMO else E.PRODUCTION_AGE_LIMIT
 
-def review_receipts(tests,root,stream,test_fp,fresh,head,*,target=None):
+def review_receipts(tests,root,stream,test_fp,fresh,head,*,target=None,standalone=False):
     compatible=None
     if head and not fresh:
         compatible=E.compatible_source(root,stream,git,head,test_fp['source'])
-    return E.Receipts(tests,root,test_fp,fresh,safe,compatible=compatible,max_age=review_age(target))
+    return E.Receipts(tests,root,test_fp,fresh,safe,compatible=compatible,
+                      max_age=E.AGE_LIMIT if standalone else review_age(target),
+                      prior_sources=lambda: E.before_staging(root,stream,git,safe,test_fp['source']))
 
 def preflight(root,stream,runtime,target=None):
     """Pure preview. No locks, credentials, agents, checks or receipt updates."""
@@ -810,6 +829,8 @@ def worker(runtime,token):
         if target==demo.DEMO:
             lines+=['## Protected TenGays demo only','', 'Accepted for this demo and still unverified on hardware. Production checks remain required.','']
             lines+=['- '+gap for gap in plan['accepted_device_limits']]+['', 'Decision record: '+plan['acceptance_record'],'']
+        elif target=='production':
+            lines+=['## Production review','', 'Full production requirements apply. No demo exemptions apply.','']
         coverage=criterion_coverage(c,result)
         if state=='incomplete' and result and reason==incomplete_reason(c,result):
             for key,label in [('failed','Failed criteria'),('unverified','Unverified criteria')]:

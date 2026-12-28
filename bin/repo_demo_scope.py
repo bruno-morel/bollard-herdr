@@ -69,6 +69,15 @@ def scope(api, ctx, config, plan, target=None):
 
 
 def rules(plan):
+    if plan.get("target") == "production":
+        return """
+Full production review. No demo exemptions apply. Earlier decisions, reports and
+previous_review are historical context only. Retain outstanding findings and
+reassess every requirement against current evidence. For iPhone installation and
+installed storage separation, require actual device evidence whenever in scope.
+Simulator or browser results cannot establish either. Report any missing proof
+as unverified, even if a previous demo explicitly accepted that limitation.
+"""
     if plan.get("target") != DEMO:
         return ""
     return """

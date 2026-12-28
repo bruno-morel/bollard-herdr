@@ -255,6 +255,9 @@ class Release(unittest.TestCase):
         self.assertEqual(state["calls"],0)
         self.assertEqual(self.prompts,[])
         self.assertEqual(R.read(self.tests/"state.json")["state"],"failed")
+        run = R.read(self.tests/"state.json")
+        self.assertEqual([x["id"] for x in run["results"]], ["guard"])
+        self.assertIn("1 unrun", run["message"])
         self.assertFalse(R.preflight(self.root,"demo",self.review)["ready"])
 
     def test_changed_queue_does_not_overwrite_another_worker(self):
@@ -320,6 +323,83 @@ class Release(unittest.TestCase):
         self.assertNotEqual(self.fp(), before)
         self.git("add", "app")
         self.assertNotEqual(self.fp(), before)
+
+    def test_stage_and_commit_keep_only_content_based_passes(self):
+        inventory = dict(id="git", kind="static", argv=["git", "diff", "--check"])
+        checks = [self.check, inventory]
+        R.write(self.docs/"tests-input.json", dict(version=1, checks=checks))
+        self.src.write_bytes(b"before staging\n")
+        added = self.root/"a file\nwith space"
+        added.write_bytes(b"\x00binary")
+        added.chmod(0o755)
+        cache = self.receipts()
+        cache.publish(checks, [self.result(x) for x in checks])
+        strict = R.fingerprint(self.root, "demo", self.config)
+        for action in (lambda: self.git("add", "app"), self.commit):
+            action()
+            current = self.receipts()
+            self.assertEqual(current.fp["source"], cache.fp["source"])
+            self.assertIsNotNone(current.candidate(self.check))
+            self.assertIsNone(current.candidate(inventory))
+            self.assertNotEqual(strict, R.fingerprint(self.root, "demo", self.config))
+        added.chmod(0o644)
+        self.assertIsNone(self.receipts().candidate(self.check))
+        added.unlink()
+        deletion = self.fp()["source"]
+        self.assertNotEqual(deletion, cache.fp["source"])
+        self.git("add", "-u")
+        self.assertEqual(deletion, self.fp()["source"])
+        self.src.write_text("another change")
+        self.assertNotEqual(deletion, self.fp()["source"])
+
+    def test_identical_worktree_with_partially_staged_edits(self):
+        self.src.write_text("intermediate")
+        self.git("add", "app")
+        self.src.write_text("final")
+        before = self.fp()
+        self.git("add", "app")
+        self.assertEqual(before, self.fp())
+        self.src.write_text("changed")
+        self.assertNotEqual(before, self.fp())
+        self.src.unlink()
+        self.src.symlink_to("../outside")
+        with self.assertRaisesRegex(RuntimeError, "symlink"):
+            self.fp()
+
+    def test_upgrade_reconstructs_mixed_index_only_for_matching_passes(self):
+        (self.root/"prior").write_text("already staged")
+        os.utime(self.root/"prior", (1, 1))
+        self.git("add", "prior")
+        self.src.write_text("new")
+        inventory = dict(id="git", kind="static", argv=["git", "diff", "--check"])
+        checks = [self.check, inventory]
+        config = dict(self.config, checks=checks)
+        old = R.fingerprint(self.root, "demo", config, tests=True, index_bound=True)
+        cache = E.Receipts(self.tests, self.root, old, False, R.safe)
+        cache.publish(checks, [self.result(x) for x in checks])
+        before = cache.file.read_bytes()
+        self.commit()
+        def eligible():
+            fp = R.fingerprint(self.root, "demo", config, tests=True)
+            return R.review_receipts(self.tests, self.root, "demo", fp, False, None, target="production")
+        fresh = eligible()
+        self.assertIsNotNone(fresh.candidate(self.check))
+        self.assertIsNone(fresh.candidate(inventory))
+        self.assertIsNone(fresh.candidate(dict(self.check, timeout=88)))
+        self.assertIsNone(fresh.candidate(dict(self.check, reuse=False)))
+        with patch.object(E.time, "time", return_value=cache.rows["browser"]["at"] + 21601):
+            self.assertIsNone(eligible().candidate(self.check))
+        for q in (self.root/".env", self.root/"prior", self.src):
+            data = q.read_bytes() if q.exists() else None
+            q.write_text("different")
+            self.assertIsNone(eligible().candidate(self.check))
+            if data is None:
+                q.unlink()
+            else:
+                q.write_bytes(data)
+        self.assertEqual(cache.file.read_bytes(), before)
+        (self.logs/"browser.log").write_text("altered")
+        self.assertIsNone(eligible().candidate(self.check))
 
     def test_changing_a_single_command_only_refreshes_that_command(self):
         self.config["checks"].append(dict(id="unit", kind="unit", argv=["npm", "run", "unit"]))
@@ -618,12 +698,42 @@ class Release(unittest.TestCase):
         self.assertEqual(preview()["plan"]["history"], [note])
         self.plan["limitations"][-1] += " New issue."
         R.write(self.docs / "validation-plan.json", self.plan)
-        self.assertIn(self.plan["limitations"][-1], preview()["release_blockers"])
+        self.assertEqual(preview()["plan"]["history"], [note])
+        self.assertEqual(preview()["release_blockers"], ["Keyboard on an actual device", "New issue."])
         R.write(history, dict(version=1, notes=["Keyboard on an actual device"]))
         self.assertFalse(preview()["ready"])
         R.write(history, dict(version=1, notes=[note]))
         log.write_text("modified log")
         self.assertFalse(preview()["ready"])
+
+    def test_linked_history_extension_does_not_mask_new_blockers(self):
+        self.setup_guided()
+        proof, log = self.add_index()
+        note = "Run 0123456789ab recorded the original failure."
+        extra = "The initial pre-fix smoke in run abcdef012345 timed out without a Safari response."
+        R.write(proof.parent/"validation-history.json", dict(version=1, notes=[note]))
+        def preview(suffix):
+            R.write(self.docs/"validation-plan.json", dict(self.plan, limitations=[note+" "+suffix]))
+            return R.preflight(self.root, "demo", self.review)
+        self.assertTrue(preview(extra).get("release_blockers"))
+        other = log.parent.parent/"abcdef012345/bollard-ios-safari-1.log"
+        other.parent.mkdir()
+        other.write_text("iOS simulator check incomplete: Simulator Safari produced no result. No verification recorded.\n")
+        digest = hashlib.sha256(other.read_bytes()).hexdigest()
+        proof.write_text(proof.read_text()+"| `abcdef012345/bollard-ios-safari-1` | timeout | `"+digest+"` |\n")
+        p = preview(extra)
+        self.assertEqual(p["release_blockers"], [])
+        self.assertIn(extra, " ".join(p["plan"]["history"]))
+        current = "The hardware check is still missing."
+        p = preview(extra+" "+current)
+        self.assertEqual(p["release_blockers"], [current])
+        self.assertTrue(preview("Run abcdef012345 is still failing.")["release_blockers"])
+        self.assertTrue(preview(extra.replace("pre-fix", "latest"))["release_blockers"])
+        self.assertTrue(preview(extra[:-1]+" and is still broken.")["release_blockers"])
+        self.assertTrue(preview(extra.replace("abcdef012345", "0123456789ab"))["release_blockers"])
+        self.assertTrue(preview(extra.replace("abcdef012345", "9876543210fe"))["release_blockers"])
+        other.write_text("changed")
+        self.assertFalse(preview(extra)["ready"])
 
     def test_history_is_visible_to_reviewer_and_does_not_block_verified_work(self):
         self.setup_guided()
@@ -694,6 +804,8 @@ class Release(unittest.TestCase):
         self.assertIn("+expect(value).toBe(true)\n", prompt)
         self.assertIn("source-000002.txt", prompt)
         self.assertIn("tests-000002.txt", prompt)
+        self.assertIn("tests-000001.txt: tests/app.spec.ts", prompt)
+        self.assertIn("tests-000002.txt: tests/app.spec.ts", prompt)
         self.assertLessEqual(len(prompt.encode()), packet.INLINE_BYTES)
         def joined(kind):
             return "".join(packet.read_page(self.dest / name, manifest[name])
@@ -706,6 +818,22 @@ class Release(unittest.TestCase):
         (self.dest / name).write_text("forged")
         with self.assertRaisesRegex(RuntimeError, "changed"):
             packet.read_page(self.dest / name, manifest[name])
+
+    def test_continuation_index_names_files_spanning_inline_cut_and_page_break(self):
+        paths = ["tests/suite-" + str(i) + ".spec.ts" for i in range(6)]
+        sections = [f"diff --git a/{p} b/{p}\n+first {p}\n" + "+héllo\n"*1850
+                    + f"+last {p}\n" for p in paths]
+        manifest = {}
+        guide = packet.focused_changes(sections, 15000, self.dest, manifest)
+        self.assertLessEqual(len(guide.encode()), 15000)
+        self.assertIn("tests-000001.txt", guide)
+        for name, expected in manifest.items():
+            page = packet.read_page(self.dest/name, expected)
+            row = next(line for line in guide.splitlines() if line.startswith(name+": "))
+            for path in paths:
+                if path in page:
+                    self.assertIn(path, row)
+        self.assertIn("tests-000001.txt: tests/suite-0.spec.ts, tests/suite-1.spec.ts", guide)
 
     def test_only_validated_runs_are_current_even_when_both_sets_are_linked(self):
         self.add_index()

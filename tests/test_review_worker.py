@@ -194,9 +194,14 @@ class ReviewWorker(WorkerFixture):
     def test_production_cannot_verify_over_unresolved_device_evidence(self):
         plan = dict(target="production", limitations=R.demo.ACCEPTED)
         self.state["review_plan"] = plan
+        self.state["previous_result"] = dict(summary="Demo accepted missing physical evidence.")
         with patch.object(R, "release_plan", return_value=plan):
-            self.assertEqual(self.run_worker()["state"], "incomplete")
+            state = self.run_worker()
+            self.assertEqual(state["state"], "incomplete")
             self.assertNotIn("Review only the protected TenGays demo", self.model_argv[0][-1])
+            self.assertIn("No demo exemptions apply", self.model_argv[0][-1])
+            self.assertIn("Demo accepted missing physical evidence.", self.model_argv[0][-1])
+            self.assertIn("Production review", (self.root/state["report"]).read_text())
 
     def test_parallel_failure_cannot_start_review_or_scramble_logs(self):
         first = self.config["checks"][0]

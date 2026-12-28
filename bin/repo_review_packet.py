@@ -139,25 +139,44 @@ def focused_changes(sections, budget, artifacts, manifest):
             if not line.startswith((" ", "index "))))
     note = ("\nChanged lines outside docs/ (unchanged context omitted). Read the source and test "
             "continuations first, in batches, before investigating individual cases. "
+            "Before reporting a missing assertion, inspect the matching test files, including "
+            "the first page and any split hunks. Identify unread files as uninspected. "
             "Use original patch pages only for additional context, binary changes and documentation.\n")
-    remaining = budget - len(note.encode()) - 1024  # page list and two continuation labels
+    reserve = min(4096, max(1024, budget // 8))
+    remaining = budget - len(note.encode()) - reserve
     if remaining <= 0:
         return ""
-    groups = {kind: "".join(parts).encode() for kind, parts in groups.items() if parts}
+    encoded = {kind: "".join(parts).encode() for kind, parts in groups.items() if parts}
     # If even the condensed continuation is larger than the entire tool
     # budget, point directly to selected original pages instead of duplicating it.
     parts = []
-    for i, (kind, data) in enumerate(sorted(groups.items(), key=lambda item: len(item[1]))):
-        share = remaining // (len(groups) - i)
+    for i, (kind, data) in enumerate(sorted(encoded.items(), key=lambda item: len(item[1]))):
+        share = remaining // (len(encoded) - i)
         cut = len(data) if len(data) <= share else data.rfind(b"\n", 0, share) + 1
         remaining -= cut
         parts.append((kind, data[:cut].decode(), data[cut:].decode()))
     use_pages = sum(len(rest) for _, _, rest in parts) <= READ_CHARS
     result = [note]
+    locations = []
     for kind, inline, rest in parts:
         label = f"\n{kind} changes"
         if rest and use_pages:
-            count = len(pages(rest, kind, artifacts, manifest))
+            # A continuation can start mid-file. Use character offsets, just
+            # like pages(), even though the inline argv budget counts bytes.
+            ends = pages(rest, kind, artifacts, manifest)
+            count = len(ends)
+            files = [[] for _ in ends]
+            start = -len(inline)
+            for section in groups[kind]:
+                end = start + len(section)
+                header = section.partition("\n")[0]
+                path = header.removeprefix("diff --git a/").partition(" b/")[0]
+                for index, (left, right) in enumerate(zip([0] + ends, ends)):
+                    if left < end and right > start:
+                        files[index].append(path)
+                start = end
+            locations.extend(f"{kind}-{i:06d}.txt: " + ", ".join(names)
+                             for i, names in enumerate(files, 1))
             label += f" (continues in {kind}-000001.txt through {kind}-{count:06d}.txt)"
         elif rest:
             label += " (excerpt only, use indexed patch pages for the remaining hunks)"
@@ -167,7 +186,11 @@ def focused_changes(sections, budget, artifacts, manifest):
         order = ", ".join(sorted(continuations))
         guide = (f"\nRead these changed-line pages in the comparison directory before the original patch "
                  f"({READ_CHARS} characters total tool budget): {order}\n")
-        if len(guide.encode()) <= remaining + 768:
+        space = budget - sum(len(part.encode()) for part in result)
+        indexed = guide + "\n".join(locations) + "\n"
+        if len(indexed.encode()) <= space:
+            result.insert(1, indexed)
+        elif len(guide.encode()) <= space:
             result.insert(1, guide)
     return "".join(result)
 

@@ -29,11 +29,31 @@ def fail(text):
     raise RuntimeError(text)
 
 
+# Older assessments appended this specific runner outcome to a declared note.
+# Only a complete past-tense sentence with a matching controller log qualifies.
+SAFARI_TIMEOUT = re.compile(
+    r"(?:The )?(?:initial )?pre-fix smoke in run ([0-9a-f]{12}) "
+    r"timed out without a Safari response\.(?=\s|$)", re.I)
+
+
+def historical_timeout(root, linked, text):
+    match = SAFARI_TIMEOUT.match(text)
+    if match:
+        prefix = f"scratch/tests/{match[1]}/{R.ios.CHECK}-"
+        for path, expected in linked.items():
+            if path.startswith(prefix):
+                log = R.packet_builder.checked_bytes(R.safe(root, path), expected)
+                if log.rstrip().endswith(b"iOS simulator check incomplete: Simulator Safari "
+                                         b"produced no result. No verification recorded."):
+                    return match[0]
+    return None
+
+
 def separate_history(root, stream, plan):
     """Older plans can explicitly move run notes without editing a staged plan.
 
-    Match the whole note and a hash-verified run linked from this handoff.
-    Never infer resolution from keywords, age, or a different test's success.
+    Consume complete declared notes only. Keep all unclassified text blocking.
+    A historical observation never satisfies a current check.
     """
     history = plan.get("history", [])
     if not isinstance(history, list) or any(
@@ -50,16 +70,29 @@ def separate_history(root, stream, plan):
             or not isinstance(data.get("notes"), list)
             or not all(isinstance(note, str) for note in data["notes"])):
         fail("Expected validation-history.json version 1 and a list of exact notes")
-    notes = [note for note in plan.get("limitations", []) if note in data["notes"]]
-    if not notes:
-        return plan
-    linked = R.packet_builder.linked_evidence(root, stream, R.git, R.safe)
-    for note in notes:
-        run = re.match(r"Run ([0-9a-f]{12})\b", note)
-        if not run or not any(p.startswith(f"scratch/tests/{run[1]}/") for p in linked):
-            fail("Historical notes require an exact Run ID with linked, verified logs")
-    return dict(plan, history=history + notes,
-                limitations=[note for note in plan["limitations"] if note not in notes])
+    declared = sorted(set(data["notes"]), key=len, reverse=True)
+    linked = None
+    past, open_gaps = [], []
+    for text in plan.get("limitations", []):
+        while text:
+            note = next((n for n in declared if text == n or (
+                n.endswith((".", "!", "?")) and text.startswith(n) and text[len(n)].isspace()
+            )), None)
+            if note is None:
+                open_gaps.append(text)
+                break
+            if linked is None:
+                linked = R.packet_builder.linked_evidence(root, stream, R.git, R.safe)
+            run = re.match(r"Run ([0-9a-f]{12})\b", note)
+            if not run or not any(p.startswith(f"scratch/tests/{run[1]}/") for p in linked):
+                fail("Historical notes require an exact Run ID with linked, verified logs")
+            past.append(note)
+            text = text[len(note):].lstrip()
+            timeout = historical_timeout(root, linked, text)
+            if timeout:
+                past.append(timeout)
+                text = text[len(timeout):].lstrip()
+    return dict(plan, history=history + past, limitations=open_gaps) if past else plan
 
 
 def assessment(root, stream):
@@ -214,7 +247,7 @@ def refresh_request(ctx, plan, standalone, state, extra, target):
     rows = state.get("results", [])
     checks = standalone["checks"]
     fp = T.fingerprint(root, stream, standalone)
-    cache = R.E.Receipts(runtime, root, fp, False, R.safe, max_age=R.review_age(target))
+    cache = R.review_receipts(runtime, root, stream, fp, False, None, target=target)
     # Retain only the digest, not a second copy of every log in the suite.
     reusable = {}
     for check in checks:

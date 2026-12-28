@@ -344,8 +344,8 @@ def run_checks(ctx,s,owner=None,*,load_env=False):
             os.environ.update({k:v for k,v in values.items() if isinstance(v,str)})
         s.update(state='running',message='Running configured checks. No Claude usage.');tick()
         marker=recovery.arm(runtime,s,s['fingerprint'])
-        age=R.review_age(s.get('review_target')) if s.get('review_token') else R.E.AGE_LIMIT
-        receipts=R.E.Receipts(runtime,root,s['fingerprint'],s.get('fresh',False),R.safe,max_age=age)
+        receipts=R.review_receipts(runtime,root,stream,s['fingerprint'],s.get('fresh',False),None,
+                                   target=s.get('review_target'),standalone=not s.get('review_token'))
         def progress(active,waiting):
             s.update(current=active[0] if active else None,current_ids=active)
             if waiting:return
@@ -368,7 +368,7 @@ def run_checks(ctx,s,owner=None,*,load_env=False):
             return R.check(root,c,x['id'],artifacts,i,tick=heartbeat)
         R.runner.run(root,c['checks'],receipts,artifacts,s['results'],execute,progress,tick,review=False,
                      priority='release' if owner else s.get('priority','normal'),stream=stream,
-                     on_queue=queued,validate=validate,checkpoint=checkpoint)
+                     on_queue=queued,validate=validate,checkpoint=checkpoint,stop_on_failure=owner is not None)
         s['state']='passed' if all(x['exit_code']==0 for x in s['results']) else 'failed'
         current,_=config(root,stream)
         after=fingerprint(root,stream,current)
@@ -377,6 +377,9 @@ def run_checks(ctx,s,owner=None,*,load_env=False):
             s.update(state='stale',message='Test inputs changed during the run. Refresh affected checks.')
         elif any(x['id']==R.ios.CHECK and x.get('runner_error') for x in s['results']):
             s.update(state='incomplete',message=next(x['runner_error'] for x in s['results'] if x['id']==R.ios.CHECK))
+        elif len(s['results']) != len(c['checks']):
+            remaining=len(c['checks'])-len(s['results'])
+            s.update(state='failed',message=f'Review prerequisites stopped after failure. {remaining} unrun.')
         else:
             reused=sum(bool(x.get('reused_from')) for x in s['results'])
             s['message']=f'Configured checks finished ({reused} reused). This is not independent review or full feature verification.'

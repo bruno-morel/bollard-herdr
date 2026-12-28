@@ -51,6 +51,22 @@ class Scheduling(unittest.TestCase):
         self.assertEqual([r["id"] for r in results], list("01234567"))
         self.assertEqual([c.args[0] for c in receipts.invalidate.call_args_list], list("0123567"))
 
+    def test_stop_drains_the_current_pair_and_preserves_passes(self):
+        checks = [step(name, "unit") for name in ("a", "b", "c")]
+        for stop, expected in ((True, ["a", "b"]), (False, ["a", "b", "c"])):
+            receipts = Mock()
+            receipts.lookup.return_value = None
+            results, saved = [], []
+            def execute(c, serial, tick):
+                return dict(id=c["id"], exit_code=int(c["id"] == "a"))
+            with patch.object(runner, "has_room", return_value=True):
+                runner.run(self.root, checks, receipts, self.root, results, execute, Mock(), Mock(),
+                           review=False, stop_on_failure=stop,
+                           checkpoint=lambda c, row: saved.append(c["id"]))
+            self.assertEqual([row["id"] for row in results], expected)
+            self.assertEqual(sorted(saved), expected[1:])
+            self.assertEqual([c.args[0] for c in receipts.invalidate.call_args_list], expected)
+
     def test_no_capacity_or_bad_result_cannot_turn_into_success(self):
         checks = [step("a", "lint"), step("b", "lint")]
         receipts = Mock()
